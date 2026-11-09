@@ -1,0 +1,10 @@
+BEGIN;
+CREATE TABLE providers(id TEXT PRIMARY KEY,name TEXT NOT NULL,base_url TEXT NOT NULL,key_blob BLOB NOT NULL);
+CREATE TABLE models(id TEXT PRIMARY KEY,provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,model_id TEXT NOT NULL,name TEXT NOT NULL);
+CREATE TABLE conversations(id TEXT PRIMARY KEY,title TEXT NOT NULL,model_entry_id TEXT REFERENCES models(id) ON DELETE SET NULL,updated_at TEXT NOT NULL);
+CREATE TABLE messages(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT NOT NULL UNIQUE,conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,turn_id TEXT NOT NULL,role TEXT NOT NULL CHECK(role IN ('user','assistant')),content TEXT NOT NULL,status TEXT NOT NULL,model_label TEXT NOT NULL,created_at TEXT NOT NULL,error TEXT);
+CREATE INDEX messages_by_conversation ON messages(conversation_id,seq);
+CREATE INDEX messages_by_turn ON messages(conversation_id,turn_id);
+CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+PRAGMA user_version=1;
+COMMIT;

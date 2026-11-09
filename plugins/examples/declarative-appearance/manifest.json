@@ -1,0 +1,36 @@
+{
+  "manifestVersion": 1,
+  "pluginApi": 1,
+  "id": "example-appearance",
+  "name": "柔和渐变",
+  "version": "1.0.0",
+  "description": "声明式外观示例：只使用清单中的渐变与两个配置项，不加载前端或后台代码。",
+  "capabilities": ["appearance"],
+  "appearance": {
+    "kind": "declarative",
+    "background": "linear-gradient(135deg, #f7ede2 0%, #f5cac3 45%, #84a59d 100%)"
+  },
+  "config": [
+    {
+      "key": "panelAlpha",
+      "label": "面板不透明度",
+      "kind": "range",
+      "default": 82,
+      "min": 40,
+      "max": 100,
+      "step": 1,
+      "description": "数值越低，背景越明显。"
+    },
+    {
+      "key": "panelBlur",
+      "label": "面板模糊",
+      "kind": "range",
+      "default": 14,
+      "min": 0,
+      "max": 40,
+      "step": 1,
+      "description": "玻璃质感强度。"
+    }
+  ],
+  "restart": { "enable": false, "disable": false, "update": false }
+}

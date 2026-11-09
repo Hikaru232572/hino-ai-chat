@@ -1,0 +1,876 @@
+//! Durable fixed ranges, conservative global ledger, and atomic local commits.
+use super::{
+    store::{decode, digest, encode, fingerprint},
+    *,
+};
+use crate::{
+    db::Db,
+    models::{id, now},
+};
+use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+
+type JResult<T> = std::result::Result<T, String>;
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+/// One memory extraction call may return up to 8 atomic changes; 1024 tokens
+/// truncated real responses, so the cap now matches a full proposal.
+const MEMORY_OUTPUT_CAP: usize = 4096;
+fn memory_output_budget(p: &crate::context::ModelProfile) -> usize {
+    p.output_limit
+        .unwrap_or(MEMORY_OUTPUT_CAP)
+        .min(MEMORY_OUTPUT_CAP)
+}
+fn input_limit(p: &crate::context::ModelProfile) -> usize {
+    let mut limit = 8192.min(p.input_limit.unwrap_or(8192));
+    if let Some(w) = p.window {
+        let margin = w.div_ceil(20).clamp(256, 4096);
+        limit = limit.min(w.saturating_sub(memory_output_budget(p) + margin));
+    }
+    limit
+}
+pub fn memory_budget_day() -> String {
+    chrono::Local::now().format("%Y-%m-%d").to_string()
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MemoryBudget {
+    pub attempts: i64,
+    pub input_reserved: i64,
+    pub output_reserved: i64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MemoryJobStatus {
+    pub job_id: String,
+    pub conversation_id: String,
+    pub lane: String,
+    pub from_seq: i64,
+    pub to_seq: i64,
+    pub status: String,
+    pub error_code: Option<String>,
+    pub retry_count: i64,
+    pub next_run: i64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MemorySettingsStatus {
+    pub bot_id: String,
+    pub enabled: bool,
+    pub model_entry_id: Option<String>,
+    pub auto_from_seq: Option<i64>,
+    pub budget_day: String,
+    pub budget: MemoryBudget,
+    pub jobs: Vec<MemoryJobStatus>,
+    pub ranges: Vec<MemoryConversationRange>,
+    pub paused_reason: Option<String>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MemoryConversationRange {
+    pub position: i64,
+    pub conversation_id: String,
+    pub title: String,
+    pub first_seq: i64,
+    pub last_seq: i64,
+    pub message_count: i64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JobCommitReceipt {
+    pub job_id: String,
+    pub memory_ids: Vec<String>,
+    pub consumed_seq: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<ExtractionDiagnostics>,
+}
+
+impl Db {
+    pub fn memory_budget(&self, day: &str) -> JResult<MemoryBudget> {
+        self.conn.query_row("SELECT attempts,input_reserved,output_reserved FROM memory_daily_budget WHERE budget_day=?",[day],|r|Ok(MemoryBudget{attempts:r.get(0)?,input_reserved:r.get(1)?,output_reserved:r.get(2)?})).optional().map(|v|v.unwrap_or_default()).map_err(err)
+    }
+    pub fn memory_settings(&self, bot: &str) -> JResult<MemorySettingsStatus> {
+        let s = self.memory_store();
+        let scope = s.scope(bot).map_err(err)?;
+        let config = self
+            .conn
+            .query_row(
+                "SELECT enabled,model_entry_id FROM memory_settings WHERE bot_id=?",
+                [bot],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(err)?
+            .unwrap_or((false, None));
+        let baseline = self
+            .conn
+            .query_row(
+                "SELECT auto_from_seq FROM bot_memory_state WHERE bot_id=?",
+                [scope.id()],
+                |r| r.get(0),
+            )
+            .map_err(err)?;
+        let jobs=self.conn.prepare("SELECT job_id,conversation_id,lane,from_seq,to_seq,status,error_code,retry_count,next_run FROM memory_jobs WHERE bot_id=? ORDER BY rowid DESC LIMIT 50").map_err(err)?.query_map([bot],|r|Ok(MemoryJobStatus{job_id:r.get(0)?,conversation_id:r.get(1)?,lane:r.get(2)?,from_seq:r.get(3)?,to_seq:r.get(4)?,status:r.get(5)?,error_code:r.get(6)?,retry_count:r.get(7)?,next_run:r.get(8)?})).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
+        let day = memory_budget_day();
+        let paused_reason = self
+            .conn
+            .query_row(
+                "SELECT paused_reason FROM bot_memory_state WHERE bot_id=?",
+                [bot],
+                |r| r.get(0),
+            )
+            .map_err(err)?;
+        let ranges = self.memory_history_ranges(bot, None)?;
+        Ok(MemorySettingsStatus {
+            bot_id: bot.into(),
+            enabled: config.0,
+            model_entry_id: config.1,
+            auto_from_seq: baseline,
+            budget: self.memory_budget(&day)?,
+            budget_day: day,
+            jobs,
+            ranges,
+            paused_reason,
+        })
+    }
+    pub fn memory_history_ranges(
+        &self,
+        bot: &str,
+        before: Option<i64>,
+    ) -> JResult<Vec<MemoryConversationRange>> {
+        self.memory_store().scope(bot).map_err(err)?;
+        self.conn.prepare("SELECT c.id,c.title,min(m.seq),max(m.seq),count(*),c.rowid FROM conversations c JOIN messages m ON m.conversation_id=c.id WHERE c.bot_id=?1 AND (?2 IS NULL OR c.rowid<?2) GROUP BY c.id ORDER BY c.rowid DESC LIMIT 50").map_err(err)?.query_map(params![bot,before],|r|Ok(MemoryConversationRange{conversation_id:r.get(0)?,title:r.get(1)?,first_seq:r.get(2)?,last_seq:r.get(3)?,message_count:r.get(4)?,position:r.get(5)?})).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)
+    }
+    pub fn configure_memory(&self, bot: &str, model: Option<&str>, enabled: bool) -> JResult<()> {
+        self.memory_store().scope(bot).map_err(err)?;
+        if enabled && model.is_none() {
+            return Err("请独立选择整理模型。".into());
+        }
+        if let Some(m) = model {
+            let (p, _) = self.profile_config(m).map_err(err)?;
+            if enabled && (p.output_parameter.is_none() || p.output_limit.is_none()) {
+                return Err("整理模型需要已验证的输出上限参数，请在模型预算中配置。".into());
+            }
+        }
+        let tx = self.conn.unchecked_transaction().map_err(err)?;
+        tx.execute(
+            "UPDATE bot_memory_state SET paused_reason=NULL WHERE bot_id=?",
+            [bot],
+        )
+        .map_err(err)?;
+        if enabled {
+            tx.execute("UPDATE bot_memory_state SET auto_from_seq=(SELECT coalesce(max(m.seq),0) FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE c.bot_id=?1) WHERE bot_id=?1 AND auto_from_seq IS NULL",[bot]).map_err(err)?;
+        }
+        tx.execute("INSERT INTO memory_settings(bot_id,model_entry_id,enabled) VALUES(?,?,?) ON CONFLICT(bot_id) DO UPDATE SET model_entry_id=excluded.model_entry_id,enabled=excluded.enabled,revision=revision+1",params![bot,model,enabled]).map_err(err)?;
+        // Resume is explicit. In-flight configuration is never rebound silently.
+        // Pause only active work; resume also invalidates paused work. Preserve history.
+        tx.execute("UPDATE memory_jobs SET status=CASE WHEN ? THEN 'invalidated' ELSE 'paused' END,error_code=CASE WHEN ? THEN 'configuration_changed' ELSE 'user_paused' END,lease_owner=NULL,lease_until=NULL WHERE bot_id=? AND (status IN ('pending','running','retry_wait') OR (? AND status='paused'))",params![enabled,enabled,bot,enabled]).map_err(err)?;
+        tx.commit().map_err(err)
+    }
+    pub fn authorize_memory_backfill(
+        &self,
+        bot: &str,
+        conv: &str,
+        from: i64,
+        to: i64,
+    ) -> JResult<String> {
+        // Serialize check-and-insert across connections, not just the app mutex.
+        // Keep historical rows intact; exact repeats return the existing grant.
+        let tx =
+            Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate).map_err(err)?;
+        if from < 0 || to <= from || self.conversation_bot(conv)? != bot {
+            return Err("旧历史范围无效。".into());
+        }
+        let max: i64 = tx
+            .query_row(
+                "SELECT coalesce(max(seq),0) FROM messages WHERE conversation_id=?",
+                [conv],
+                |r| r.get(0),
+            )
+            .map_err(err)?;
+        if to > max {
+            return Err("范围超出当前消息。".into());
+        }
+        // Boundaries must not split a turn, including a future streaming completion.
+        let split:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM messages a JOIN messages b ON a.conversation_id=b.conversation_id AND a.turn_id=b.turn_id WHERE a.conversation_id=?1 AND ((a.seq<=?2 AND b.seq>?2) OR (a.seq<=?3 AND b.seq>?3)))",params![conv,from,to],|r|r.get(0)).map_err(err)?;
+        if split {
+            return Err("请选择完整轮次范围。".into());
+        }
+        let existing: Option<String> = tx.query_row(
+            "SELECT consent_id FROM memory_backfill_consent WHERE bot_id=? AND conversation_id=? AND from_seq=? AND to_seq=? ORDER BY rowid LIMIT 1",
+            params![bot,conv,from,to], |r| r.get(0),
+        ).optional().map_err(err)?;
+        if let Some(consent) = existing {
+            // Failed jobs still require the separate, explicit retry operation.
+            tx.commit().map_err(err)?;
+            return Ok(consent);
+        }
+        let consent = id();
+        tx.execute("INSERT INTO memory_backfill_consent(consent_id,bot_id,conversation_id,from_seq,to_seq,consumed_seq,created_at) VALUES(?,?,?,?,?,?,?)",params![consent,bot,conv,from,to,from,now()]).map_err(err)?;
+        tx.commit().map_err(err)?;
+        Ok(consent)
+    }
+    pub fn enqueue_memory_jobs(&self, unix: i64) -> JResult<()> {
+        let configs=self.conn.prepare("SELECT s.bot_id,s.model_entry_id,b.auto_from_seq FROM memory_settings s JOIN bot_memory_state b ON b.bot_id=s.bot_id WHERE s.enabled=1 AND s.model_entry_id IS NOT NULL AND b.paused_reason IS NULL").map_err(err)?.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?))).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
+        for (bot, model, baseline) in configs {
+            let convs = self
+                .conn
+                .prepare("SELECT id FROM conversations WHERE bot_id=? ORDER BY rowid")
+                .map_err(err)?
+                .query_map([&bot], |r| r.get::<_, String>(0))
+                .map_err(err)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(err)?;
+            let mut live = vec![];
+            let mut total_turns = 0;
+            let mut oldest = i64::MAX;
+            for conv in convs {
+                let from=self.conn.query_row("SELECT consumed_seq FROM memory_progress WHERE bot_id=? AND conversation_id=? AND lane='live'",params![bot,conv],|r|r.get::<_,i64>(0)).optional().map_err(err)?.unwrap_or(baseline);
+                let (count,time):(i64,Option<i64>)=self.conn.query_row("SELECT count(*),min(CAST(strftime('%s',u.created_at) AS INTEGER)) FROM messages u WHERE u.conversation_id=? AND u.seq>? AND u.role='user' AND u.status='complete' AND EXISTS(SELECT 1 FROM messages a WHERE a.conversation_id=u.conversation_id AND a.turn_id=u.turn_id AND a.role='assistant' AND a.status<>'streaming')",params![conv,from],|r|Ok((r.get(0)?,r.get(1)?))).map_err(err)?;
+                total_turns += count;
+                oldest = oldest.min(time.unwrap_or(i64::MAX));
+                live.push((conv, from));
+            }
+            if total_turns >= 3 || unix.saturating_sub(oldest) >= 86400 {
+                for (conv, from) in live {
+                    self.enqueue_range(&bot, &model, &conv, "live", (from, i64::MAX), None)?;
+                }
+            }
+            let consents=self.conn.prepare("SELECT consent_id,conversation_id,consumed_seq,to_seq FROM memory_backfill_consent WHERE bot_id=? AND consumed_seq<to_seq ORDER BY rowid").map_err(err)?.query_map([&bot],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?))).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
+            for (consent, conv, from, to) in consents {
+                self.enqueue_range(&bot, &model, &conv, "backfill", (from, to), Some(&consent))?;
+            }
+        }
+        Ok(())
+    }
+    fn enqueue_range(
+        &self,
+        bot: &str,
+        model: &str,
+        conv: &str,
+        lane: &str,
+        range: (i64, i64),
+        consent: Option<&str>,
+    ) -> JResult<()> {
+        let (from, limit) = range;
+        let exists:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM memory_jobs WHERE bot_id=? AND conversation_id=? AND lane=? AND status IN ('pending','running','retry_wait','paused'))",params![bot,conv,lane],|r|r.get(0)).map_err(err)?;
+        if exists {
+            return Ok(());
+        }
+        let (profile, config) = self.profile_config(model).map_err(err)?;
+        let store = self.memory_store();
+        let scope = store.scope(bot).map_err(err)?;
+        let versions = store.versions(&scope).map_err(err)?;
+        let mut input = ExecutionInput {
+            job_id: id(),
+            bot_id: bot.into(),
+            conversation_id: conv.into(),
+            from_seq: from,
+            to_seq: from,
+            model_entry_id: model.into(),
+            config_fingerprint: config,
+            versions,
+            sources: vec![],
+            messages: vec![],
+            candidates: vec![],
+            lease_owner: String::new(),
+            input_budget: input_limit(&profile),
+            output_budget: memory_output_budget(&profile),
+        };
+        let mut failure = None;
+        if profile.output_parameter.is_none() || profile.output_limit.is_none() {
+            failure = Some("capability")
+        }
+        let turns=self.conn.prepare("SELECT turn_id,min(seq),max(seq) FROM messages WHERE conversation_id=? AND seq>? AND seq<=? GROUP BY turn_id ORDER BY min(seq) LIMIT 64").map_err(err)?.query_map(params![conv,from,limit],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?))).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
+        let restrictions = store.restrictions(&scope).map_err(err)?;
+        for (turn, _, end) in turns {
+            let rows=self.conn.prepare("SELECT id,seq,coalesce(s.revision,1),m.role,m.status,m.created_at,length(CAST(m.content AS BLOB)),coalesce(s.evidence_allowed,1) FROM messages m LEFT JOIN message_ai_state s ON s.message_id=m.id WHERE m.conversation_id=? AND m.turn_id=? ORDER BY m.seq").map_err(err)?.query_map(params![conv,turn],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,i64>(6)?,r.get::<_,bool>(7)?))).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
+            if rows.iter().any(|r| r.4 == "streaming") || !rows.iter().any(|r| r.3 == "assistant") {
+                break;
+            }
+            if rows.iter().any(|r| r.1 <= from || r.1 > limit) {
+                failure = Some("split_turn");
+                input.to_seq = end;
+                break;
+            }
+            let before = input.messages.len();
+            let mut blocked = false;
+            for (mid, seq, revision, role, status, time, bytes, evidence) in rows {
+                // Permanent privacy/cancellation and local-control qualifications
+                // are deliberate exclusions, not unprocessed evidence. Provisional
+                // rules (whose evidence flag is still true) keep the range paused.
+                if !evidence {
+                    continue;
+                }
+                if restrictions.messages.contains(&mid) {
+                    failure = Some("privacy");
+                    blocked = true;
+                    break;
+                }
+                if !evidence || !["complete", "stopped"].contains(&status.as_str()) {
+                    continue;
+                }
+                if bytes > 8192 {
+                    failure = Some("input_too_large");
+                    blocked = true;
+                    break;
+                }
+                match store.raw_message(&scope, &mid) {
+                    Ok(m) => {
+                        let source = JobSource {
+                            id: mid,
+                            seq,
+                            revision,
+                            digest: digest(&m.content),
+                            role,
+                            status,
+                            recorded_at: time,
+                        };
+                        input.messages.push(ExecutionMessage {
+                            source,
+                            content: m.content,
+                        });
+                    }
+                    Err(MemoryError::Restricted) => {}
+                    Err(e) => return Err(err(e)),
+                }
+            }
+            if blocked {
+                input.messages.truncate(before);
+                if before == 0 {
+                    input.to_seq = end;
+                } else {
+                    failure = None;
+                }
+                break;
+            }
+            if input.estimated_input() > input.input_budget || input.messages.len() > 64 {
+                input.messages.truncate(before);
+                if before == 0 {
+                    failure = Some("input_too_large");
+                    input.to_seq = end;
+                }
+                break;
+            }
+            input.to_seq = end;
+        }
+        if input.to_seq <= from {
+            return Ok(());
+        }
+        if !restrictions.holds.is_empty() {
+            failure = Some("privacy")
+        }
+        // Small relevant candidate set, filtered by the same local AI boundary.
+        let query = input
+            .messages
+            .iter()
+            .filter(|m| m.source.role == "user")
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if failure.is_none() {
+            self.collect_organizer_candidates(&mut input, &query)?;
+        }
+        input.sources = input.messages.iter().map(|m| m.source.clone()).collect();
+        let candidates = input
+            .candidates
+            .iter()
+            .map(|m| (&m.id, m.revision, digest(&encode(m).unwrap_or_default())))
+            .collect::<Vec<_>>();
+        self.conn.execute("INSERT INTO memory_jobs(job_id,bot_id,conversation_id,lane,from_seq,to_seq,source_manifest,privacy_epoch,data_revision,protocol_version,algorithm_version,config_fingerprint,model_entry_id,status,error_code,created_at,candidate_manifest,consent_id) VALUES(?,?,?,?,?,?,?,?,?,2,'update-v2',?,?,?,?,?,?,?)",params![input.job_id,bot,conv,lane,from,input.to_seq,encode(&input.sources).map_err(err)?,versions.privacy_epoch,versions.data_revision,input.config_fingerprint,model,if failure.is_some(){"paused"}else{"pending"},failure,now(),encode(&candidates).map_err(err)?,consent]).map_err(err)?;
+        Ok(())
+    }
+    fn collect_organizer_candidates(&self, input: &mut ExecutionInput, query: &str) -> JResult<()> {
+        if query.len() > 4096 {
+            return Ok(());
+        }
+        let s = self.memory_store();
+        let scope = s.scope(&input.bot_id).map_err(err)?;
+        let restrictions = s.restrictions(&scope).map_err(err)?;
+        let mut memories = vec![];
+        // Explicitly quoted old facts must remain available to corrections even
+        // when chat's current-state/lexical thresholds omit them.
+        let exact=self.conn.prepare("SELECT id FROM memory_items WHERE bot_id=?1 AND status='active' AND length(content)>0 AND length(CAST(content AS BLOB))<=2048 AND (instr(?2,content)>0 OR (topic_key IS NOT NULL AND length(topic_key)>0 AND instr(?2,topic_key)>0)) ORDER BY manual_lock DESC,row_id DESC LIMIT 10").map_err(err)?.query_map(params![input.bot_id,query],|r|r.get::<_,String>(0)).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
+        for mid in exact {
+            let m = s.inspect(&scope, &mid).map_err(err)?;
+            if s.memory_allowed(&scope, &m, &restrictions).map_err(err)? {
+                memories.push(m);
+            }
+        }
+        match MemoryRetriever::search(&s, &scope, query, 10) {
+            Ok(recall) => memories.extend(recall.items.into_iter().map(|i| i.memory)),
+            Err(MemoryError::RequestBlocked(_) | MemoryError::Restricted) => return Ok(()),
+            Err(e) => return Err(err(e)),
+        }
+        input.candidates.clear();
+        for m in memories {
+            if input.candidates.iter().any(|old| old.id == m.id) {
+                continue;
+            }
+            input.candidates.push(m);
+            if input.estimated_input() > input.input_budget {
+                input.candidates.pop();
+            }
+            if input.candidates.len() == 10 {
+                break;
+            }
+        }
+        Ok(())
+    }
+    pub fn claim_memory_job(&self, session: &str, unix: i64) -> JResult<Option<ExecutionInput>> {
+        self.refresh_pending_memory_snapshots()?;
+        let tx = self.conn.unchecked_transaction().map_err(err)?;
+        let busy: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM memory_jobs WHERE status='running')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(err)?;
+        if busy {
+            return Ok(None);
+        }
+        let jobs=tx.prepare("SELECT j.job_id FROM memory_jobs j JOIN memory_settings s ON s.bot_id=j.bot_id JOIN bot_memory_state b ON b.bot_id=j.bot_id WHERE s.enabled=1 AND b.paused_reason IS NULL AND j.status IN ('pending','retry_wait') AND j.next_run<=? ORDER BY CASE j.lane WHEN 'explicit' THEN 0 WHEN 'live' THEN 1 ELSE 2 END,j.rowid LIMIT 20").map_err(err)?.query_map([unix],|r|r.get::<_,String>(0)).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
+        for job in jobs {
+            tx.execute("UPDATE memory_jobs SET status='running',lease_owner=?,lease_until=?,error_code=NULL WHERE job_id=?",params![session,(unix+240).to_string(),job]).map_err(err)?;
+            if let Ok(input) = self.load_memory_job(&job) {
+                if self.validate_memory_job(&input).is_ok() {
+                    tx.commit().map_err(err)?;
+                    if input.sources.is_empty() {
+                        let proposal = MemoryProposal {
+                            protocol_version: 1,
+                            job_id: input.job_id.clone(),
+                            changes: vec![],
+                        };
+                        let plan = UpdatePolicy::validate(&input, proposal).map_err(err)?;
+                        self.commit_memory_job(&input, plan)?;
+                        return Ok(None);
+                    }
+                    return Ok(Some(input));
+                }
+            }
+            tx.execute("UPDATE memory_jobs SET status='paused',error_code='stale_or_private',lease_owner=NULL,lease_until=NULL WHERE job_id=?",[job]).map_err(err)?;
+        }
+        tx.commit().map_err(err)?;
+        Ok(None)
+    }
+    fn refresh_pending_memory_snapshots(&self) -> JResult<()> {
+        let ids=self.conn.prepare("SELECT j.job_id FROM memory_jobs j JOIN bot_memory_state b ON b.bot_id=j.bot_id WHERE j.status IN ('pending','retry_wait') AND j.privacy_epoch=b.privacy_epoch AND j.data_revision<>b.data_revision ORDER BY j.rowid LIMIT 20").map_err(err)?.query_map([],|r|r.get::<_,String>(0)).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
+        for job in ids {
+            let Ok(mut input) = self.load_memory_job(&job) else {
+                continue;
+            };
+            let s = self.memory_store();
+            let scope = s.scope(&input.bot_id).map_err(err)?;
+            let versions = s.versions(&scope).map_err(err)?;
+            // Rebase only local memory candidates; the paid input range and source
+            // manifest stay fixed, as do retries, consent and configuration.
+            let (_, config) = self.profile_config(&input.model_entry_id).map_err(err)?;
+            if config != input.config_fingerprint {
+                continue;
+            }
+            let query = input
+                .messages
+                .iter()
+                .filter(|m| m.source.role == "user")
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            self.collect_organizer_candidates(&mut input, &query)?;
+            if s.versions(&scope).map_err(err)? != versions {
+                continue;
+            }
+            let refs = input
+                .candidates
+                .iter()
+                .map(|m| (&m.id, m.revision, digest(&encode(m).unwrap_or_default())))
+                .collect::<Vec<_>>();
+            self.conn.execute("UPDATE memory_jobs SET data_revision=?,candidate_manifest=? WHERE job_id=? AND status IN ('pending','retry_wait') AND privacy_epoch=?",params![versions.data_revision,encode(&refs).map_err(err)?,job,versions.privacy_epoch]).map_err(err)?;
+        }
+        Ok(())
+    }
+    fn load_memory_job(&self, job: &str) -> JResult<ExecutionInput> {
+        let row=self.conn.query_row("SELECT bot_id,conversation_id,from_seq,to_seq,model_entry_id,config_fingerprint,privacy_epoch,data_revision,source_manifest,candidate_manifest,coalesce(lease_owner,'') FROM memory_jobs WHERE job_id=?",[job],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,i64>(6)?,r.get::<_,i64>(7)?,r.get::<_,String>(8)?,r.get::<_,String>(9)?,r.get::<_,String>(10)?))).map_err(err)?;
+        let s = self.memory_store();
+        let scope = s.scope(&row.0).map_err(err)?;
+        let sources: Vec<JobSource> = decode(&row.8).map_err(err)?;
+        let mut messages = vec![];
+        for source in &sources {
+            let m = s.raw_message(&scope, &source.id).map_err(err)?;
+            messages.push(ExecutionMessage {
+                source: source.clone(),
+                content: m.content,
+            });
+        }
+        let refs: Vec<(String, i64, String)> = decode(&row.9).map_err(err)?;
+        let mut candidates = vec![];
+        for (mid, _, _) in refs {
+            candidates.push(s.inspect(&scope, &mid).map_err(err)?)
+        }
+        let p = self.chat_profile(&row.4).map_err(err)?;
+        Ok(ExecutionInput {
+            job_id: job.into(),
+            bot_id: row.0,
+            conversation_id: row.1,
+            from_seq: row.2,
+            to_seq: row.3,
+            model_entry_id: row.4,
+            config_fingerprint: row.5,
+            versions: ExpectedVersions {
+                privacy_epoch: row.6,
+                data_revision: row.7,
+            },
+            sources,
+            messages,
+            candidates,
+            lease_owner: row.10,
+            input_budget: input_limit(&p),
+            output_budget: memory_output_budget(&p),
+        })
+    }
+    pub fn validate_memory_job(&self, input: &ExecutionInput) -> JResult<()> {
+        let s = self.memory_store();
+        let scope = s.scope(&input.bot_id).map_err(err)?;
+        if s.versions(&scope).map_err(err)? != input.versions
+            || self.conversation_bot(&input.conversation_id)? != input.bot_id
+        {
+            return Err("stale".into());
+        }
+        let valid:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM memory_jobs j JOIN memory_settings s ON s.bot_id=j.bot_id WHERE job_id=? AND j.bot_id=? AND j.conversation_id=? AND j.from_seq=? AND j.to_seq=? AND j.status='running' AND j.lease_owner=? AND CAST(j.lease_until AS INTEGER)>? AND s.enabled=1 AND s.model_entry_id=j.model_entry_id AND j.model_entry_id=? AND j.config_fingerprint=? AND j.source_manifest=?)",params![input.job_id,input.bot_id,input.conversation_id,input.from_seq,input.to_seq,input.lease_owner,chrono::Utc::now().timestamp(),input.model_entry_id,input.config_fingerprint,encode(&input.sources).map_err(err)?],|r|r.get(0)).map_err(err)?;
+        if !valid {
+            return Err("lease_or_configuration".into());
+        }
+        let (profile, config) = self.profile_config(&input.model_entry_id).map_err(err)?;
+        if config != input.config_fingerprint
+            || profile.output_parameter.is_none()
+            || profile.output_limit.is_none()
+            || input.output_budget != memory_output_budget(&profile)
+            || input.input_budget != input_limit(&profile)
+            || input.estimated_input() > input.input_budget
+        {
+            return Err("capability_or_budget".into());
+        }
+        s.check_chat_privacy(&scope, &input.conversation_id, None)
+            .map_err(err)?;
+        let restrictions = s.restrictions(&scope).map_err(err)?;
+        if !restrictions.holds.is_empty() {
+            return Err("privacy".into());
+        }
+        if input.messages.len() != input.sources.len() {
+            return Err("source_manifest".into());
+        }
+        for (source, message) in input.sources.iter().zip(&input.messages) {
+            if restrictions.messages.contains(&source.id) || source != &message.source {
+                return Err("privacy".into());
+            }
+            let current = s.raw_message(&scope, &source.id).map_err(err)?;
+            let meta:(i64,String,String,bool)=self.conn.query_row("SELECT m.seq,m.status,m.created_at,coalesce(s.evidence_allowed,1) FROM messages m LEFT JOIN message_ai_state s ON s.message_id=m.id WHERE m.id=?",[&source.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).map_err(err)?;
+            if current.conversation_id != input.conversation_id
+                || current.revision != source.revision
+                || current.role != source.role
+                || digest(&current.content) != source.digest
+                || message.content != current.content
+                || meta.0 != source.seq
+                || meta.1 != source.status
+                || meta.2 != source.recorded_at
+                || !meta.3
+            {
+                return Err("source_changed".into());
+            }
+        }
+        let expected: String = self
+            .conn
+            .query_row(
+                "SELECT candidate_manifest FROM memory_jobs WHERE job_id=?",
+                [&input.job_id],
+                |r| r.get(0),
+            )
+            .map_err(err)?;
+        let actual = input
+            .candidates
+            .iter()
+            .map(|m| (&m.id, m.revision, digest(&encode(m).unwrap_or_default())))
+            .collect::<Vec<_>>();
+        if encode(&actual).map_err(err)? != expected {
+            return Err("candidate_changed".into());
+        }
+        for m in &input.candidates {
+            if encode(&s.inspect(&scope, &m.id).map_err(err)?).map_err(err)?
+                != encode(m).map_err(err)?
+            {
+                return Err("candidate_changed".into());
+            }
+            if !s
+                .memory_allowed(
+                    &scope,
+                    &s.inspect(&scope, &m.id).map_err(err)?,
+                    &restrictions,
+                )
+                .map_err(err)?
+            {
+                return Err("candidate_private".into());
+            }
+        }
+        Ok(())
+    }
+    pub fn reserve_memory_attempt(&self, input: &ExecutionInput, day: &str) -> JResult<String> {
+        let tx = self.conn.unchecked_transaction().map_err(err)?;
+        self.validate_memory_job(input)?;
+        if chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").is_err() {
+            return Err("budget_day".into());
+        }
+        let b = self.memory_budget(day)?;
+        let i = input.estimated_input() as i64;
+        let o = input.output_budget as i64;
+        if b.attempts >= 20 || b.input_reserved + i > 160000 || b.output_reserved + o > 20000 {
+            return Err("daily_budget".into());
+        }
+        tx.execute("INSERT INTO memory_daily_budget(budget_day,attempts,input_reserved,output_reserved) VALUES(?,1,?,?) ON CONFLICT(budget_day) DO UPDATE SET attempts=attempts+1,input_reserved=input_reserved+excluded.input_reserved,output_reserved=output_reserved+excluded.output_reserved",params![day,i,o]).map_err(err)?;
+        let attempt = id();
+        tx.execute("INSERT INTO memory_attempts(attempt_id,bot_id,job_id,budget_day,reserved_input,reserved_output,counting_mode,outcome) VALUES(?,?,?,?,?,?,'utf8_conservative','unknown')",params![attempt,input.bot_id,input.job_id,day,i,o]).map_err(err)?;
+        tx.commit().map_err(err)?;
+        Ok(attempt)
+    }
+    pub fn finish_memory_attempt(
+        &self,
+        attempt: &str,
+        outcome: &str,
+        usage: Option<(Option<i64>, Option<i64>)>,
+        status: Option<u16>,
+    ) -> JResult<()> {
+        let tx = self.conn.unchecked_transaction().map_err(err)?;
+        let (ri, ro, ui, uo): (i64, i64, Option<i64>, Option<i64>) = tx
+            .query_row(
+                "SELECT reserved_input,reserved_output,used_input,used_output FROM memory_attempts WHERE attempt_id=?",
+                [attempt],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .map_err(err)?;
+        let (i, o) = usage.unwrap_or((None, None));
+        // Settlement turns the reservation into what the provider actually reported,
+        // so the daily cap tracks real spend instead of piling up reservations.
+        // Unknown usage keeps the reservation counted; a repeat settlement is a no-op.
+        let di = match (ui, i) {
+            (None, Some(v)) => v.max(0) - ri,
+            (Some(old), Some(v)) => v.max(0) - old,
+            _ => 0,
+        };
+        let do_ = match (uo, o) {
+            (None, Some(v)) => v.max(0) - ro,
+            (Some(old), Some(v)) => v.max(0) - old,
+            _ => 0,
+        };
+        if di != 0 || do_ != 0 {
+            tx.execute("UPDATE memory_daily_budget SET input_reserved=max(0,input_reserved+?1),output_reserved=max(0,output_reserved+?2) WHERE budget_day=(SELECT budget_day FROM memory_attempts WHERE attempt_id=?3)",params![di,do_,attempt]).map_err(err)?;
+        }
+        tx.execute("UPDATE memory_attempts SET outcome=?,used_input=coalesce(?,used_input),used_output=coalesce(?,used_output),http_status=coalesce(?,http_status) WHERE attempt_id=?",params![outcome,i.map(|v|v.max(0)),o.map(|v|v.max(0)),status,attempt]).map_err(err)?;
+        tx.commit().map_err(err)
+    }
+    pub fn fail_memory_job(
+        &self,
+        input: &ExecutionInput,
+        error: ExecutionError,
+        unix: i64,
+    ) -> JResult<()> {
+        let retries:i64=self.conn.query_row("SELECT retry_count FROM memory_jobs WHERE job_id=? AND status='running' AND lease_owner=?",params![input.job_id,input.lease_owner],|r|r.get(0)).optional().map_err(err)?.unwrap_or(2);
+        let retry =
+            matches!(error, ExecutionError::Network | ExecutionError::Server) && retries < 2;
+        let jitter = (uuid::Uuid::new_v4().as_u128() % 15) as i64;
+        let next = unix + if retries == 0 { 60 } else { 300 } + jitter;
+        let changed=self.conn.execute("UPDATE memory_jobs SET status=?,error_code=?,retry_count=retry_count+?,next_run=?,lease_owner=NULL,lease_until=NULL WHERE job_id=? AND status='running' AND lease_owner=?",params![if retry{"retry_wait"}else if error==ExecutionError::Cancelled{"pending"}else{"paused"},error.code(),i64::from(retry),if retry{next}else{0},input.job_id,input.lease_owner]).map_err(err)?;
+        if changed > 0
+            && matches!(
+                error,
+                ExecutionError::Auth
+                    | ExecutionError::Model
+                    | ExecutionError::Quota
+                    | ExecutionError::RateLimitUnknown
+                    | ExecutionError::Capability
+            )
+        {
+            self.conn
+                .execute(
+                    "UPDATE bot_memory_state SET paused_reason=? WHERE bot_id=?",
+                    params![error.code(), input.bot_id],
+                )
+                .map_err(err)?;
+        }
+        Ok(())
+    }
+    pub fn recover_memory_jobs(&self, session: &str) -> JResult<()> {
+        // No successful receipt is retried; unknown attempts retain reservations.
+        self.conn.execute("UPDATE memory_jobs SET status='pending',error_code='restart_recheck',lease_owner=NULL,lease_until=NULL WHERE status='running' AND (lease_owner IS NULL OR lease_owner<>?)",[session]).map_err(err)?;
+        Ok(())
+    }
+    pub fn pause_memory_jobs_on_exit(&self) -> JResult<()> {
+        self.conn.execute("UPDATE memory_jobs SET status='pending',error_code='exit_recheck',lease_owner=NULL,lease_until=NULL WHERE status='running'",[]).map_err(err)?;
+        Ok(())
+    }
+    pub fn retry_memory_job(&self, bot: &str, job: &str) -> JResult<()> {
+        self.conn.execute("UPDATE bot_memory_state SET paused_reason=NULL WHERE bot_id=? AND EXISTS(SELECT 1 FROM memory_jobs WHERE job_id=? AND bot_id=? AND status='paused')",params![bot,job,bot]).map_err(err)?;
+        // Explicit retry rebuilds from authoritative sources; never advances progress.
+        self.conn.execute("UPDATE memory_jobs SET status='invalidated',error_code='user_retry',lease_owner=NULL,lease_until=NULL WHERE bot_id=? AND job_id=? AND status='paused'",params![bot,job]).map_err(err)?;
+        Ok(())
+    }
+    pub fn record_memory_diagnostics(
+        &self,
+        input: &ExecutionInput,
+        diagnostics: &ExtractionDiagnostics,
+    ) -> JResult<()> {
+        if diagnostics.job_id != input.job_id {
+            return Err("diagnostic_job".into());
+        }
+        // A stale worker must never overwrite a successful receipt or new lease.
+        let changed = self.conn.execute(
+            "UPDATE memory_jobs SET result_json=? WHERE job_id=? AND bot_id=? AND status='running' AND lease_owner=?",
+            params![encode(&serde_json::json!({"diagnostics":diagnostics})).map_err(err)?,input.job_id,input.bot_id,input.lease_owner],
+        ).map_err(err)?;
+        if changed != 1 {
+            return Err("diagnostic_stale".into());
+        }
+        Ok(())
+    }
+    pub fn record_memory_response_diagnostics(
+        &self,
+        input: &ExecutionInput,
+        attempt: &str,
+        finish_reason: Option<&str>,
+        finish_reason_state: &str,
+    ) -> JResult<()> {
+        // Closed failure metadata only: never the raw response, content or prompt.
+        let changed = self.conn.execute(
+            "UPDATE memory_jobs SET result_json=? WHERE job_id=? AND bot_id=? AND status='running' AND lease_owner=?",
+            params![encode(&serde_json::json!({"response_diagnostics":{
+                "failure_stage":"response_finish_reason",
+                "finish_reason":finish_reason,
+                "finish_reason_state":finish_reason_state,
+                "attempt_id":attempt,
+            }})).map_err(err)?,input.job_id,input.bot_id,input.lease_owner],
+        ).map_err(err)?;
+        if changed != 1 {
+            return Err("diagnostic_stale".into());
+        }
+        Ok(())
+    }
+    pub fn commit_memory_job(
+        &self,
+        input: &ExecutionInput,
+        plan: ValidatedUpdatePlan,
+    ) -> JResult<JobCommitReceipt> {
+        let tx = self.conn.unchecked_transaction().map_err(err)?;
+        let prior:Option<String>=tx.query_row("SELECT result_json FROM memory_jobs WHERE job_id=? AND bot_id=? AND status='succeeded'",params![input.job_id,input.bot_id],|r|r.get(0)).optional().map_err(err)?.flatten();
+        if let Some(p) = prior {
+            return decode(&p).map_err(err);
+        }
+        if plan.job_id != input.job_id {
+            return Err("plan_job".into());
+        }
+        self.validate_memory_job(input)?;
+        let s = self.memory_store();
+        let scope = s.scope(&input.bot_id).map_err(err)?;
+        let mut ids = vec![];
+        let mut saved_or_linked = std::collections::BTreeSet::new();
+        for p in plan.changes {
+            let c = p.change;
+            s.check_draft(&scope, &c.draft, false).map_err(err)?;
+            let fp = fingerprint(&c.draft).map_err(err)?;
+            let duplicate:Option<String>=tx.query_row("SELECT id FROM memory_items WHERE bot_id=? AND content_fingerprint=? AND status IN ('active','pending')",params![input.bot_id,fp],|r|r.get(0)).optional().map_err(err)?;
+            let old = c
+                .target
+                .as_ref()
+                .map(|t| s.require_reference(&scope, t).map_err(err))
+                .transpose()?;
+            let protected = old
+                .as_ref()
+                .is_some_and(|m| m.manual_lock || m.origin != "automatic");
+            let locked_topic:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM memory_items WHERE bot_id=? AND topic_key=? AND status='active' AND (manual_lock=1 OR origin<>'automatic'))",params![input.bot_id,c.draft.topic_key],|r|r.get(0)).map_err(err)?;
+            let was_duplicate = duplicate.is_some();
+            let mid = if let Some(mid) = duplicate {
+                if !p.pending && !protected && !locked_topic {
+                    let mut changed = 0;
+                    for SourceInput::Message {
+                        message_id,
+                        support,
+                    } in &c.draft.sources
+                    {
+                        changed+=tx.execute("INSERT OR IGNORE INTO memory_sources(bot_id,memory_id,source_kind,source_ref,live_message_id,conversation_ref,source_time,support_kind) SELECT ?,?,'message',id,id,conversation_id,created_at,? FROM messages WHERE id=?",params![input.bot_id,mid,super::store::label(support).map_err(err)?,message_id]).map_err(err)?;
+                    }
+                    if changed > 0 {
+                        saved_or_linked.insert(mid.clone());
+                        tx.execute(
+                            "UPDATE memory_items SET revision=revision+1,updated_at=? WHERE id=?",
+                            params![now(), mid],
+                        )
+                        .map_err(err)?;
+                        tx.execute("UPDATE bot_memory_state SET data_revision=data_revision+1 WHERE bot_id=?",[&input.bot_id]).map_err(err)?;
+                    }
+                }
+                mid
+            } else {
+                let mid = s.insert(&scope, &c.draft, false, None).map_err(err)?;
+                saved_or_linked.insert(mid.clone());
+                mid
+            };
+            if p.pending || protected || locked_topic {
+                if !was_duplicate {
+                    tx.execute(
+                        "UPDATE memory_items SET status='pending' WHERE id=?",
+                        [&mid],
+                    )
+                    .map_err(err)?;
+                }
+            } else if let Some(old) = old {
+                if old.id == mid {
+                    ids.push(mid);
+                    continue;
+                }
+                if c.action == ChangeAction::Correction {
+                    s.restrict_automatic_correction(&scope, &old.reference(), &input.job_id)
+                        .map_err(err)?;
+                }
+                let state = if c.action == ChangeAction::Correction {
+                    "invalid"
+                } else {
+                    "superseded"
+                };
+                tx.execute("UPDATE memory_items SET status=?,valid_to=CASE WHEN ?='superseded' AND ? IS NOT NULL THEN ? ELSE valid_to END,revision=revision+1,updated_at=? WHERE id=? AND manual_lock=0 AND origin='automatic'",params![state,state,c.draft.valid_from,c.draft.valid_from,now(),old.id]).map_err(err)?;
+                tx.execute(
+                    "UPDATE memory_items SET supersedes_id=? WHERE id=?",
+                    params![old.id, mid],
+                )
+                .map_err(err)?;
+            }
+            ids.push(mid);
+        }
+        let (lane, consent): (String, Option<String>) = tx
+            .query_row(
+                "SELECT lane,consent_id FROM memory_jobs WHERE job_id=?",
+                [&input.job_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(err)?;
+        if lane == "live" {
+            let baseline: i64 = tx
+                .query_row(
+                    "SELECT auto_from_seq FROM bot_memory_state WHERE bot_id=?",
+                    [&input.bot_id],
+                    |r| r.get(0),
+                )
+                .map_err(err)?;
+            let current=tx.query_row("SELECT consumed_seq FROM memory_progress WHERE bot_id=? AND conversation_id=? AND lane='live'",params![input.bot_id,input.conversation_id],|r|r.get::<_,i64>(0)).optional().map_err(err)?.unwrap_or(baseline);
+            if current != input.from_seq {
+                return Err("cursor_conflict".into());
+            }
+            tx.execute("INSERT INTO memory_progress(bot_id,conversation_id,lane,consumed_seq) VALUES(?,?,'live',?) ON CONFLICT(bot_id,conversation_id,lane) DO UPDATE SET consumed_seq=excluded.consumed_seq",params![input.bot_id,input.conversation_id,input.to_seq]).map_err(err)?;
+        } else if lane == "backfill" && tx.execute("UPDATE memory_backfill_consent SET consumed_seq=? WHERE consent_id=? AND bot_id=? AND consumed_seq=?",params![input.to_seq,consent,input.bot_id,input.from_seq]).map_err(err)?!=1 {
+            return Err("consent_conflict".into())
+        }
+        let mut diagnostics = plan.diagnostics;
+        diagnostics.saved_or_linked_memories = Some(saved_or_linked.len());
+        let receipt = JobCommitReceipt {
+            job_id: input.job_id.clone(),
+            memory_ids: ids,
+            consumed_seq: input.to_seq,
+            diagnostics: Some(diagnostics),
+        };
+        tx.execute("UPDATE memory_jobs SET status='succeeded',result_json=?,lease_owner=NULL,lease_until=NULL,error_code=NULL WHERE job_id=?",params![encode(&receipt).map_err(err)?,input.job_id]).map_err(err)?;
+        tx.commit().map_err(err)?;
+        Ok(receipt)
+    }
+}

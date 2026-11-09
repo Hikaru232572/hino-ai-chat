@@ -1,0 +1,24 @@
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+.superpowers/
+.impeccable/review/
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite-*
+*.key
+*.log
+artifacts/
+.local/
+resources/THIRD_PARTY_NOTICES.txt
+src-tauri/resources/agent-sdk/node.exe
+src-tauri/resources/agent-sdk/node_modules/
+src-tauri/resources/agent-sdk/package.json
+src-tauri/resources/agent-sdk/package-lock.json
+
+# 本机插件运行件及生成的包
+plugins/wallpaper-engine/media/bin/
+*.hino-plugin

@@ -1,0 +1,11 @@
+﻿{
+    "platformVersion":  "0.3.317",
+    "sdkVersion":  "0.3.317",
+    "platformIntegrity":  "sha512-BPxd/DV67LOmPFcq9zrxvs0siTejMGuZDI4sisjFNTssl/Qqma26BXGdHejQlqJqksuzurx+MPq4Jxtzx5UIZw==",
+    "nodeSha256":  "9a4eb5f1c29c6a2e93852ead46b999e284a6a5ca8bab4d4e241d587d025a52de",
+    "nodeVersion":  "24.18.0",
+    "cliVersion":  "2.1.317.0",
+    "sdkIntegrity":  "sha512-qoRB5svuBNXm5N5miBj3RS2JyA7daGcdOCopQIdJXMxaYREIvR7P1FFiFhSLwIjh61D9ir8f/8OFm5LyDJspEA==",
+    "schema":  1,
+    "nodeSource":  "https://nodejs.org/dist/v24.18.0/win-x64/node.exe"
+}

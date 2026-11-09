@@ -1,0 +1,266 @@
+#!/usr/bin/env node
+// Hino embedded Agent bridge. One process per turn. The first stdin line is the
+// turn config (including secrets, so they never appear on a command line). Later
+// lines are permission decisions. The bridge only translates SDK events; it does
+// not implement an agent loop.
+import path from 'node:path';
+import readline from 'node:readline';
+import { createRequire } from 'node:module';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const sdkRoot = process.env.HINO_AGENT_SDK_ROOT || here;
+const require = createRequire(import.meta.url);
+const sdkEntry = require.resolve('@anthropic-ai/claude-agent-sdk', {
+  paths: [sdkRoot],
+});
+const { query } = await import(pathToFileURL(sdkEntry).href);
+
+const emit = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
+const finish = (code) => {
+  process.stdout.end(() => process.exit(code));
+};
+
+const HINO_READ = new Set([
+  'mcp__hino_memory__search_hino_memory',
+  'mcp__hino_memory__find_weather_locations',
+  'mcp__hino_memory__get_weather',
+  'mcp__hino_memory__get_codex_task',
+  'mcp__hino_memory__get_local_time',
+  'mcp__hino_memory__list_reminders',
+  'mcp__hino_memory__approve_tool',
+]);
+// Rust approves these itself before performing the side effect.
+const HINO_WRITE = new Set([
+  'mcp__hino_memory__delegate_codex',
+  'mcp__hino_memory__create_reminder',
+  'mcp__hino_memory__cancel_reminder',
+]);
+// Claude Code acceptEdits semantics: auto-approve file edits only.
+const HINO_EDIT = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+
+let config = null;
+let abortController = null;
+let apiKey = '';
+let secrets = [];
+let seq = 0;
+const pending = new Map();
+const plans = new Map();
+let started = false;
+let aborted = false;
+
+const redact = (text) => secrets.filter(Boolean).reduce(
+  (value, secret) => value.split(secret).join('<redacted>'), String(text));
+
+function requestPermission(payload) {
+  const requestId = String(++seq);
+  emit({ type: 'permission_request', requestId, ...payload });
+  return new Promise((resolve) => pending.set(requestId, resolve));
+}
+
+function resolvePending(decision) {
+  for (const resolve of pending.values()) resolve(decision);
+  pending.clear();
+}
+
+function cachePlan(message) {
+  if (message.type !== 'assistant') return;
+  for (const block of message.message?.content ?? []) {
+    if (block.type === 'tool_use' && block.name === 'ExitPlanMode') {
+      if (typeof block.input?.plan === 'string') {
+        plans.set(block.id, block.input.plan);
+      }
+    }
+  }
+}
+
+async function canUseTool(toolName, input, options) {
+  if (toolName === 'AskUserQuestion') {
+    const decision = await requestPermission({
+      kind: 'ask',
+      toolName,
+      toolUseID: options?.toolUseID ?? '',
+      input,
+      questions: input?.questions ?? [],
+    });
+    if (!decision.allow) {
+      return {
+        behavior: 'deny',
+        message: decision.reason || '用户没有回答这些问题。',
+        interrupt: false,
+      };
+    }
+    if (!decision.answers || typeof decision.answers !== 'object') {
+      return {
+        behavior: 'deny',
+        message: '没有收到回答，不能代替用户作答。',
+        interrupt: false,
+      };
+    }
+    return {
+      behavior: 'allow',
+      updatedInput: { ...input, answers: decision.answers },
+    };
+  }
+  if (toolName === 'ExitPlanMode') {
+    const plan = plans.get(options?.toolUseID) ?? null;
+    const decision = await requestPermission({
+      kind: 'plan',
+      toolName,
+      toolUseID: options?.toolUseID ?? '',
+      input,
+      plan,
+    });
+    if (!decision.allow) {
+      return {
+        behavior: 'deny',
+        message: decision.reason || '用户拒绝批准该计划，请继续修改计划。',
+        interrupt: false,
+      };
+    }
+    if (typeof plan !== 'string' || !plan.trim()) {
+      return {
+        behavior: 'deny',
+        message: '计划正文缺失，禁止批准；请重新提交计划。',
+        interrupt: false,
+      };
+    }
+    return { behavior: 'allow', updatedInput: input };
+  }
+  if (HINO_WRITE.has(toolName) || HINO_READ.has(toolName)) {
+    return { behavior: 'allow', updatedInput: input };
+  }
+  if (config.permissionMode === 'acceptEdits' && HINO_EDIT.has(toolName)) {
+    return { behavior: 'allow', updatedInput: input };
+  }
+  if (config.fullAccess) {
+    return { behavior: 'allow', updatedInput: input };
+  }
+  const decision = await requestPermission({
+    kind: 'tool',
+    toolName,
+    toolUseID: options?.toolUseID ?? '',
+    input,
+  });
+  return decision.allow
+    ? { behavior: 'allow', updatedInput: input }
+    : {
+        behavior: 'deny',
+        message:
+          decision.reason ||
+          '用户拒绝本次操作；不得重试或换工具绕过授权。',
+        interrupt: false,
+      };
+}
+
+async function runTurn() {
+  abortController = new AbortController();
+  const handle = query({
+    prompt: config.prompt,
+    options: {
+      cwd: config.cwd,
+      env: config.env,
+      model: config.model,
+      resume: config.resume ?? undefined,
+      permissionMode: config.permissionMode,
+      includePartialMessages: true,
+      systemPrompt: {
+        type: 'preset',
+        preset: 'claude_code',
+        append: config.systemPromptAppend,
+      },
+      settingSources: ['user', 'project', 'local'],
+      mcpServers: config.mcpServers,
+      plugins: config.plugins,
+      allowedTools: config.allowedTools,
+      settings: config.settings,
+      canUseTool,
+      abortController,
+      stderr: (line) => process.stderr.write(`${redact(line)}\n`),
+    },
+  });
+  try {
+    for await (const message of handle) {
+      cachePlan(message);
+      emit({ type: 'sdk', message });
+    }
+  } catch (error) {
+    if (aborted || abortController.signal.aborted) {
+      emit({ type: 'stopped' });
+    } else {
+      emit({ type: 'error', message: redact(error?.stack || error) });
+      finish(1);
+      return;
+    }
+  }
+  finish(0);
+}
+
+function start(line) {
+  if (started) return;
+  started = true;
+  let parsed;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    emit({ type: 'error', message: 'Agent 桥配置不是合法 JSON。' });
+    finish(1);
+    return;
+  }
+  if (parsed?.type !== 'start') {
+    emit({ type: 'error', message: 'Agent 桥缺少启动配置。' });
+    finish(1);
+    return;
+  }
+  config = parsed;
+  apiKey = config.env?.ANTHROPIC_API_KEY ?? '';
+  const auth = config.mcpServers?.hino_memory?.headers?.Authorization ?? '';
+  secrets = [apiKey, auth, auth.startsWith('Bearer ') ? auth.slice(7) : auth];
+  runTurn();
+}
+
+function handleLine(line) {
+  if (!started) {
+    start(line);
+    return;
+  }
+  let value;
+  try {
+    value = JSON.parse(line);
+  } catch {
+    emit({ type: 'error', message: 'Agent 桥收到非 JSON 输入。' });
+    return;
+  }
+  if (value.type === 'decision') {
+    const resolve = pending.get(value.requestId);
+    if (resolve) {
+      pending.delete(value.requestId);
+      resolve({
+        allow: value.allow === true,
+        answers: value.answers,
+        reason: value.reason,
+      });
+    }
+    return;
+  }
+  if (value.type === 'stop' || value.type === 'shutdown') {
+    aborted = true;
+    resolvePending({ allow: false, reason: '本轮已停止。' });
+    abortController?.abort();
+    rl.close();
+  }
+}
+
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', handleLine);
+rl.on('close', () => {
+  if (started) {
+    aborted = true;
+    resolvePending({ allow: false, reason: '本轮已停止。' });
+    abortController?.abort();
+  }
+});
+process.on('unhandledRejection', (error) => {
+  emit({ type: 'error', message: redact(error?.stack || error) });
+  finish(1);
+});

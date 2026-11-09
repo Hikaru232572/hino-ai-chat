@@ -1,0 +1,52 @@
+{
+  "manifestVersion": 1,
+  "pluginApi": 1,
+  "id": "example-surface",
+  "name": "前端背景示例",
+  "version": "1.0.0",
+  "description": "用包内前端页面渲染背景，并通过宿主桥保存配置。",
+  "capabilities": ["appearance", "ui", "media"],
+  "appearance": {
+    "kind": "surface",
+    "entry": "ui/background.html"
+  },
+  "ui": {
+    "entry": "ui/settings.html",
+    "title": "背景设置"
+  },
+  "config": [
+    {
+      "key": "panelAlpha",
+      "label": "面板不透明度",
+      "kind": "range",
+      "default": 78,
+      "min": 40,
+      "max": 100
+    },
+    {
+      "key": "panelBlur",
+      "label": "面板模糊",
+      "kind": "range",
+      "default": 12,
+      "min": 0,
+      "max": 40
+    },
+    {
+      "key": "label",
+      "label": "角标文字",
+      "kind": "text",
+      "default": "Hino 插件背景"
+    },
+    {
+      "key": "mediaPath",
+      "label": "媒体相对路径",
+      "kind": "text",
+      "default": "media/flower.mp4"
+    }
+  ],
+  "restart": {
+    "enable": false,
+    "disable": false,
+    "update": false
+  }
+}

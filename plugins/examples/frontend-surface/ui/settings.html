@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh">
+  <head>
+    <meta charset="utf-8" />
+    <title>背景设置</title>
+    <link rel="stylesheet" href="./settings.css" />
+  </head>
+  <body>
+    <main>
+      <img id="mark" src="../assets/icon.png" alt="" />
+      <h2>背景设置</h2>
+      <p>这个页面由插件包内的 HTML、CSS、字体和图片组成。</p>
+      <label>
+        面板不透明度
+        <input id="alpha" type="range" min="40" max="100" step="1" />
+      </label>
+      <label>
+        角标文字
+        <input id="labelText" type="text" />
+      </label>
+      <button id="save" type="button">保存设置</button>
+      <span id="status">加载中</span>
+    </main>
+    <script src="./bridge.js"></script>
+    <script src="./settings.js"></script>
+  </body>
+</html>

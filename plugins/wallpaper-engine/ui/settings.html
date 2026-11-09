@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>壁纸引擎设置</title>
+    <link rel="stylesheet" href="./settings.css" />
+  </head>
+  <body>
+    <header class="head">
+      <div>
+        <h2>壁纸引擎</h2>
+        <p id="summary">正在读取本机壁纸库…</p>
+      </div>
+      <div class="actions">
+        <button id="refresh" type="button">重新扫描</button>
+        <button id="save" type="button" class="primary">保存</button>
+      </div>
+      <p id="status" role="status"></p>
+    </header>
+
+    <section id="roots" class="roots" aria-label="扫描目录"></section>
+    <p id="errors" class="errors" hidden></p>
+
+    <section id="scenePanel" class="scene-panel" aria-label="Scene 渲染状态" hidden>
+      <h3>Scene 渲染状态</h3>
+      <p id="sceneState">尚未收到渲染页状态。</p>
+      <p id="sceneError" class="scene-error"></p>
+      <div class="scene-actions">
+        <button id="sceneRetry" type="button">重试当前 Scene</button>
+        <label class="scene-upload">
+          导入自定义回退画面
+          <input id="customFrame" type="file" accept="image/png,image/jpeg,image/webp" />
+        </label>
+        <span id="customFrameNote" class="scene-note"></span>
+      </div>
+    </section>
+
+    <section class="library" aria-label="壁纸库">
+      <div class="filters">
+        <input id="search" type="search" aria-label="搜索壁纸" placeholder="搜索壁纸" />
+        <select id="typeFilter" aria-label="类型筛选">
+          <option value="">全部类型</option>
+          <option value="image">图片</option>
+          <option value="video">视频</option>
+          <option value="web">Web</option>
+          <option value="scene">Scene</option>
+        </select>
+        <label><input id="unsupported" type="checkbox" /> 显示不支持的类型</label>
+        <label><input id="showHidden" type="checkbox" /> 显示已隐藏</label>
+      </div>
+      <div class="toolbar" aria-label="批量操作">
+        <span id="pickedCount">已选 0 项</span>
+        <button id="playSelected" type="button">播放所选</button>
+        <button id="addRotation" type="button">加入轮播</button>
+        <button id="removeRotation" type="button">移出轮播</button>
+        <button id="hideSelected" type="button">隐藏</button>
+        <button id="restoreSelected" type="button">恢复</button>
+        <button id="deleteImported" type="button">删除导入</button>
+      </div>
+      <div id="grid" class="grid"></div>
+    </section>
+
+    <section id="rotationPanel" class="panel" aria-label="壁纸轮播">
+      <h3>壁纸轮播</h3>
+      <div class="filters">
+        <label class="check"><input id="rotationEnabled" type="checkbox" /> 启用轮播</label>
+        <label>
+          轮播间隔
+          <select id="rotationInterval">
+            <option value="1">1 分钟</option>
+            <option value="5">5 分钟</option>
+            <option value="15">15 分钟</option>
+            <option value="30">30 分钟</option>
+            <option value="60">1 小时</option>
+            <option value="120">2 小时</option>
+            <option value="360">6 小时</option>
+            <option value="720">12 小时</option>
+            <option value="1440">1 天</option>
+          </select>
+        </label>
+        <label>
+          轮播顺序
+          <select id="rotationOrder">
+            <option value="sequence">顺序</option>
+            <option value="random">随机</option>
+          </select>
+        </label>
+        <button id="rotationNext" type="button">立即切换下一张</button>
+      </div>
+      <ol id="rotationList" class="rotation-list"></ol>
+    </section>
+
+    <section id="importPanel" class="panel" aria-label="自定义壁纸导入">
+      <h3>自定义壁纸</h3>
+      <div class="scene-actions">
+        <label class="scene-upload">
+          导入图片
+          <input id="importImage" type="file" accept="image/png,image/jpeg,image/webp,image/gif" />
+        </label>
+        <label class="scene-upload">
+          导入视频
+          <input id="importVideo" type="file" accept="video/mp4,video/webm" />
+        </label>
+        <span id="importNote" class="scene-note">支持 PNG/JPEG/WebP/GIF 与 MP4/WebM。</span>
+      </div>
+    </section>
+
+    <section id="mediaPanel" class="panel" aria-label="系统媒体">
+      <h3>系统媒体</h3>
+      <div class="filters">
+        <label class="check"><input id="mediaAudio" data-key="mediaAudio" type="checkbox" /> 系统音频反应</label>
+        <label class="check"><input id="mediaNowPlaying" data-key="mediaNowPlaying" type="checkbox" /> 正在播放与封面</label>
+        <label class="check"><input id="mediaLyricsOnline" data-key="mediaLyricsOnline" type="checkbox" /> 在线歌词查询（默认关闭）</label>
+      </div>
+      <p id="mediaState" class="scene-note">媒体桥尚未启动。</p>
+    </section>
+
+    <section id="propsPanel" class="panel" aria-label="壁纸属性" hidden>
+      <h3 id="propsTitle">壁纸属性</h3>
+      <p class="scene-note">修改立即生效并按壁纸保存；可单项或全部恢复默认。</p>
+      <div id="propsList" class="props-list"></div>
+      <div class="scene-actions">
+        <button id="propsResetAll" type="button">全部恢复默认</button>
+      </div>
+    </section>
+
+    <section id="presetPanel" class="panel" aria-label="预设">
+      <h3>预设与配置迁移</h3>
+      <div class="scene-actions">
+        <button id="presetExportFile" type="button">导出预设文件</button>
+        <label class="scene-upload">
+          导入预设文件
+          <input id="presetFile" type="file" accept="application/json,.json" />
+        </label>
+        <span id="presetNote" class="scene-note"></span>
+      </div>
+      <textarea id="presetText" class="preset-text" spellcheck="false" placeholder="导出后可在此查看/复制；也可粘贴 JSON 预设后点击应用。"></textarea>
+      <div class="scene-actions">
+        <button id="presetApplyText" type="button">应用粘贴的预设</button>
+        <span id="presetPath" class="scene-note"></span>
+      </div>
+    </section>
+
+    <section class="options" aria-label="外观参数">
+      <label>
+        填充方式
+        <select id="fit" data-key="fit">
+          <option value="cover">裁剪铺满</option>
+          <option value="contain">完整显示</option>
+          <option value="fill">拉伸铺满</option>
+          <option value="center">居中原始尺寸</option>
+        </select>
+      </label>
+      <label class="check">
+        <input id="mute" data-key="mute" type="checkbox" />
+        视频静音
+      </label>
+      <label>
+        视频音量
+        <span class="row">
+          <input id="volume" data-key="volume" type="range" min="0" max="100" step="5" />
+          <output id="volumeOut"></output>
+        </span>
+      </label>
+      <label class="check">
+        <input id="paused" data-key="paused" type="checkbox" />
+        暂停播放（图片 / 视频 / Scene / Web）
+      </label>
+      <label>
+        播放倍速
+        <select id="playbackRate" data-key="playbackRate">
+          <option value="0.5">0.5×</option>
+          <option value="0.75">0.75×</option>
+          <option value="1">1×</option>
+          <option value="1.25">1.25×</option>
+          <option value="1.5">1.5×</option>
+          <option value="2">2×</option>
+        </select>
+      </label>
+      <label>
+        帧率档位（Scene / Web）
+        <select id="sceneFps" data-key="sceneFps">
+          <option value="60">60 fps</option>
+          <option value="30">30 fps</option>
+          <option value="15">15 fps</option>
+        </select>
+      </label>
+      <label>
+        幻灯片间隔（秒，0 = 跟随壁纸）
+        <span class="row">
+          <input id="pictureSlideSeconds" data-key="pictureSlideSeconds" type="range" min="0" max="600" step="5" />
+          <output id="pictureSlideSecondsOut"></output>
+        </span>
+      </label>
+      <label class="check">
+        <input id="flip" data-key="flip" type="checkbox" />
+        水平翻转
+      </label>
+      <label>
+        切换过渡
+        <select id="switchTransition" data-key="switchTransition">
+          <option value="cut">直接切换</option>
+          <option value="fade">淡入淡出</option>
+          <option value="push">推移</option>
+          <option value="wipe">擦除</option>
+          <option value="iris">圆形展开</option>
+          <option value="zoom">缩放</option>
+          <option value="bars">条纹</option>
+        </select>
+      </label>
+      <label>
+        背景压暗
+        <span class="row">
+          <input id="dim" data-key="dim" type="range" min="0" max="80" step="5" />
+          <output id="dimOut"></output>
+        </span>
+      </label>
+      <label class="check">
+        <input id="glass" data-key="glass" type="checkbox" />
+        侧栏与输入框玻璃
+      </label>
+      <p id="glassNote" class="scene-note wide">关闭玻璃后侧栏与输入框按 100% 不透明保存，壁纸继续播放；主对话区遮罩由宿主固定，当前不可调。</p>
+      <label>
+        面板不透明度
+        <span class="row">
+          <input id="panelAlpha" data-key="panelAlpha" type="range" min="40" max="100" step="1" />
+          <output id="panelAlphaOut"></output>
+        </span>
+      </label>
+      <label>
+        面板模糊
+        <span class="row">
+          <input id="panelBlur" data-key="panelBlur" type="range" min="0" max="40" step="1" />
+          <output id="panelBlurOut"></output>
+        </span>
+      </label>
+      <label class="wide">
+        额外壁纸目录
+        <input id="extraRoots" data-key="extraRoots" type="text" spellcheck="false" placeholder="多个目录用分号分隔" />
+      </label>
+    </section>
+
+    <script src="./bridge.js"></script>
+    <script src="./settings.js"></script>
+  </body>
+</html>

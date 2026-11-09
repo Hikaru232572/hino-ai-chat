@@ -1,0 +1,50 @@
+{
+  "version": "g2-synthetic-v3",
+  "synthetic": true,
+  "bots": [
+    "a",
+    "b",
+    "hino"
+  ],
+  "memory_facts": 150,
+  "memory_episodes": 60,
+  "adversarial_memories": 15,
+  "messages": 6000,
+  "queries": 210,
+  "per_category": {
+    "total": 30,
+    "dev": 10,
+    "blind": 20
+  },
+  "g2_gating_categories": [
+    "same_keyword",
+    "cross_session",
+    "state_change",
+    "no_evidence"
+  ],
+  "diagnostic_categories": [
+    "synonym",
+    "fuzzy"
+  ],
+  "not_implemented": [
+    "raw_history_verification",
+    "automatic_extraction",
+    "embedding"
+  ],
+  "alias_version": "memory-bigram-alias-v1",
+  "index_version": "memory-bigram-alias-topic-v2",
+  "ranking_version": "lexical-topic-evidence-v3",
+  "blind_policy": "Freeze before scoring; no blind-specific aliases/tuning. If used for tuning, replace blind split and bump version.",
+  "retired_holdout": [
+    "archive/queries.v1.retired.jsonl: negative injection 3/20",
+    "archive/queries.v2.retired.jsonl: cross-session sufficient18/20, negative injection2/20; both retired after general ranking/filter regression fixes"
+  ],
+  "gold_erratum": "Fuzzy required-fact text normalized to the corpus assertion '尚未确认实际成行'; queries/IDs unchanged; no ranking tuning.",
+  "files": {
+    "corpus.jsonl": "426a4cecdb05f27efedf68b39aa6381d82cf2fc79a248605acf66d24523cc54b",
+    "extraction.dev.jsonl": "edc66932250c5d662f59c8f8178cf25ce7de3443ddeff2c6a689bf25913abf93",
+    "extraction.test.jsonl": "41d911ea393f69637892d8c0ea58d5ce9d973ff0512e556aa73005ad7b05c5ab",
+    "queries.dev.jsonl": "9451286e6814ae1338c273f4eaf5cc7dd044e43bd91162aa60774a0a30d314b4",
+    "queries.test.jsonl": "8d959401d2cb1aa884067d1687ec87f339ba566a80f66ae5eef7b80aeeab90e4"
+  }
+}
