@@ -174,7 +174,7 @@ pub struct ValidatedPlan {
     pub(crate) scope: BotScope,
     pub(crate) draft: MemoryDraft,
     pub(crate) expected: ExpectedVersions,
-    pub(crate) source_digests: Vec<(String, String)>,
+    pub(crate) source_digests: Vec<(String, i64, String)>,
 }
 impl ValidatedPlan {
     pub fn expected_versions(&self) -> ExpectedVersions {

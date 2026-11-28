@@ -4,6 +4,7 @@ pub mod commands;
 pub mod control;
 pub mod control_commands;
 pub mod executor;
+mod evidence;
 mod history;
 pub mod history_commands;
 mod index;

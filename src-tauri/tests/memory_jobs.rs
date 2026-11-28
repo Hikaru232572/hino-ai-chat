@@ -2353,6 +2353,49 @@ fn j_exact_duplicate_keeps_new_independent_source_after_old_cleanup() {
         .any(|s| s.source_ref == "u2"));
 }
 
+#[test]
+fn j_duplicate_drafts_preserve_distinct_complete_partial_cohorts() {
+    let f = Fixture::new();
+    f.enable();
+    let mut saved = Vec::new();
+    for pair in [[1, 2], [3, 4]] {
+        f.turn(pair[0], "喜欢无糖咖啡", "complete");
+        f.turn(pair[1], "平时我也喜欢无糖咖啡", "complete");
+        let input = f.claim();
+        let mut candidate = proposal(&input, "平时喜欢无糖咖啡");
+        candidate.changes[0].draft.sources = pair
+            .into_iter()
+            .map(|n| SourceInput::Message {
+                message_id: format!("u{n}"),
+                support: SupportKind::Partial,
+            })
+            .collect();
+        let receipt = f.db.commit_memory_job(&input, UpdatePolicy::validate(&input, candidate).unwrap())
+            .unwrap();
+        saved.extend(receipt.memory_ids);
+    }
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved[0], saved[1]);
+    let store = f.db.memory_store();
+    let scope = store.scope("a").unwrap();
+    let remove = |source: &str| {
+        store.apply_user_mutation(
+            &scope,
+            UserMutation::RemoveSource {
+                operation_id: format!("remove-{source}"),
+                message_id: source.into(),
+            },
+        ).unwrap();
+    };
+    remove("u1");
+    let recall = MemoryRetriever::search(&store, &scope, "平时喜欢无糖咖啡", 5).unwrap();
+    assert_eq!(recall.items.len(), 1);
+    let eligible: Vec<_> = recall.items[0].sources.iter().map(|source| source.source_ref.as_str()).collect();
+    assert_eq!(eligible, ["u3", "u4"]);
+    remove("u3");
+    assert!(MemoryRetriever::search(&store, &scope, "平时喜欢无糖咖啡", 5).unwrap().items.is_empty());
+}
+
 #[tokio::test]
 async fn j_http_finish_metadata_and_usage_survive_incomplete_responses() {
     use std::io::{Read, Write};

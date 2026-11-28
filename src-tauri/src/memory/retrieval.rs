@@ -100,9 +100,11 @@ impl MemoryRetriever {
             {
                 continue;
             }
-            if !store.memory_allowed(scope, &item, &restrictions)?
-                || !matches!(item.epistemic, Epistemic::Asserted | Epistemic::Plan)
-            {
+            if !matches!(item.epistemic, Epistemic::Asserted | Epistemic::Plan) {
+                continue;
+            }
+            let sources = store.qualified_sources(scope, &item, &restrictions)?;
+            if sources.is_empty() {
                 continue;
             }
             let from = item
@@ -166,7 +168,6 @@ impl MemoryRetriever {
             if !seen.insert(format!("{duplicate:?}")) {
                 continue;
             }
-            let sources = store.sources(scope, &item.id)?;
             let evidence = if item.manual_lock { 0.2 } else { 0.1 };
             let age = chrono::DateTime::parse_from_rfc3339(&item.updated_at)
                 .map(|t| (now - t.with_timezone(&chrono::Utc)).num_days().max(0) as f64)

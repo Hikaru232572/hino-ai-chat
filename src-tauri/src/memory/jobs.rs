@@ -783,14 +783,7 @@ impl Db {
             let was_duplicate = duplicate.is_some();
             let mid = if let Some(mid) = duplicate {
                 if !p.pending && !protected && !locked_topic {
-                    let mut changed = 0;
-                    for SourceInput::Message {
-                        message_id,
-                        support,
-                    } in &c.draft.sources
-                    {
-                        changed+=tx.execute("INSERT OR IGNORE INTO memory_sources(bot_id,memory_id,source_kind,source_ref,live_message_id,conversation_ref,source_time,support_kind) SELECT ?,?,'message',id,id,conversation_id,created_at,? FROM messages WHERE id=?",params![input.bot_id,mid,super::store::label(support).map_err(err)?,message_id]).map_err(err)?;
-                    }
+                    let changed = s.attach_message_sources(&scope, &mid, &c.draft.sources).map_err(err)?;
                     if changed > 0 {
                         saved_or_linked.insert(mid.clone());
                         tx.execute(

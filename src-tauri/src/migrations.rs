@@ -4,7 +4,7 @@ use rusqlite::{types::ValueRef, Connection, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-pub(crate) const CURRENT_SCHEMA: i64 = 16;
+pub(crate) const CURRENT_SCHEMA: i64 = 17;
 fn db_error(_: rusqlite::Error) -> String {
     "数据库升级失败；已回滚，请保留原数据和备份。".into()
 }
@@ -94,6 +94,9 @@ impl Snapshot {
         }
         if version >= 16 {
             names.push("magpie_gateway");
+        }
+        if version >= 17 {
+            names.extend(["memory_support_groups", "memory_support_members"]);
         }
         for name in names {
             if name == "bots" && version < 2 {
@@ -266,6 +269,10 @@ fn migrate(c: &Connection, version: i64, path: Option<&Path>) -> Result<(), Stri
     }
     if version < 16 {
         tx.execute_batch(include_str!("../migrations/016_magpie_gateway.sql"))
+            .map_err(db_error)?;
+    }
+    if version < 17 {
+        tx.execute_batch(include_str!("../migrations/017_memory_evidence.sql"))
             .map_err(db_error)?;
     }
     before.verify(&tx)?;

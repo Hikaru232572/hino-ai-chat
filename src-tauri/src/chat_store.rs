@@ -639,6 +639,7 @@ impl Db {
                     .map(|m| m.content.as_str()),
             )
             .map_err(privacy_error)?;
+        let evidence_restrictions = store.restrictions(&p.scope).map_err(privacy_error)?;
         for batch in p.sources.chunks(100) {
             let view = store
                 .read_view(
@@ -703,7 +704,11 @@ impl Db {
                         || e.occurred_start != m.occurred_start
                         || e.valid_from != m.valid_from
                         || e.valid_to != m.valid_to
-                        || e.sources != store.sources(&p.scope, &m.id).map_err(privacy_error)?
+                        || e.sources != store.qualified_sources(
+                            &p.scope,
+                            m,
+                            &evidence_restrictions,
+                        ).map_err(privacy_error)?
                     {
                         return Err(ContextError::Stale);
                     }

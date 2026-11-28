@@ -70,7 +70,7 @@ impl MemoryStore<'_> {
         Ok(())
     }
     pub(crate) fn sanitize_unusable_sources(&self, scope: &BotScope) -> Result<usize> {
-        let blocked=self.conn.execute("UPDATE memory_sources SET state='blocked' WHERE bot_id=? AND state<>'blocked' AND live_message_id IN (SELECT message_id FROM message_ai_state WHERE bot_id=? AND (ai_allowed=0 OR evidence_allowed=0 OR privacy_cancelled=1))",params![scope.id(),scope.id()])?;
+        let blocked = self.block_unusable_message_sources(scope)?;
         Ok(blocked + self.sanitize(scope)?.len())
     }
     /// Old assistant turns have no provenance. Block only an affected conversation
