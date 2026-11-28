@@ -359,7 +359,7 @@ textarea:focus {
   display: inline-grid;
   place-items: center;
   border-radius: 18px;
-  background: var(--accent);
+  background: transparent;
   color: var(--canvas);
   flex-shrink: 0;
 }
@@ -1894,7 +1894,7 @@ textarea:focus {
   max-height: 100%;
 }
 .bot-avatar.hino-avatar {
-  background: var(--accent);
+  background: transparent;
   color: var(--canvas);
 }
 .bot-avatar.large {
