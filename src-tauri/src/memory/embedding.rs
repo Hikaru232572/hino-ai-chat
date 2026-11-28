@@ -622,6 +622,106 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires a configured local Python interpreter"]
+    async fn warm_worker_timeout_preserves_dated_lexical_evidence() {
+        let python = PathBuf::from(std::env::var_os("HINO_MEMORY_EMBEDDING_PYTHON").unwrap());
+        let mut command = Command::new(&python);
+        command
+            .args([
+                "-I",
+                "-B",
+                "-u",
+                "-c",
+                "import sys, time; print('ready'); sys.stdin.buffer.readline(); time.sleep(5)",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        let mut child = command.spawn().unwrap();
+        let mut worker = Worker {
+            input: child.stdin.take().unwrap(),
+            output: BufReader::new(child.stdout.take().unwrap()),
+            _child: child,
+        };
+        assert_eq!(worker.line(16).await.unwrap(), b"ready");
+
+        let db = Db::memory().unwrap();
+        let store = db.memory_store();
+        let scope = store.scope("hino").unwrap();
+        let mut expected = None;
+        for (day, body) in [(18, "云桥展览从铜门入场。"), (19, "云桥展览从银门入场。")]
+        {
+            let mut draft = MemoryDraft::fact(body, vec![]);
+            draft.topic_key = Some("云桥展览".into());
+            draft.occurred_start = Some(format!("2030-07-{day}T08:00:00+08:00"));
+            let receipt = store
+                .apply_user_mutation(
+                    &scope,
+                    UserMutation::Add {
+                        operation_id: id(),
+                        draft,
+                    },
+                )
+                .unwrap();
+            if day == 19 {
+                expected = receipt.affected_ids.into_iter().next();
+            }
+        }
+        store.sync_memory_index(&scope).unwrap();
+        let indexed = capture(&store, scope, vec![], 0).unwrap();
+        assert_eq!(indexed.pending.len(), 2);
+        let mut vector = vec![0.0; DIMENSION];
+        vector[0] = 1.0;
+        persist(
+            &db,
+            &indexed.scope,
+            indexed.versions,
+            &indexed.pending,
+            vec![vector; 2],
+        )
+        .unwrap();
+        let mut state = AppState::new(Ok(db));
+        state.embedding = Runtime {
+            bundle: Some((std::env::current_dir().unwrap(), python)),
+            ..Runtime::default()
+        };
+        state.embedding.slot.lock().await.worker = Some(worker);
+
+        let question = "2030-07-19 云桥展览在哪里入场？";
+        let start = Instant::now();
+        let hits = state
+            .embedding
+            .search(&state, "hino", None, None, question)
+            .await;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= QUERY_WAIT && elapsed < Duration::from_secs(2),
+            "{elapsed:?}"
+        );
+        assert!(hits.memory.is_empty() && hits.history.is_empty());
+        state
+            .with_db(|db| {
+                let store = db.memory_store();
+                let scope = store.scope("hino").unwrap();
+                let plan = QueryPlan::build(&store, &scope, question, &[]).unwrap();
+                let result = query::recall(&store, &scope, &plan, &hits).unwrap();
+                let recalled = result
+                    .memory
+                    .items
+                    .iter()
+                    .map(|i| i.memory.id.clone())
+                    .collect::<Vec<_>>();
+                assert_eq!(recalled, [expected.unwrap()]);
+                Ok(())
+            })
+            .unwrap();
+        println!("Dated lexical recall after warm local embedding timeout: {elapsed:?}");
+    }
+
+    #[tokio::test]
     #[ignore = "requires pinned local BGE and Python runtime"]
     async fn pinned_bge_cold_fallback_then_dense_hits() {
         use std::time::Instant;

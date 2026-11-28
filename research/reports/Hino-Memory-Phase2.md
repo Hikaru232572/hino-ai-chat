@@ -59,7 +59,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/run-dev.ps1 -Lane memo
 |---|---|
 | 阶段一相关基线 | 78 项通过，含原 `memory_quality` 5 项。 |
 | 阶段二 Rust 集成 | 201 项通过。普通 HTTP 验证实际请求体及撤回，回环 Magpie 和打包 SDK／CLI 验证授权前后和重定向。历史、迁移、当前值、Agent 和插件相关回归通过。 |
-| Rust 库单测 | 64 项通过，另运行 1 项需本机 BGE 工件的探针。覆盖向量撤回和迟到写入、有效期结束当天、MCP 补查预算及已有交付栅栏。 |
+| Rust 库单测 | 64 项通过，另显式运行两项本机探针，BGE 实模检索与热运行时超时降级均通过。覆盖向量撤回和迟到写入、有效期结束当天、MCP 补查预算及已有交付栅栏。 |
 | 前端 | 类型检查通过，9 个测试文件共 48 项通过，生产构建成功。 |
 | 桌面历史 | 记忆开发窗口、标识、数据与 WebView2 路径、合法结果和两项排除条件实测通过。测试用开发实例已退出。 |
 
@@ -69,11 +69,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/run-dev.ps1 -Lane memo
 & $testExe --test-threads=1
 $env:HINO_MEMORY_EMBEDDING_DIR = Join-Path $PWD '.local/phase2-models'
 $env:HINO_MEMORY_EMBEDDING_PYTHON = (Get-Command python).Source
+& $testExe memory::embedding::tests::warm_worker_timeout_preserves_dated_lexical_evidence --exact --ignored --nocapture
 & $testExe memory::embedding::tests::pinned_bge_cold_fallback_then_dense_hits --exact --ignored --nocapture
 Push-Location $env:HINO_MEMORY_EMBEDDING_DIR
 foreach ($model in @('bgeint8', 'e5int8', 'qwen4')) { python -IB bench.py $model }
 Pop-Location
 ```
+
+热运行时超时探针使用本机的合成工作进程。进程就绪后刻意延迟回应，前台约 124 ms 后得到空向量结果，词法与显式事件日期仅召回指定日期的原文。
 
 ## 阶段三入口
 
