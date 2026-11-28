@@ -349,10 +349,47 @@ pub async fn send(
         &text,
         compatibility_binding.as_deref(),
         permission_mode,
-        &mut |e| channel.send(e).map_err(|_| "聊天窗口已关闭。".into()),
+        &mut ChatEventTarget::Desktop(channel),
         |url, cancel| async move { crate::proxy::client_for_url(&url, &cancel).await },
     )
     .await
+}
+
+enum ChatEventTarget<'a> {
+    Desktop(Channel<ChatEvent>),
+    Callback(&'a mut (dyn FnMut(ChatEvent) -> Result<(), String> + Send)),
+}
+
+impl ChatEventTarget<'_> {
+    fn emit(&mut self, event: ChatEvent) -> Result<(), String> {
+        match self {
+            Self::Desktop(channel) => channel.send(event).map_err(|_| "聊天窗口已关闭。".into()),
+            Self::Callback(emit) => emit(event),
+        }
+    }
+
+    fn publish(
+        &mut self,
+        state: &AppState,
+        prepared: &PreparedContext,
+        cancel: &CancellationToken,
+        event: ChatEvent,
+    ) -> Result<(), String> {
+        use crate::dispatch::RequestDispatcher;
+        match self {
+            Self::Desktop(channel) => RequestDispatcher::with_chat_handoff(state, prepared, cancel, |_| {
+                channel.send(event).map_err(|_| "聊天窗口已关闭。".into())
+            }),
+            Self::Callback(emit) => {
+                // A host adapter may synchronously re-enter the application.
+                // Transfer the event before invoking arbitrary callback code.
+                let handoff = RequestDispatcher::with_chat_handoff(
+                    state, prepared, cancel, |_| Ok(event),
+                )?;
+                emit(handoff)
+            }
+        }
+    }
 }
 
 /// Shared production coordinator; the resolver and event sink are host adapters.
@@ -369,8 +406,10 @@ where
     F: FnOnce(String, CancellationToken) -> Fut,
     Fut: std::future::Future<Output = Result<reqwest::Client, String>>,
 {
-    send_events_with_permissions(state, conversation, model, text, compatibility_binding,
-        Default::default(), emit, resolve).await
+    send_events_with_permissions(
+        state, conversation, model, text, compatibility_binding,
+        Default::default(), &mut ChatEventTarget::Callback(emit), resolve,
+    ).await
 }
 
 async fn send_events_with_permissions<F, Fut>(
@@ -380,7 +419,7 @@ async fn send_events_with_permissions<F, Fut>(
     text: &str,
     compatibility_binding: Option<&str>,
     permission_mode: crate::tool_permission::AgentPermissionMode,
-    emit: &mut (dyn FnMut(ChatEvent) -> Result<(), String> + Send),
+    target: &mut ChatEventTarget<'_>,
     resolve: F,
 ) -> Result<(), String>
 where
@@ -397,7 +436,7 @@ where
         db.interpret_memory_control(&bot, Some(conversation), &request, text)
     })?;
     if let Some(control) = control {
-        emit(ChatEvent {
+        target.emit(ChatEvent {
             permission: None,
             kind: "local_control".into(),
             control: Some(control),
@@ -437,7 +476,7 @@ where
         issue: None,
         submitted: None,
     };
-    if emit(event.clone()).is_err() {
+    if target.emit(event.clone()).is_err() {
         cancel.cancel();
     }
     // Give stop_generation an opportunity before and after CPU-only preparation.
@@ -459,7 +498,7 @@ where
                 event.kind = "blocked".into();
                 event.error = Some(error);
                 event.submitted = Some(false);
-                let _ = emit(event);
+                let _ = target.emit(event);
                 return Ok(());
             }
         }
@@ -491,14 +530,14 @@ where
             event.error = Some(issue.to_string());
             event.issue = Some(issue);
             event.submitted = Some(false);
-            let _ = emit(event);
+            let _ = target.emit(event);
             return Ok(());
         }
     };
     state.register_context(&request, prepared.clone())?;
     event.kind = "notice".into();
     event.notice = Some(prepared.notice.clone());
-    if emit(event.clone()).is_err() {
+    if target.emit(event.clone()).is_err() {
         cancel.cancel();
     }
     event.notice = None;
@@ -520,7 +559,7 @@ where
         event.error = Some(issue.to_string());
         event.issue = Some(issue);
         event.submitted = Some(false);
-        let _ = emit(event);
+        let _ = target.emit(event);
         return Ok(());
     }
     let label = agent_model.as_ref()
@@ -539,7 +578,7 @@ where
                 ContextError::Stale
             });
             event.submitted = Some(false);
-            let _ = emit(event);
+            let _ = target.emit(event);
             return Ok(());
         }
     };
@@ -552,7 +591,7 @@ where
             .filter(|m| m.turn_id == turn)
             .collect(),
     );
-    if emit(event.clone()).is_err() {
+    if target.emit(event.clone()).is_err() {
         cancel.cancel();
     }
     event.messages = None;
@@ -570,35 +609,36 @@ where
                 crate::dispatch::DispatchEvent::Ready => {
                     let mut ready = event.clone();
                     ready.kind = "sending".into();
-                    return emit(ready);
+                    return target.emit(ready);
                 }
                   crate::dispatch::DispatchEvent::ContextReset => {
                       let mut reset = event.clone();
                       reset.kind = "agent_context_reset".into();
                       reset.status = Some("模型上下文已重新开始；Hino 消息记录保留。".into());
-                      return emit(reset);
+                      return target.emit(reset);
                   }
                 crate::dispatch::DispatchEvent::Permission(permission) => {
                     let mut waiting = event.clone();
                     waiting.kind = "tool_permission".into();
                     waiting.permission = Some(permission.clone());
-                    return emit(waiting);
+                    return target.publish(state, &prepared, &cancel, waiting);
                 }
                 crate::dispatch::DispatchEvent::Activity(activity) => {
                     let mut progress = event.clone();
                     progress.kind = "activity".into();
                     progress.status = Some(activity.into());
-                    return emit(progress);
+                    return target.publish(state, &prepared, &cancel, progress);
                 }
                 crate::dispatch::DispatchEvent::Text(text) => text,
             };
-            content.push_str(part);
             let mut delta = event.clone();
             delta.kind = "delta".into();
             delta.delta = Some(part.to_owned());
-            if emit(delta).is_err() {
+            if let Err(error) = target.publish(state, &prepared, &cancel, delta) {
                 cancel.cancel();
+                return Err(error);
             }
+            content.push_str(part);
             if last_save.elapsed() >= Duration::from_millis(500) {
                 state.with_db(|db| db.finish(&assistant, &content, "streaming", None))?;
                 last_save = Instant::now();
@@ -660,6 +700,64 @@ where
     if private {
         event.issue = Some(privacy_issue(state, &prepared));
     }
-    let _ = emit(event);
+    let _ = target.emit(event);
     Ok(())
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    fn turn() -> (AppState, Arc<PreparedContext>, CancellationToken) {
+        let db = Db::memory().unwrap();
+        let conversation = db.new_conversation(None).unwrap();
+        let context = Arc::new(ContextAssembler::assemble(
+            db.context_input(&conversation.id, crate::claude::MODEL, "合成回合").unwrap(),
+            None,
+        ).unwrap());
+        let state = AppState::new(Ok(db));
+        let cancel = CancellationToken::new();
+        state.begin_submission("synthetic", &conversation.id, cancel.clone()).unwrap();
+        state.register_context("synthetic", context.clone()).unwrap();
+        (state, context, cancel)
+    }
+
+    fn delta(context: &PreparedContext) -> ChatEvent {
+        ChatEvent {
+            kind: "delta".into(),
+            request_id: "synthetic".into(),
+            conversation_id: context.conversation.clone(),
+            message_id: "synthetic-reply".into(),
+            delta: Some("合成片段".into()),
+            status: None,
+            error: None,
+            messages: None,
+            notice: None,
+            control: None,
+            issue: None,
+            permission: None,
+            submitted: None,
+        }
+    }
+
+    #[test]
+    fn desktop_stream_handoff_obeys_the_database_order_without_waiting_for_cancel() {
+        let (state, context, cancel) = turn();
+        let (tx, rx) = mpsc::channel();
+        let mut sink = ChatEventTarget::Desktop(Channel::new(move |body| {
+            tx.send(body.deserialize::<serde_json::Value>().unwrap()).unwrap();
+            Ok(())
+        }));
+        sink.publish(&state, &context, &cancel, delta(&context)).unwrap();
+        {
+            let guard = state.db.lock().unwrap();
+            let store = guard.as_ref().unwrap().memory_store();
+            store.begin_privacy(&context.scope, "hold", vec![], true).unwrap();
+        }
+        assert!(!cancel.is_cancelled());
+        assert!(sink.publish(&state, &context, &cancel, delta(&context)).is_err());
+        assert_eq!(rx.try_recv().unwrap()["delta"], "合成片段");
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
 }
