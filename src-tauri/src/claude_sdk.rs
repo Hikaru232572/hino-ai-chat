@@ -5,7 +5,7 @@
 //! events and permission callbacks; Hino's agent loop stays in the SDK.
 use crate::chat::AppState;
 use crate::context::PreparedContext;
-use crate::dispatch::DispatchEvent;
+use crate::dispatch::{DispatchEvent, RequestDispatcher};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -539,14 +539,16 @@ pub async fn dispatch(
             }
         }
     });
-    write_line(&stdin, &config).await?;
     {
-        let active = state.active.lock().map_err(|_| "请求状态不可用。")?;
-        active
-            .as_ref()
-            .ok_or("请求已结束。")?
-            .network_started
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut pipe = stdin.lock().await;
+        RequestDispatcher::write_agent_input(
+            state,
+            prepared,
+            cancel,
+            &mut *pipe,
+            format!("{config}\n").as_bytes(),
+        )
+        .await?;
     }
     on_event(DispatchEvent::Ready)?;
     let mut output = crate::claude::Output::default();
@@ -561,10 +563,9 @@ pub async fn dispatch(
                     let request = request.ok_or("本轮记忆 MCP 服务已中断。")?;
                     state.with_db(|db| db.validate_context(prepared).map_err(|e| e.to_string()))?;
                     let result = crate::claude::call_tool(state, prepared, &request, cancel, on_event, true).await;
-                    if !cancel.is_cancelled() {
-                        state.with_db(|db| db.validate_context(prepared).map_err(|e| e.to_string()))?;
-                    }
-                    request.reply.send(result).map_err(|_| "本轮记忆检索连接已取消。")?;
+                    RequestDispatcher::send_tool_reply(
+                        state, prepared, cancel, request.reply, result,
+                    )?;
                     continue;
                 }
                 value = rx.recv() => match value {
@@ -611,7 +612,10 @@ pub async fn dispatch(
                             }
                         }
                     }
-                    write_line(&stdin, &reply).await?;
+                    let mut pipe = stdin.lock().await;
+                    RequestDispatcher::write_agent_input(
+                        state, prepared, cancel, &mut *pipe, format!("{reply}\n").as_bytes(),
+                    ).await?;
                 }
                 Some("sdk") => {
                     let message = &value["message"];

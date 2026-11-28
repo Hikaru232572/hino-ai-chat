@@ -74,7 +74,9 @@ pub async fn checked_send(
     gate: &mut SendGate<'_>,
 ) -> Result<reqwest::Response, String> {
     use std::future::Future;
-    let sending = request.send();
+    // RequestBuilder::send enters the HTTP client synchronously. Construct its
+    // transport future inside the first checked poll as well.
+    let sending = async move { request.send().await };
     tokio::pin!(sending);
     let checked = std::future::poll_fn(|cx| match gate(&mut || sending.as_mut().poll(cx)) {
         Ok(std::task::Poll::Ready(r)) => std::task::Poll::Ready(r.map_err(network_error)),

@@ -1,6 +1,19 @@
 //! All application requests carrying chat material enter through this dispatcher.
-use crate::{api, chat::AppState, context::PreparedContext, models::Endpoint};
-use std::future::Future;
+use crate::{
+    api,
+    chat::{Active, AppState},
+    context::PreparedContext,
+    models::Endpoint,
+};
+use std::{
+    future::{poll_fn, Future},
+    sync::atomic::Ordering,
+    task::Poll,
+};
+use tokio::{
+    io::{AsyncWrite, AsyncWriteExt},
+    sync::oneshot,
+};
 use tokio_util::sync::CancellationToken;
 
 pub struct RequestDispatcher;
@@ -12,6 +25,91 @@ pub enum DispatchEvent<'a> {
     Permission(&'a crate::tool_permission::Permission),
 }
 impl RequestDispatcher {
+    pub(crate) fn with_chat_handoff<T>(
+        state: &AppState,
+        prepared: &PreparedContext,
+        cancel: &CancellationToken,
+        handoff: impl FnOnce(&Active) -> Result<T, String>,
+    ) -> Result<T, String> {
+        // Called by the foreground coordinator before it enters final
+        // persistence. Match the scheduler's active -> DB order, and never
+        // retain a permit across a Pending poll.
+        let active = state.active.lock().map_err(|_| "请求状态不可用。")?;
+        let active = active
+            .as_ref()
+            .filter(|turn| {
+                turn.prepared
+                    .as_deref()
+                    .is_some_and(|p| std::ptr::eq(p, prepared))
+            })
+            .ok_or("请求已结束或上下文已变化。")?;
+        let db = state.db.lock().map_err(|_| "本地数据库状态不可用。")?;
+        db.as_ref()
+            .map_err(Clone::clone)?
+            .validate_context(prepared)
+            .map_err(|e| e.to_string())?;
+        if cancel.is_cancelled() || active.cancel.is_cancelled() {
+            return Err("请求已取消。".into());
+        }
+        handoff(active)
+    }
+
+    fn start_chat_handoff<T>(
+        state: &AppState,
+        prepared: &PreparedContext,
+        cancel: &CancellationToken,
+        handoff: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        Self::with_chat_handoff(state, prepared, cancel, |active| {
+            let result = handoff()?;
+            // A transport poll can hand off the current input before it
+            // reports Ready. This flag controls draft restoration.
+            active.network_started.store(true, Ordering::SeqCst);
+            Ok(result)
+        })
+    }
+
+    pub(crate) fn send_tool_reply(
+        state: &AppState,
+        prepared: &PreparedContext,
+        cancel: &CancellationToken,
+        reply: oneshot::Sender<Result<serde_json::Value, String>>,
+        result: Result<serde_json::Value, String>,
+    ) -> Result<(), String> {
+        Self::with_chat_handoff(state, prepared, cancel, |_| {
+            reply
+                .send(result)
+                .map_err(|_| "本轮记忆检索连接已取消。".into())
+        })
+    }
+
+    pub(crate) async fn write_agent_input(
+        state: &AppState,
+        prepared: &PreparedContext,
+        cancel: &CancellationToken,
+        writer: &mut (impl AsyncWrite + Unpin),
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        let writing = writer.write_all(bytes);
+        tokio::pin!(writing);
+        let checked = poll_fn(|cx| {
+            match Self::start_chat_handoff(state, prepared, cancel, || {
+                Ok(writing.as_mut().poll(cx))
+            }) {
+                Ok(Poll::Ready(result)) => {
+                    Poll::Ready(result.map_err(|e| format!("无法提交 Agent 输入：{e}")))
+                }
+                Ok(Poll::Pending) => Poll::Pending,
+                Err(error) => Poll::Ready(Err(error)),
+            }
+        });
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err("请求已取消。".into()),
+            result = checked => result,
+        }
+    }
+
     pub async fn dispatch_memory<F, Fut>(
         state: &AppState,
         input: &crate::memory::ExecutionInput,
@@ -165,25 +263,7 @@ impl RequestDispatcher {
                 }
                 on_event(DispatchEvent::Text(text))
             },
-            &mut |poll| {
-                state.with_db(|db| {
-                    db.validate_context(prepared).map_err(|e| e.to_string())?;
-                    if cancel.is_cancelled() {
-                        return Err("请求已取消。".into());
-                    }
-                    if let Some(active) = state
-                        .active
-                        .lock()
-                        .map_err(|_| "请求状态不可用。")?
-                        .as_ref()
-                    {
-                        active
-                            .network_started
-                            .store(true, std::sync::atomic::Ordering::SeqCst);
-                    }
-                    Ok(poll())
-                })
-            },
+            &mut |poll| Self::start_chat_handoff(state, prepared, cancel, || Ok(poll())),
         )
         .await?;
         if let Some((prompt, _)) = outcome.usage {
@@ -196,5 +276,254 @@ impl RequestDispatcher {
             })?;
         }
         Ok(outcome.status)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{context::ContextAssembler, db::Db};
+    use std::{sync::Arc, task::Poll};
+    use tokio::{
+        io::AsyncReadExt,
+        net::TcpListener,
+        sync::oneshot,
+        time::{timeout, Duration},
+    };
+
+    fn turn() -> (AppState, Arc<PreparedContext>, CancellationToken) {
+        let db = Db::memory().unwrap();
+        let conversation = db.new_conversation(None).unwrap();
+        let prepared = Arc::new(
+            ContextAssembler::assemble(
+                db.context_input(&conversation.id, crate::claude::MODEL, "合成测试")
+                    .unwrap(),
+                None,
+            )
+            .unwrap(),
+        );
+        let state = AppState::new(Ok(db));
+        let cancel = CancellationToken::new();
+        state
+            .begin_submission("synthetic", &conversation.id, cancel.clone())
+            .unwrap();
+        state
+            .register_context("synthetic", Arc::clone(&prepared))
+            .unwrap();
+        (state, prepared, cancel)
+    }
+
+    fn revoke_before_cancellation_notification(state: &AppState, prepared: &PreparedContext) {
+        let guard = state.db.lock().unwrap();
+        let store = guard.as_ref().unwrap().memory_store();
+        store
+            .begin_privacy(&prepared.scope, "hold", vec![], true)
+            .unwrap();
+    }
+
+    #[test]
+    fn stale_or_cancelled_tool_result_never_enters_reply_channel() {
+        for revoke in [false, true] {
+            let (state, prepared, cancel) = turn();
+            let (reply, mut received) = oneshot::channel();
+            let result = Ok(serde_json::json!({"content": "synthetic evidence"}));
+            if revoke {
+                revoke_before_cancellation_notification(&state, &prepared);
+                assert!(!cancel.is_cancelled());
+            } else {
+                cancel.cancel();
+            }
+            assert!(RequestDispatcher::send_tool_reply(&state, &prepared, &cancel, reply, result)
+                .is_err());
+            assert_eq!(
+                received.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            );
+        }
+    }
+
+    #[test]
+    fn tool_handoff_before_revocation_survives_but_no_new_handoff_is_allowed() {
+        let (state, prepared, cancel) = turn();
+        let (reply, mut received) = oneshot::channel();
+        let result = Ok(serde_json::json!({"content": "synthetic evidence"}));
+        RequestDispatcher::send_tool_reply(&state, &prepared, &cancel, reply, result.clone())
+            .unwrap();
+        revoke_before_cancellation_notification(&state, &prepared);
+        assert_eq!(received.try_recv(), Ok(result.clone()));
+        let (late, mut not_received) = oneshot::channel();
+        assert!(RequestDispatcher::send_tool_reply(&state, &prepared, &cancel, late, result)
+            .is_err());
+        assert_eq!(
+            not_received.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+    }
+
+    #[test]
+    fn another_turn_cannot_authorize_the_handoff() {
+        let (state, prepared, _cancel) = turn();
+        let other = state
+            .with_db(|db| {
+                let conversation = db.new_conversation(None)?;
+                ContextAssembler::assemble(
+                    db.context_input(&conversation.id, crate::claude::MODEL, "另一个合成对话")
+                        .map_err(|e| e.to_string())?,
+                    None,
+                )
+                .map_err(|e| e.to_string())
+            })
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let handed_off: Result<(), String> =
+            RequestDispatcher::with_chat_handoff(&state, &other, &cancel, |_| {
+                panic!("another conversation must not cross this turn's handoff")
+            });
+        assert!(handed_off.is_err());
+        assert_eq!(prepared.scope.id(), other.scope.id());
+    }
+
+    #[tokio::test]
+    async fn agent_pipe_rechecks_after_partial_write_before_finishing() {
+        let (state, prepared, cancel) = turn();
+        let (mut pipe, mut child) = tokio::io::duplex(1);
+        {
+            let writing = RequestDispatcher::write_agent_input(
+                &state,
+                &prepared,
+                &cancel,
+                &mut pipe,
+                b"synthetic\n",
+            );
+            tokio::pin!(writing);
+            assert!(matches!(futures_util::poll!(writing.as_mut()), Poll::Pending));
+            revoke_before_cancellation_notification(&state, &prepared);
+            assert!(!cancel.is_cancelled());
+            let mut prefix = [0; 1];
+            child.read_exact(&mut prefix).await.unwrap();
+            assert_eq!(&prefix, b"s");
+            assert!(writing.await.is_err());
+        }
+        drop(pipe);
+        let mut rest = Vec::new();
+        child.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn agent_launch_and_concurrent_revocation_share_the_handoff_order() {
+        use std::{
+            sync::{mpsc, TryLockError},
+            thread,
+            time::Duration,
+        };
+
+        let (state, prepared, cancel) = turn();
+        let (entered, entering) = mpsc::channel();
+        let (release, releasing) = mpsc::channel();
+        let (revoking, waiting) = mpsc::channel();
+        thread::scope(|scope| {
+            let launch = scope.spawn(|| {
+                RequestDispatcher::with_chat_handoff(&state, &prepared, &cancel, move |_| {
+                    entered.send(()).unwrap();
+                    releasing.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Ok(())
+                })
+            });
+            entering.recv_timeout(Duration::from_secs(5)).unwrap();
+            let holds_db = matches!(state.db.try_lock(), Err(TryLockError::WouldBlock));
+            let revoke = scope.spawn(|| {
+                revoking.send(()).unwrap();
+                revoke_before_cancellation_notification(&state, &prepared);
+            });
+            waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+            release.send(()).unwrap();
+            launch.join().unwrap().unwrap();
+            revoke.join().unwrap();
+            assert!(holds_db);
+        });
+        assert!(!state
+            .active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .network_started
+            .load(Ordering::SeqCst));
+        let late: Result<(), String> = RequestDispatcher::with_chat_handoff(
+            &state,
+            &prepared,
+            &cancel,
+            |_| panic!("a late CLI launch must never receive a stale system prompt"),
+        );
+        assert!(late.is_err());
+    }
+
+    #[tokio::test]
+    async fn agent_permission_input_preserves_the_answer_and_suppresses_a_cancelled_reply() {
+        let decision = "{\"type\":\"decision\",\"allow\":true,\"answers\":{\"question\":\"合成答复\"}}\n";
+        for cancelled in [false, true] {
+            let (state, prepared, cancel) = turn();
+            let (mut pipe, mut child) = tokio::io::duplex(256);
+            if cancelled {
+                cancel.cancel();
+            }
+            let write = RequestDispatcher::write_agent_input(
+                &state, &prepared, &cancel, &mut pipe, decision.as_bytes(),
+            )
+            .await;
+            drop(pipe);
+            let mut received = String::new();
+            child.read_to_string(&mut received).await.unwrap();
+            if cancelled {
+                assert!(write.is_err());
+                assert!(received.is_empty());
+            } else {
+                write.unwrap();
+                assert_eq!(received, decision);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn http_transport_never_opens_when_the_first_gate_is_revoked() {
+        let (state, prepared, cancel) = turn();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        revoke_before_cancellation_notification(&state, &prepared);
+        let result = api::checked_send(
+            client.post(url).body("synthetic"),
+            &cancel,
+            &mut |poll| RequestDispatcher::start_chat_handoff(&state, &prepared, &cancel, || Ok(poll())),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(!cancel.is_cancelled());
+        assert!(timeout(Duration::from_millis(100), listener.accept()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn pending_http_transport_rechecks_even_if_cancellation_notification_is_late() {
+        let (state, prepared, cancel) = turn();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut gate = |poll: &mut dyn FnMut() -> api::SendPoll| {
+            RequestDispatcher::start_chat_handoff(&state, &prepared, &cancel, || Ok(poll()))
+        };
+        let sending = api::checked_send(client.post(url).body("synthetic"), &cancel, &mut gate);
+        let provider = async {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut data = [0; 4096];
+            assert!(peer.read(&mut data).await.unwrap() > 0);
+            revoke_before_cancellation_notification(&state, &prepared);
+            peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await.unwrap();
+        };
+        let (result, ()) = timeout(Duration::from_secs(5), async { tokio::join!(sending, provider) })
+            .await.unwrap();
+        assert!(result.is_err());
+        assert!(!cancel.is_cancelled());
     }
 }

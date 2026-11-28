@@ -1,10 +1,17 @@
 //! One CLI process per chat turn; the existing chat coordinator owns persistence.
 use crate::{
-    chat::AppState, context::PreparedContext, db::Db, dispatch::DispatchEvent, models::Bot,
+    chat::AppState,
+    context::PreparedContext,
+    db::Db,
+    dispatch::{DispatchEvent, RequestDispatcher},
+    models::Bot,
 };
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
-use std::{path::{Path, PathBuf}, process::Stdio, sync::atomic::Ordering};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::Command,
@@ -540,9 +547,11 @@ pub async fn dispatch(
         .kill_on_drop(true);
     #[cfg(windows)]
     command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("无法启动 Claude Code：{e}"))?;
+    // The CLI gets the system prompt and resume ID at process creation. The
+    // draft is only submitted by the separate stdin handoff below.
+    let mut child = RequestDispatcher::with_chat_handoff(state, prepared, cancel, |_| {
+        command.spawn().map_err(|e| format!("无法启动 Claude Code：{e}"))
+    })?;
     let mut tree = Some(crate::codex_jobs::ProcessTree::attach(&child)?);
     let mut stderr = child.stderr.take().unwrap();
     let stderr_task = tokio::spawn(async move {
@@ -551,19 +560,15 @@ pub async fn dispatch(
     });
     let request = json!({"type":"user","message":{"role":"user","content":input},"parent_tool_use_id":null,"session_id":session});
     let mut stdin = child.stdin.take().unwrap();
-    stdin
-        .write_all(format!("{request}\n").as_bytes())
-        .await
-        .map_err(|e| format!("无法提交 CLI 输入：{e}"))?;
+    RequestDispatcher::write_agent_input(
+        state,
+        prepared,
+        cancel,
+        &mut stdin,
+        format!("{request}\n").as_bytes(),
+    )
+    .await?;
     drop(stdin);
-    {
-        let active = state.active.lock().map_err(|_| "请求状态不可用。")?;
-        active
-            .as_ref()
-            .ok_or("请求已结束。")?
-            .network_started
-            .store(true, Ordering::SeqCst);
-    }
     on_event(DispatchEvent::Ready)?;
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     let mut output = Output::default();
@@ -579,10 +584,7 @@ pub async fn dispatch(
                 let request = request.ok_or("本轮记忆 MCP 服务已中断。")?;
                 state.with_db(|db| db.validate_context(prepared).map_err(|e| e.to_string()))?;
                 let result = call_tool(state, prepared, &request, cancel, on_event, false).await;
-                if !cancel.is_cancelled() {
-                    state.with_db(|db| db.validate_context(prepared).map_err(|e| e.to_string()))?;
-                }
-                request.reply.send(result).map_err(|_| "本轮记忆检索连接已取消。")?;
+                RequestDispatcher::send_tool_reply(state, prepared, cancel, request.reply, result)?;
                 continue;
             }
             line = lines.next_line() => line.map_err(|e| format!("读取 CLI 输出失败：{e}"))?,
