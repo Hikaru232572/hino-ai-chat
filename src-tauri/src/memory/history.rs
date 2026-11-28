@@ -363,6 +363,18 @@ impl MemoryStore<'_> {
 
 pub struct HistoryRetriever;
 impl HistoryRetriever {
+    pub(super) fn dense(
+        store: &MemoryStore<'_>, scope: &BotScope, hits: &[super::embedding::HistoryHit],
+    ) -> Result<Vec<HistoryExcerpt>> {
+        hits.iter().filter_map(|hit| {
+            match store.history_excerpt(scope, &hit.id, hit.offset, hit.length) {
+                Ok(h) if h.revision == hit.revision => Some(Ok(h)),
+                Ok(_) | Err(MemoryError::Restricted) => None,
+                Err(error) => Some(Err(error)),
+            }
+        }).collect()
+    }
+
     pub fn search(
         store: &MemoryStore<'_>,
         scope: &BotScope,

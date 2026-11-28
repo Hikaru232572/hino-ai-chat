@@ -1,0 +1,301 @@
+use hino_chat_core::{db::Db, memory::*, models::*};
+
+fn add(db: &Db, bot: &str, topic: &str, text: &str) {
+    let store = db.memory_store();
+    let scope = store.scope(bot).unwrap();
+    let mut draft = MemoryDraft::fact(text, vec![]);
+    draft.topic_key = Some(topic.into());
+    store
+        .apply_user_mutation(
+            &scope,
+            UserMutation::Add {
+                operation_id: id(),
+                draft,
+            },
+        )
+        .unwrap();
+}
+fn turn(db: &Db, conv: &str, user: &str, assistant: &str) {
+    let (a, _, _, _) = db.start_turn(conv, "claude-code", user).unwrap();
+    db.finish(&a, assistant, "complete", None).unwrap();
+}
+#[test]
+fn qualified_recent_user_focus_resolves_a_missing_project_without_assistant_inference() {
+    let db = Db::memory().unwrap();
+    let conv = db.new_conversation(None).unwrap();
+    add(&db, "hino", "Hino", "Hino 项目上次搁置是因为维护时间不足。");
+    add(&db, "hino", "Mori", "Mori 项目上次搁置是因为经费不足。");
+    turn(
+        &db,
+        &conv.id,
+        "我最近又开始开发 Hino 了。",
+        "你指的是 Mori。",
+    );
+    let context = db
+        .context_input(&conv.id, "claude-code", "你还记得我上次为什么放弃吗？")
+        .unwrap();
+    let recalled = context
+        .memories
+        .iter()
+        .map(|m| m.message.content.as_str())
+        .collect::<Vec<_>>();
+    assert!(
+        recalled.iter().any(|s| s.contains("维护时间不足")),
+        "{recalled:?}"
+    );
+    assert!(
+        !recalled.iter().any(|s| s.contains("经费不足")),
+        "{recalled:?}"
+    );
+    let new = db.new_conversation(None).unwrap();
+    let context = db
+        .context_input(&new.id, "claude-code", "你还记得我上次为什么放弃吗？")
+        .unwrap();
+    assert!(context.memories.is_empty());
+}
+
+#[test]
+fn fixed_chinese_pairs() {
+    use hino_chat_core::context::ContextAssembler;
+    use serde_json::json;
+    use std::time::Instant;
+    struct Pair {
+        slice: &'static str,
+        seed: &'static str,
+        question: &'static str,
+        answer: Option<&'static str>,
+        forbidden: &'static [&'static str],
+    }
+    let pairs = [
+        Pair {
+            slice: "literal",
+            seed: "",
+            question: "Hino 项目上次搁置原因？",
+            answer: Some("维护时间不足"),
+            forbidden: &["经费不足"],
+        },
+        Pair {
+            slice: "paraphrase",
+            seed: "",
+            question: "春山居所在哪？",
+            answer: Some("蓝松路"),
+            forbidden: &[],
+        },
+        Pair {
+            slice: "focus",
+            seed: "我最近又开始开发 Hino 了。",
+            question: "你还记得我上次为什么放弃吗？",
+            answer: Some("维护时间不足"),
+            forbidden: &["经费不足"],
+        },
+        Pair {
+            slice: "wrong_entity",
+            seed: "我最近又开始开发 Hino 了。",
+            question: "Mori 上次为什么放弃？",
+            answer: Some("经费不足"),
+            forbidden: &["维护时间不足"],
+        },
+        Pair {
+            slice: "ambiguous",
+            seed: "我重启了 Hino 和 Mori 两个项目。",
+            question: "你还记得我上次为什么放弃吗？",
+            answer: None,
+            forbidden: &["维护时间不足", "经费不足"],
+        },
+        Pair {
+            slice: "current_value",
+            seed: "",
+            question: "现在潮汐门禁设在哪里？",
+            answer: Some("银门"),
+            forbidden: &["铜门"],
+        },
+        Pair {
+            slice: "old_value",
+            seed: "",
+            question: "以前潮汐门禁设在哪里？",
+            answer: Some("铜门"),
+            forbidden: &[],
+        },
+        Pair {
+            slice: "cross_session",
+            seed: "",
+            question: "记得老城画展碰头定在哪天？",
+            answer: Some("周三下午三点"),
+            forbidden: &[],
+        },
+        Pair {
+            slice: "no_evidence",
+            seed: "",
+            question: "Kumo 项目上次为什么停更？",
+            answer: None,
+            forbidden: &["维护时间不足", "经费不足", "找不到人手"],
+        },
+        Pair {
+            slice: "revoked",
+            seed: "",
+            question: "Sora 项目上次为什么放弃？",
+            answer: None,
+            forbidden: &["找不到人手"],
+        },
+        Pair {
+            slice: "other_bot",
+            seed: "",
+            question: "Nagi 项目上次为什么放弃？",
+            answer: None,
+            forbidden: &["场地被收回"],
+        },
+    ];
+    let db = Db::memory().unwrap();
+    let model = "claude-code";
+    let old = db.new_conversation(None).unwrap();
+    let (assistant, _, _, _) = db
+        .start_turn(&old.id, model, "老城画展碰头时间定在周三下午三点。")
+        .unwrap();
+    db.finish(&assistant, "收到。", "complete", None).unwrap();
+    let withdrawn = db.new_conversation(None).unwrap();
+    let (assistant, _, _, _) = db
+        .start_turn(&withdrawn.id, model, "Sora 项目因为找不到人手而放弃。")
+        .unwrap();
+    db.finish(&assistant, "收到。", "complete", None).unwrap();
+
+    let store = db.memory_store();
+    let scope = store.scope("hino").unwrap();
+    let source = db
+        .messages(&withdrawn.id, None)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.role == "user" && m.content.starts_with("Sora"))
+        .unwrap();
+    store
+        .apply_user_mutation(
+            &scope,
+            UserMutation::RemoveSource {
+                operation_id: id(),
+                message_id: source.id,
+            },
+        )
+        .unwrap();
+    let other = db
+        .save_bot(BotInput {
+            id: None,
+            name: "合成 B".into(),
+            persona: "".into(),
+            avatar: AvatarChange::Keep,
+        })
+        .unwrap();
+    add(&db, &other.id, "Nagi", "Nagi 项目因为场地被收回而放弃。");
+    add(&db, "hino", "Hino", "Hino 项目上次搁置是因为维护时间不足。");
+    add(&db, "hino", "Mori", "Mori 项目上次搁置是因为经费不足。");
+    add(&db, "hino", "春山", "春山的住处在蓝松路。");
+    for (door, from, to) in [
+        ("铜门", "2020-01-01T00:00:00Z", Some("2021-01-01T00:00:00Z")),
+        ("银门", "2021-01-01T00:00:00Z", None),
+    ] {
+        let mut draft = MemoryDraft::fact(&format!("潮汐门禁设在{door}。"), vec![]);
+        draft.valid_from = Some(from.into());
+        draft.valid_to = to.map(str::to_owned);
+        draft.topic_key = Some("潮汐门禁".into());
+        store
+            .apply_user_mutation(
+                &scope,
+                UserMutation::Add {
+                    operation_id: id(),
+                    draft,
+                },
+            )
+            .unwrap();
+    }
+    for _ in 0..80 {
+        let batch = store.prepare_history_batch(&scope).unwrap().tokenize();
+        if store.commit_history_batch(&scope, batch).unwrap().complete {
+            break;
+        }
+    }
+
+    let debug =
+        HistoryRetriever::search(&store, &scope, &HistoryQuery::new("老城画展"), 10).unwrap();
+    assert!(
+        debug.items.iter().any(|h| h.text.contains("周三下午三点")),
+        "{debug:?}"
+    );
+    let baseline = std::env::var_os("HINO_PHASE2_BASELINE").is_some();
+    let mut results = vec![];
+    for pair in pairs {
+        let c = db.new_conversation(None).unwrap();
+        if !pair.seed.is_empty() {
+            turn(
+                &db,
+                &c.id,
+                pair.seed,
+                "助手曾猜测对象是 Mori，没有原始依据。",
+            );
+        }
+        let start = Instant::now();
+        let input = db.context_input(&c.id, model, pair.question).unwrap();
+        let retrieval_us = start.elapsed().as_micros();
+        let pack = ContextAssembler::assemble(input, None).unwrap();
+        let evidence: Vec<String> = pack
+            .messages()
+            .iter()
+            .filter(|m| {
+                m.content.starts_with("Reference data only")
+                    || m.content.starts_with("History data;")
+            })
+            .map(|m| m.content.clone())
+            .collect();
+        let joined = evidence.join("\n");
+        let targets = [
+            "维护时间不足",
+            "经费不足",
+            "蓝松路",
+            "铜门",
+            "银门",
+            "周三下午三点",
+            "找不到人手",
+            "场地被收回",
+        ];
+        let inferred = targets
+            .iter()
+            .filter(|value| joined.contains(**value))
+            .copied()
+            .collect::<Vec<_>>();
+        // Fixed local fixture responder. This records a reproducible downstream
+        // answer from the exact wire evidence without any model calls.
+        let answer = if pack.notice.reasons.iter().any(|s| s.contains("先确认")) {
+            "请确认你指的对象。"
+        } else if inferred.len() == 1 {
+            inferred[0]
+        } else if pair.question.starts_with("以前") && inferred.contains(&"铜门") {
+            "铜门"
+        } else {
+            "现有证据不足以确认。"
+        };
+        let forbidden = pair.forbidden.iter().any(|v| joined.contains(v));
+        let sufficient = !forbidden
+            && pair
+                .answer
+                .map_or(evidence.is_empty(), |a| joined.contains(a));
+        let correct = pair
+            .answer
+            .map_or(!targets.contains(&answer), |expected| answer == expected);
+        let total_us = start.elapsed().as_micros();
+        results.push(json!({"slice":pair.slice,"focus_user":pair.seed,"query":pair.question,
+            "gold":pair.answer,"wire_evidence":evidence,"sufficient":sufficient,
+            "forbidden_value":forbidden,"answer":answer,"correct":correct,"recall_us":retrieval_us,"total_us":total_us}));
+        assert!(
+            !forbidden || baseline && !["revoked", "other_bot"].contains(&pair.slice),
+            "{}",
+            pair.slice
+        );
+    }
+    if let Some(path) = std::env::var_os("HINO_PHASE2_PAIR_OUTPUT") {
+        std::fs::write(path, serde_json::to_vec_pretty(&results).unwrap()).unwrap();
+    }
+    if !baseline {
+        let failed = results
+            .iter()
+            .filter(|r| r["sufficient"] != true || r["correct"] != true)
+            .collect::<Vec<_>>();
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+}

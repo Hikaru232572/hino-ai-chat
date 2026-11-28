@@ -25,7 +25,8 @@ pub struct Active {
 pub struct AppState {
     pub(crate) codex: crate::codex_jobs::Runtime,
     pub(crate) tool_permission: Mutex<Option<crate::tool_permission::Pending>>,
-    pub db: Mutex<Result<Db, String>>,
+    pub db: Arc<Mutex<Result<Db, String>>>,
+    pub(crate) embedding: crate::memory::embedding::Runtime,
     pub(crate) magpie: crate::magpie_state::MagpieState,
     pub active: Mutex<Option<Active>>,
     pub index_cancel: CancellationToken,
@@ -65,7 +66,8 @@ impl AppState {
         Self {
             codex: crate::codex_jobs::Runtime::default(),
             tool_permission: Mutex::new(None),
-            db: Mutex::new(database),
+            db: Arc::new(Mutex::new(database)),
+            embedding: crate::memory::embedding::Runtime::configured(),
             magpie: crate::magpie_state::MagpieState::default(),
             active: Mutex::new(None),
             index_cancel: CancellationToken::new(),
@@ -504,6 +506,11 @@ where
     } else {
         None
     };
+    let bot = state.with_db(|db| db.conversation_bot(conversation))?;
+    let dense = tokio::select! { biased;
+        _ = cancel.cancelled() => Default::default(),
+        hits = state.embedding.search(state, &bot, Some(conversation), Some(model), text) => hits,
+    };
     let prepared = if cancel.is_cancelled() {
         Err(ContextError::Cancelled)
     } else {
@@ -515,7 +522,7 @@ where
             }) {
                 Err(ContextError::Stale)
             } else {
-                db.prepare_remote_chat(conversation, model, text, compatibility_binding)
+                db.prepare_remote_chat_ranked(conversation, model, text, compatibility_binding, &dense)
             }
         }
     };

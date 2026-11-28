@@ -2,7 +2,7 @@ use axum::{
     extract::{OriginalUri, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
     Json, Router,
 };
 use hino_chat_core::{
@@ -83,14 +83,27 @@ async fn respond(
         .into_response()
 }
 
-async fn verify_runtime(runtime: &str, configured_model: &str, key: Option<&str>) {
+async fn verify_runtime(runtime: &str, configured_model: &str, key: Option<&str>, magpie: bool) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let url = format!("{origin}/v1");
+    let listed_model = configured_model.to_owned();
     let upstream = Arc::new(Upstream {
         expected_key: key.unwrap_or("hino-local-no-key").into(),
         ..Default::default()
     });
     let app = Router::new()
+        .route(
+            "/api/hello",
+            get(|| async { Json(json!({"name":"magpie"})) }),
+        )
+        .route(
+            "/v1/models",
+            get(move || {
+                let model = listed_model.clone();
+                async move { Json(json!({"data":[{"id":model,"reasoning_levels":["low"]}]})) }
+            }),
+        )
         .route("/v1/messages", post(respond))
         .route("/different-recipient", post(respond))
         .with_state(upstream.clone());
@@ -116,8 +129,20 @@ async fn verify_runtime(runtime: &str, configured_model: &str, key: Option<&str>
     let (previous, _, _, _) = db.start_turn(&conversation, "claude-code", LEGACY).unwrap();
     db.finish(&previous, "local previous reply", "complete", None)
         .unwrap();
-    let state = AppState::new(Ok(db));
     let sql = rusqlite::Connection::open(path).unwrap();
+    if magpie {
+        sql.execute(
+            "UPDATE magpie_gateway SET manual_url=? WHERE singleton=1",
+            [&origin],
+        )
+        .unwrap();
+        sql.execute(
+            "UPDATE agent_models SET provider='magpie',base_url=?,effort='low' WHERE id=?",
+            rusqlite::params![origin, entry.id],
+        )
+        .unwrap();
+    }
+    let state = AppState::new(Ok(db));
     for (text, authorize, redirect) in [
         ("SYNTHETIC_CURRENT_ONLY", false, false),
         ("SYNTHETIC_GRANTED", true, false),
@@ -209,16 +234,21 @@ async fn verify_runtime(runtime: &str, configured_model: &str, key: Option<&str>
 
 #[tokio::test]
 async fn bundled_sdk_respects_legacy_history_authorization_and_redirect_boundary() {
-    verify_runtime("sdk", MODEL, Some("synthetic-provider-key")).await;
+    verify_runtime("sdk", MODEL, Some("synthetic-provider-key"), false).await;
 }
 
 #[tokio::test]
 async fn bundled_cli_respects_legacy_history_authorization_and_redirect_boundary() {
-    verify_runtime("print", MODEL, Some("synthetic-provider-key")).await;
+    verify_runtime("print", MODEL, Some("synthetic-provider-key"), false).await;
 }
 
 #[tokio::test]
 async fn bundled_agent_accepts_the_configured_sonnet_alias() {
-    verify_runtime("sdk", "sonnet", None).await;
-    verify_runtime("print", "sonnet", None).await;
+    verify_runtime("sdk", "sonnet", None, false).await;
+    verify_runtime("print", "sonnet", None, false).await;
+}
+
+#[tokio::test]
+async fn loopback_magpie_chat_respects_history_grant_and_redirect_boundary() {
+    verify_runtime("sdk", MODEL, Some(hino_chat_core::magpie::CLIENT_KEY), true).await;
 }

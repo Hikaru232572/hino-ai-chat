@@ -199,6 +199,8 @@ pub struct PreparedContext {
     pub(crate) current: String,
     pub(crate) remote: Option<crate::memory::remote::RemoteChatPolicy>,
     pub(crate) replayable: bool,
+    pub(crate) recall_guidance: Option<&'static str>,
+    pub(crate) recall_budget: std::sync::Arc<std::sync::Mutex<crate::memory::query::RecallBudget>>,
     pub notice: ContextNotice,
 }
 impl PreparedContext {
@@ -477,6 +479,8 @@ impl ContextAssembler {
             current,
             remote: None,
             replayable: true,
+            recall_guidance: None,
+            recall_budget: std::sync::Arc::new(std::sync::Mutex::new(crate::memory::query::RecallBudget::local_lookup())),
             notice: ContextNotice {
                 mode: notice_mode.into(),
                 estimated_input: used,
