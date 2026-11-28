@@ -334,7 +334,8 @@ impl<'a> MemoryStore<'a> {
         if self.check_draft(&plan.scope, &plan.draft, false)? != plan.source_digests {
             return Err(MemoryError::Conflict);
         }
-        let mid = self.insert(&plan.scope, &plan.draft, false, None)?;
+        let recorded_at = self.next_memory_time()?;
+        let mid = self.insert(&plan.scope, &plan.draft, false, None, recorded_at)?;
         let memory = self.inspect(&plan.scope, &mid)?;
         let versions = self.versions(&plan.scope)?;
         tx.commit()?;
@@ -346,8 +347,9 @@ impl<'a> MemoryStore<'a> {
         d: &MemoryDraft,
         manual: bool,
         operation: Option<&str>,
+        recorded_at: i64,
     ) -> Result<String> {
-        self.insert_with_restore(scope, d, manual, operation, false)
+        self.insert_with_restore(scope, d, manual, operation, false, recorded_at)
     }
     pub(crate) fn insert_with_restore(
         &self,
@@ -356,6 +358,7 @@ impl<'a> MemoryStore<'a> {
         manual: bool,
         operation: Option<&str>,
         restored: bool,
+        recorded_at: i64,
     ) -> Result<String> {
         self.check_draft_with_restore(scope, d, manual, restored)?;
         let fp = fingerprint(d)?;
@@ -372,7 +375,7 @@ impl<'a> MemoryStore<'a> {
         } else {
             "pending"
         };
-        self.conn.execute("INSERT INTO memory_items(id,bot_id,kind,content,status,epistemic,topic_key,content_fingerprint,occurred_start,occurred_end,time_precision,time_zone,valid_from,valid_to,created_at,updated_at,created_revision,origin,manual_lock,algorithm_version) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![mid,scope.id(),label(&d.kind)?,d.content.trim(),status,label(&d.epistemic)?,d.topic_key,fp,d.occurred_start,d.occurred_end,d.time_precision,d.time_zone,d.valid_from,d.valid_to,time,time,generation,if manual{"manual"}else{"automatic"},manual,d.algorithm_version])?;
+        self.conn.execute("INSERT INTO memory_items(id,bot_id,kind,content,status,epistemic,topic_key,content_fingerprint,occurred_start,occurred_end,time_precision,time_zone,valid_from,valid_to,created_at,updated_at,created_revision,origin,manual_lock,algorithm_version,known_from_us,revision_reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'created')",params![mid,scope.id(),label(&d.kind)?,d.content.trim(),status,label(&d.epistemic)?,d.topic_key,fp,d.occurred_start,d.occurred_end,d.time_precision,d.time_zone,d.valid_from,d.valid_to,time,time,generation,if manual{"manual"}else{"automatic"},manual,d.algorithm_version,recorded_at])?;
         self.attach_message_sources(scope, &mid, &d.sources)?;
         if manual {
             self.conn.execute("INSERT INTO memory_sources(bot_id,memory_id,source_kind,source_ref,source_time,support_kind) VALUES(?,?,'manual',?,?,'full')",params![scope.id(),mid,operation.ok_or(MemoryError::InvalidInput)?,time])?;

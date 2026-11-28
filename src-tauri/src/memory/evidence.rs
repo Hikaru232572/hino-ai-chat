@@ -6,6 +6,12 @@ use super::{
 use rusqlite::params;
 use std::collections::BTreeMap;
 
+#[derive(Default)]
+pub(crate) struct QualifiedEvidence {
+    pub(crate) groups: Vec<String>,
+    pub(crate) sources: Vec<SourceRef>,
+}
+
 impl MemoryStore<'_> {
     pub(crate) fn evidence_message(&self, scope: &BotScope, id: &str) -> Result<SourceMessage> {
         let source = self.raw_message(scope, id)?;
@@ -134,17 +140,17 @@ impl MemoryStore<'_> {
         Ok(changes)
     }
 
-    pub(crate) fn qualified_sources(
+    pub(crate) fn qualified_evidence(
         &self,
         scope: &BotScope,
         item: &MemoryItem,
         restricted: &Restrictions,
-    ) -> Result<Vec<SourceRef>> {
+    ) -> Result<QualifiedEvidence> {
         if item.bot_id != scope.id()
             || !matches!(item.status, MemoryStatus::Active | MemoryStatus::Superseded)
             || restricted.memories.contains(&item.id)
         {
-            return Ok(Vec::new());
+            return Ok(QualifiedEvidence::default());
         }
         let fingerprint: String = self.conn.query_row(
             "SELECT content_fingerprint FROM memory_items WHERE bot_id=? AND id=?",
@@ -160,7 +166,7 @@ impl MemoryStore<'_> {
                 |row| row.get(0),
             )?;
             if !item.manual_lock || !restored {
-                return Ok(Vec::new());
+                return Ok(QualifiedEvidence::default());
             }
         }
 
@@ -221,12 +227,29 @@ impl MemoryStore<'_> {
                 members.1.push((id, source));
             }
         }
-        for (_, (required, members)) in groups {
+        let mut accepted = Vec::new();
+        for (group, (required, members)) in groups {
             if members.len() as i64 == required {
+                accepted.push(group);
                 result.extend(members);
             }
         }
-        Ok(result.into_values().cloned().collect())
+        Ok(QualifiedEvidence {
+            groups: accepted,
+            sources: result.into_values().cloned().collect(),
+        })
+    }
+
+    pub(crate) fn qualified_sources(
+        &self,
+        scope: &BotScope,
+        item: &MemoryItem,
+        restricted: &Restrictions,
+    ) -> Result<Vec<SourceRef>> {
+        if restricted.protects_topic(item)? {
+            return Ok(Vec::new());
+        }
+        Ok(self.qualified_evidence(scope, item, restricted)?.sources)
     }
 
     pub(crate) fn memory_allowed(

@@ -2357,7 +2357,10 @@ fn j_exact_duplicate_keeps_new_independent_source_after_old_cleanup() {
 fn j_duplicate_drafts_preserve_distinct_complete_partial_cohorts() {
     let f = Fixture::new();
     f.enable();
+    let store = f.db.memory_store();
+    let scope = store.scope("a").unwrap();
     let mut saved = Vec::new();
+    let mut first_known = None;
     for pair in [[1, 2], [3, 4]] {
         f.turn(pair[0], "喜欢无糖咖啡", "complete");
         f.turn(pair[1], "平时我也喜欢无糖咖啡", "complete");
@@ -2372,12 +2375,16 @@ fn j_duplicate_drafts_preserve_distinct_complete_partial_cohorts() {
             .collect();
         let receipt = f.db.commit_memory_job(&input, UpdatePolicy::validate(&input, candidate).unwrap())
             .unwrap();
+        if first_known.is_none() {
+            first_known = Some(store.read_version_at(&scope, &receipt.memory_ids[0], &TemporalRead::default())
+                .unwrap().unwrap().known_from_us);
+        }
         saved.extend(receipt.memory_ids);
     }
     assert_eq!(saved.len(), 2);
     assert_eq!(saved[0], saved[1]);
-    let store = f.db.memory_store();
-    let scope = store.scope("a").unwrap();
+    let earlier = TemporalRead { known_at_us: first_known, effective_at: None };
+    assert!(store.read_version_at(&scope, &saved[0], &earlier).unwrap().is_some());
     let remove = |source: &str| {
         store.apply_user_mutation(
             &scope,
@@ -2392,6 +2399,12 @@ fn j_duplicate_drafts_preserve_distinct_complete_partial_cohorts() {
     assert_eq!(recall.items.len(), 1);
     let eligible: Vec<_> = recall.items[0].sources.iter().map(|source| source.source_ref.as_str()).collect();
     assert_eq!(eligible, ["u3", "u4"]);
+    assert!(store.read_version_at(&scope, &saved[0], &earlier).unwrap().is_none());
+    let archives: i64 = f.sql.query_row(
+        "SELECT count(*) FROM memory_item_history WHERE bot_id='a' AND memory_id=?",
+        [&saved[0]], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(archives, 0, "later evidence must not preserve an earlier revoked body");
     remove("u3");
     assert!(MemoryRetriever::search(&store, &scope, "平时喜欢无糖咖啡", 5).unwrap().items.is_empty());
 }

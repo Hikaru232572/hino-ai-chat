@@ -4,7 +4,7 @@ use rusqlite::{types::ValueRef, Connection, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-pub(crate) const CURRENT_SCHEMA: i64 = 17;
+pub(crate) const CURRENT_SCHEMA: i64 = 18;
 fn db_error(_: rusqlite::Error) -> String {
     "数据库升级失败；已回滚，请保留原数据和备份。".into()
 }
@@ -97,6 +97,9 @@ impl Snapshot {
         }
         if version >= 17 {
             names.extend(["memory_support_groups", "memory_support_members"]);
+        }
+        if version >= 18 {
+            names.extend(["memory_authority_clock", "memory_item_history"]);
         }
         for name in names {
             if name == "bots" && version < 2 {
@@ -273,6 +276,10 @@ fn migrate(c: &Connection, version: i64, path: Option<&Path>) -> Result<(), Stri
     }
     if version < 17 {
         tx.execute_batch(include_str!("../migrations/017_memory_evidence.sql"))
+            .map_err(db_error)?;
+    }
+    if version < 18 {
+        tx.execute_batch(include_str!("../migrations/018_memory_revisions.sql"))
             .map_err(db_error)?;
     }
     before.verify(&tx)?;

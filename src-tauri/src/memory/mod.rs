@@ -16,6 +16,7 @@ mod retrieval;
 pub(crate) mod scheduler;
 mod store;
 mod time_evidence;
+mod temporal;
 mod types;
 pub use control::*;
 pub use executor::*;
@@ -25,6 +26,7 @@ pub use policy::*;
 pub use retrieval::MemoryRetriever;
 pub use scheduler::ApiMemoryExecutor;
 pub use store::MemoryStore;
+pub use temporal::{RecordedMemory, RevisionReason, TemporalRead};
 pub use types::*;
 pub fn content_digest(text: &str) -> String {
     store::digest(text)

@@ -764,6 +764,8 @@ impl Db {
         self.validate_memory_job(input)?;
         let s = self.memory_store();
         let scope = s.scope(&input.bot_id).map_err(err)?;
+        let recorded_at = s.next_memory_time().map_err(err)?;
+        let mut corrected = false;
         let mut ids = vec![];
         let mut saved_or_linked = std::collections::BTreeSet::new();
         for p in plan.changes {
@@ -783,6 +785,7 @@ impl Db {
             let was_duplicate = duplicate.is_some();
             let mid = if let Some(mid) = duplicate {
                 if !p.pending && !protected && !locked_topic {
+                    let before = s.checkpoint_version(&scope, &mid).map_err(err)?;
                     let changed = s.attach_message_sources(&scope, &mid, &c.draft.sources).map_err(err)?;
                     if changed > 0 {
                         saved_or_linked.insert(mid.clone());
@@ -791,12 +794,13 @@ impl Db {
                             params![now(), mid],
                         )
                         .map_err(err)?;
+                        s.advance_version(&scope, &mid, recorded_at, RevisionReason::EvidenceChanged, Some(before)).map_err(err)?;
                         tx.execute("UPDATE bot_memory_state SET data_revision=data_revision+1 WHERE bot_id=?",[&input.bot_id]).map_err(err)?;
                     }
                 }
                 mid
             } else {
-                let mid = s.insert(&scope, &c.draft, false, None).map_err(err)?;
+                let mid = s.insert(&scope, &c.draft, false, None, recorded_at).map_err(err)?;
                 saved_or_linked.insert(mid.clone());
                 mid
             };
@@ -813,16 +817,25 @@ impl Db {
                     ids.push(mid);
                     continue;
                 }
-                if c.action == ChangeAction::Correction {
+                let (state, reason, prior) = if c.action == ChangeAction::Correction {
                     s.restrict_automatic_correction(&scope, &old.reference(), &input.job_id)
                         .map_err(err)?;
-                }
-                let state = if c.action == ChangeAction::Correction {
-                    "invalid"
+                    corrected = true;
+                    ("invalid", RevisionReason::Corrected, None)
                 } else {
-                    "superseded"
+                    let reason = if c.action == ChangeAction::StateChange {
+                        RevisionReason::StateChange
+                    } else {
+                        RevisionReason::Supplement
+                    };
+                    let before = s.checkpoint_version(&scope, &old.id).map_err(err)?;
+                    ("superseded", reason, Some(before))
                 };
                 tx.execute("UPDATE memory_items SET status=?,valid_to=CASE WHEN ?='superseded' AND ? IS NOT NULL THEN ? ELSE valid_to END,revision=revision+1,updated_at=? WHERE id=? AND manual_lock=0 AND origin='automatic'",params![state,state,c.draft.valid_from,c.draft.valid_from,now(),old.id]).map_err(err)?;
+                s.advance_version(&scope, &old.id, recorded_at, reason, prior).map_err(err)?;
+                if !was_duplicate {
+                    s.advance_version(&scope, &mid, recorded_at, reason, None).map_err(err)?;
+                }
                 tx.execute(
                     "UPDATE memory_items SET supersedes_id=? WHERE id=?",
                     params![old.id, mid],
@@ -830,6 +843,9 @@ impl Db {
                 .map_err(err)?;
             }
             ids.push(mid);
+        }
+        if corrected {
+            s.prune_committed_version_history(&scope).map_err(err)?;
         }
         let (lane, consent): (String, Option<String>) = tx
             .query_row(

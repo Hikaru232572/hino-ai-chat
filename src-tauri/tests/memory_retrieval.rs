@@ -707,6 +707,16 @@ fn schema3_upgrade_preserves_memory_and_rebuilds_only_derivatives_with_rollback(
                 store.sources(&scope, "old-memory").unwrap()[0].source_ref,
                 "original-manual-source"
             );
+            let baseline = store.read_version_at(&scope, "old-memory", &TemporalRead::default())
+                .unwrap().unwrap();
+            let old_time = chrono::DateTime::parse_from_rfc3339("2025-01-01T00:00:00Z").unwrap();
+            assert_eq!(baseline.reason, RevisionReason::LegacySnapshot);
+            assert_eq!(baseline.memory.created_at, "2025-01-01T00:00:00Z");
+            assert!(baseline.known_from_us > old_time.timestamp_micros());
+            assert!(store.read_version_at(&scope, "old-memory", &TemporalRead {
+                known_at_us: Some(old_time.timestamp_micros()),
+                effective_at: None,
+            }).unwrap().is_none());
             assert_eq!(
                 MemoryRetriever::search(&store, &scope, "桂花茶", 10)
                     .unwrap()
@@ -727,7 +737,7 @@ fn schema3_upgrade_preserves_memory_and_rebuilds_only_derivatives_with_rollback(
             assert_eq!(
                 c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                     .unwrap(),
-                17
+                18
             );
         }
         let backups: Vec<_> = std::fs::read_dir(dir.path())
