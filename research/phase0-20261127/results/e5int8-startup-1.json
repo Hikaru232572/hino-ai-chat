@@ -1,0 +1,16 @@
+{
+  "model": "e5int8",
+  "startup_s": 0.8049692000004143,
+  "time_to_first_vector_s": 0.8260936000006041,
+  "dimension": 384,
+  "peak_rss_mib": 436.3046875,
+  "wall_s": 0.826884300000529,
+  "cpu_s_sampled": 2.28125,
+  "average_core_equivalent_sampled": 2.75885030106212,
+  "runtime": {
+    "numpy": "2.5.5",
+    "onnxruntime": "1.32.0",
+    "tokenizers": "0.23.3",
+    "psutil": "7.2.2"
+  }
+}

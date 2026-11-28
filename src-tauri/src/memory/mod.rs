@@ -1,0 +1,30 @@
+//! Canonical memory/safety, scoped local management and lexical recall.
+//! Local indexing and versioned proposal-only organization.
+pub mod commands;
+pub mod control;
+pub mod control_commands;
+pub mod executor;
+mod history;
+pub mod history_commands;
+mod index;
+pub mod job_commands;
+mod jobs;
+mod policy;
+mod privacy;
+mod retrieval;
+pub(crate) mod scheduler;
+mod store;
+mod time_evidence;
+mod types;
+pub use control::*;
+pub use executor::*;
+pub use history::*;
+pub use jobs::*;
+pub use policy::*;
+pub use retrieval::MemoryRetriever;
+pub use scheduler::ApiMemoryExecutor;
+pub use store::MemoryStore;
+pub use types::*;
+pub fn content_digest(text: &str) -> String {
+    store::digest(text)
+}

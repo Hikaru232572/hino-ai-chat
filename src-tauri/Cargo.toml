@@ -1,0 +1,41 @@
+[package]
+name = "hino-ai-chat"
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.85"
+description = "A quiet place for your conversations"
+
+[lib]
+name = "hino_chat_core"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "stream", "http2"] }
+rusqlite = { version = "0.38", features = ["bundled"] }
+futures-util = "0.3"
+eventsource-stream = "0.2"
+tokio = { version = "1", features = ["time", "sync", "net", "io-util", "macros", "process", "fs"] }
+tokio-util = { version = "0.7", features = ["io"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "original-uri", "query"] }
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+url = "2"
+percent-encoding = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Memory", "Win32_Networking_WinHttp", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Diagnostics_Debug", "Win32_UI_WindowsAndMessaging"] }
+
+tempfile = "3"
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1

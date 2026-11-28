@@ -1,0 +1,330 @@
+//! Ordered, transactional schema upgrades. Never call against user data in tests.
+use crate::models::id;
+use rusqlite::{types::ValueRef, Connection, OpenFlags, OptionalExtension};
+use sha2::{Digest, Sha256};
+use std::path::Path;
+
+pub(crate) const CURRENT_SCHEMA: i64 = 16;
+fn db_error(_: rusqlite::Error) -> String {
+    "数据库升级失败；已回滚，请保留原数据和备份。".into()
+}
+
+struct Snapshot {
+    tables: Vec<(String, (u64, Vec<u8>))>,
+    settings: Vec<(String, String)>,
+}
+fn fingerprint(c: &Connection, query: &str) -> Result<(u64, Vec<u8>), String> {
+    let mut stmt = c.prepare(query).map_err(db_error)?;
+    let columns = stmt.column_count();
+    let mut rows = stmt.query([]).map_err(db_error)?;
+    let mut hash = Sha256::new();
+    let mut count = 0;
+    while let Some(row) = rows.next().map_err(db_error)? {
+        hash.update([0xff]);
+        for i in 0..columns {
+            match row.get_ref(i).map_err(db_error)? {
+                ValueRef::Null => hash.update([0]),
+                ValueRef::Integer(v) => {
+                    hash.update([1]);
+                    hash.update(v.to_le_bytes());
+                }
+                ValueRef::Real(v) => {
+                    hash.update([2]);
+                    hash.update(v.to_bits().to_le_bytes());
+                }
+                ValueRef::Text(v) | ValueRef::Blob(v) => {
+                    hash.update([
+                        if matches!(row.get_ref(i).map_err(db_error)?, ValueRef::Text(_)) {
+                            3
+                        } else {
+                            4
+                        },
+                    ]);
+                    hash.update((v.len() as u64).to_le_bytes());
+                    hash.update(v);
+                }
+            }
+        }
+        count += 1;
+    }
+    Ok((count, hash.finalize().to_vec()))
+}
+impl Snapshot {
+    fn capture(c: &Connection, version: i64) -> Result<Self, String> {
+        let mut tables = Vec::new();
+        let mut names = vec!["providers", "models", "conversations", "messages", "bots"];
+        if version >= 3 {
+            names.extend([
+                "memory_items",
+                "memory_sources",
+                "memory_rules",
+                "bot_memory_state",
+                "message_ai_state",
+                "message_context_links",
+                "memory_jobs",
+                "memory_progress",
+                "memory_attempts",
+                "model_profiles",
+            ]);
+        }
+        if version >= 5 {
+            names.extend(["deleted_message_coordinates", "retained_context_links"]);
+        }
+        if version >= 6 {
+            names.extend([
+                "memory_settings",
+                "memory_daily_budget",
+                "memory_backfill_consent",
+            ]);
+        }
+        if version >= 7 {
+            names.extend(["memory_controls", "memory_restore_grants"]);
+        }
+        if version >= 10 {
+            names.extend(["codex_tasks"]);
+        }
+        if version >= 11 {
+            names.extend(["reminders"]);
+        }
+        if version >= 12 {
+            names.extend(["agent_auto_memory_cleanup"]);
+        }
+        if version >= 15 {
+            names.extend(["agent_models"]);
+        }
+        if version >= 16 {
+            names.push("magpie_gateway");
+        }
+        for name in names {
+            if name == "bots" && version < 2 {
+                continue;
+            }
+            let columns = c
+                .prepare(&format!("PRAGMA table_info({name})"))
+                .map_err(db_error)?
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(db_error)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(db_error)?;
+            if columns.is_empty() {
+                return Err("旧数据库结构不完整，未升级。".into());
+            }
+            let projection = columns
+                .iter()
+                .map(|s| format!("\"{}\"", s.replace('"', "\"\"")))
+                .collect::<Vec<_>>()
+                .join(",");
+            let query = format!("SELECT {projection} FROM {name} ORDER BY rowid");
+            tables.push((query.clone(), fingerprint(c, &query)?));
+        }
+        let settings = c
+            .prepare("SELECT key,value FROM settings ORDER BY key")
+            .map_err(db_error)?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(db_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(db_error)?;
+        Ok(Self { tables, settings })
+    }
+    fn verify(&self, c: &Connection) -> Result<(), String> {
+        for (query, original) in &self.tables {
+            if &fingerprint(c, query)? != original {
+                return Err("升级数据校验不一致，已回滚。".into());
+            }
+        }
+        for (key, value) in &self.settings {
+            let after: Option<String> = c
+                .query_row("SELECT value FROM settings WHERE key=?", [key], |r| {
+                    r.get(0)
+                })
+                .optional()
+                .map_err(db_error)?;
+            if after.as_ref() != Some(value) {
+                return Err("升级设置校验不一致，已回滚。".into());
+            }
+        }
+        Ok(())
+    }
+}
+fn integrity(c: &Connection) -> Result<(), String> {
+    let ok: String = c
+        .query_row("PRAGMA quick_check", [], |r| r.get(0))
+        .map_err(db_error)?;
+    let mut statement = c.prepare("PRAGMA foreign_key_check").map_err(db_error)?;
+    if ok != "ok"
+        || statement
+            .query([])
+            .map_err(db_error)?
+            .next()
+            .map_err(db_error)?
+            .is_some()
+    {
+        return Err("数据库完整性或外键校验失败，未完成升级。".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn upgrade(c: &Connection, path: Option<&Path>) -> Result<(), String> {
+    let mut version: i64 = c
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .map_err(db_error)?;
+    if version > CURRENT_SCHEMA {
+        return Err("数据版本高于此应用版本，请使用较新的 hino。".into());
+    }
+    c.pragma_update(None, "foreign_keys", true)
+        .map_err(db_error)?;
+    if version == CURRENT_SCHEMA {
+        return Ok(());
+    }
+    if version == 0 {
+        c.execute_batch(include_str!("../migrations/001_initial.sql"))
+            .map_err(db_error)?;
+        version = 1;
+        // Fresh databases have no old user data requiring a disk backup.
+        return migrate(c, version, None);
+    }
+    migrate(c, version, path)
+}
+fn migrate(c: &Connection, version: i64, path: Option<&Path>) -> Result<(), String> {
+    integrity(c)?;
+    let before = Snapshot::capture(c, version)?;
+    if let Some(path) = path {
+        let backup = path.with_file_name(format!(
+            "{}.v{version}-backup-{}.sqlite",
+            path.file_stem().unwrap_or_default().to_string_lossy(),
+            id()
+        ));
+        c.execute("VACUUM main INTO ?1", [backup.to_string_lossy().as_ref()])
+            .map_err(|_| "升级前一致性备份失败，未升级；请检查空间和权限。".to_string())?;
+        let copy = Connection::open_with_flags(&backup, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(db_error)?;
+        integrity(&copy)?;
+        before.verify(&copy)?;
+        let v: i64 = copy
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(db_error)?;
+        if v != version {
+            return Err("升级备份版本校验失败，未升级。".into());
+        }
+    }
+    let tx = c.unchecked_transaction().map_err(db_error)?;
+    if version < 2 {
+        tx.execute_batch(include_str!("../migrations/002_bots.sql"))
+            .map_err(db_error)?;
+    }
+    if version < 3 {
+        tx.execute_batch(include_str!("../migrations/003_memory.sql"))
+            .map_err(db_error)?;
+    }
+    if version < 4 {
+        tx.execute_batch(include_str!("../migrations/004_memory_search.sql"))
+            .map_err(db_error)?;
+    }
+    if version < 5 {
+        tx.execute_batch(include_str!("../migrations/005_history_search.sql"))
+            .map_err(db_error)?;
+    }
+    if version < 6 {
+        tx.execute_batch(include_str!("../migrations/006_memory_jobs.sql"))
+            .map_err(db_error)?;
+    }
+    if version < 7 {
+        tx.execute_batch(include_str!("../migrations/007_memory_controls.sql"))
+            .map_err(db_error)?;
+    }
+    if version < 8 {
+        tx.execute_batch(include_str!("../migrations/008_agent_sessions.sql"))
+            .map_err(db_error)?;
+    }
+    if version < 9 {
+        tx.execute_batch(include_str!("../migrations/009_agent_context_cleanup.sql"))
+            .map_err(db_error)?;
+    }
+    if version < 10 {
+        tx.execute_batch(include_str!("../migrations/010_codex_tasks.sql"))
+            .map_err(db_error)?;
+    }
+    if version < 11 {
+        tx.execute_batch(include_str!("../migrations/011_reminders.sql"))
+            .map_err(db_error)?;
+    }
+    if version < 12 {
+        tx.execute_batch(include_str!("../migrations/012_auto_memory_cleanup.sql"))
+            .map_err(db_error)?;
+    }
+    if version < 13 {
+        tx.execute_batch(include_str!("../migrations/013_agent_workspace.sql"))
+            .map_err(db_error)?;
+    }
+    if version < 14 {
+        tx.execute_batch(include_str!("../migrations/014_agent_config_root.sql"))
+            .map_err(db_error)?;
+    }
+    if version < 15 {
+        tx.execute_batch(include_str!("../migrations/015_agent_models.sql"))
+            .map_err(db_error)?;
+    }
+    if version < 16 {
+        tx.execute_batch(include_str!("../migrations/016_magpie_gateway.sql"))
+            .map_err(db_error)?;
+    }
+    before.verify(&tx)?;
+    integrity(&tx)?;
+    if version == 1 {
+        let invalid: i64 = tx
+            .query_row(
+                "SELECT count(*) FROM conversations WHERE bot_id IS NULL OR bot_id<>'hino'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(db_error)?;
+        if invalid != 0 {
+            return Err("旧会话人物归属校验失败，已回滚。".into());
+        }
+    }
+    tx.pragma_update(None, "user_version", CURRENT_SCHEMA)
+        .map_err(db_error)?;
+    tx.commit().map_err(db_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn old() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(include_str!("../migrations/001_initial.sql"))
+            .unwrap();
+        c.execute_batch(include_str!("../migrations/002_bots.sql"))
+            .unwrap();
+        c.pragma_update(None, "user_version", 2).unwrap();
+        c
+    }
+    #[test]
+    fn sqlite_full_rolls_back_without_disabling_constraints() {
+        let c = old();
+        let pages: i64 = c
+            .pragma_query_value(None, "page_count", |r| r.get(0))
+            .unwrap();
+        c.pragma_update(None, "max_page_count", pages).unwrap();
+        assert!(upgrade(&c, None).is_err());
+        assert_eq!(
+            c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        assert!(c.prepare("SELECT * FROM memory_items").is_err());
+    }
+    #[test]
+    fn failed_backup_location_never_starts_schema_changes() {
+        let c = old();
+        let dir = tempfile::tempdir().unwrap();
+        let impossible = dir.path().join("missing").join("chat.sqlite");
+        assert!(upgrade(&c, Some(&impossible)).is_err());
+        assert_eq!(
+            c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        assert!(c.prepare("SELECT * FROM memory_items").is_err());
+    }
+}

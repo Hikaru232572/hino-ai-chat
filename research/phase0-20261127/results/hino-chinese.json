@@ -1,0 +1,545 @@
+{
+  "index_s_with_manual_ingest": 3.3316786,
+  "rows": [
+    {
+      "id": "00-literal",
+      "ms": 319.3904,
+      "rank": 2,
+      "slice": "literal"
+    },
+    {
+      "id": "00-paraphrase",
+      "ms": 487.8173,
+      "rank": null,
+      "slice": "paraphrase"
+    },
+    {
+      "id": "00-mixed",
+      "ms": 321.5769,
+      "rank": 2,
+      "slice": "mixed"
+    },
+    {
+      "id": "00-context_given",
+      "ms": 526.027,
+      "rank": null,
+      "slice": "context_given"
+    },
+    {
+      "id": "00-context_given",
+      "ms": 217.33079999999998,
+      "rank": null,
+      "slice": "context_unbound"
+    },
+    {
+      "id": "01-literal",
+      "ms": 505.1908,
+      "rank": 1,
+      "slice": "literal"
+    },
+    {
+      "id": "01-paraphrase",
+      "ms": 571.9013,
+      "rank": null,
+      "slice": "paraphrase"
+    },
+    {
+      "id": "01-mixed",
+      "ms": 338.45120000000003,
+      "rank": 1,
+      "slice": "mixed"
+    },
+    {
+      "id": "01-context_given",
+      "ms": 495.6994,
+      "rank": 2,
+      "slice": "context_given"
+    },
+    {
+      "id": "01-context_given",
+      "ms": 212.1651,
+      "rank": null,
+      "slice": "context_unbound"
+    },
+    {
+      "id": "02-literal",
+      "ms": 282.068,
+      "rank": 1,
+      "slice": "literal"
+    },
+    {
+      "id": "02-paraphrase",
+      "ms": 605.6213,
+      "rank": null,
+      "slice": "paraphrase"
+    },
+    {
+      "id": "02-mixed",
+      "ms": 289.70689999999996,
+      "rank": 2,
+      "slice": "mixed"
+    },
+    {
+      "id": "02-context_given",
+      "ms": 463.0573,
+      "rank": 1,
+      "slice": "context_given"
+    },
+    {
+      "id": "02-context_given",
+      "ms": 204.7015,
+      "rank": null,
+      "slice": "context_unbound"
+    },
+    {
+      "id": "03-literal",
+      "ms": 577.6879,
+      "rank": 1,
+      "slice": "literal"
+    },
+    {
+      "id": "03-paraphrase",
+      "ms": 459.3691,
+      "rank": null,
+      "slice": "paraphrase"
+    },
+    {
+      "id": "03-mixed",
+      "ms": 301.06,
+      "rank": null,
+      "slice": "mixed"
+    },
+    {
+      "id": "03-context_given",
+      "ms": 707.7004000000001,
+      "rank": 1,
+      "slice": "context_given"
+    },
+    {
+      "id": "03-context_given",
+      "ms": 294.2753,
+      "rank": 1,
+      "slice": "context_unbound"
+    },
+    {
+      "id": "04-literal",
+      "ms": 461.69440000000003,
+      "rank": 1,
+      "slice": "literal"
+    },
+    {
+      "id": "04-paraphrase",
+      "ms": 495.70910000000003,
+      "rank": null,
+      "slice": "paraphrase"
+    },
+    {
+      "id": "04-mixed",
+      "ms": 461.7168,
+      "rank": null,
+      "slice": "mixed"
+    },
+    {
+      "id": "04-context_given",
+      "ms": 681.3422,
+      "rank": 1,
+      "slice": "context_given"
+    },
+    {
+      "id": "04-context_given",
+      "ms": 315.4955,
+      "rank": null,
+      "slice": "context_unbound"
+    },
+    {
+      "id": "05-literal",
+      "ms": 443.0209,
+      "rank": 1,
+      "slice": "literal"
+    },
+    {
+      "id": "05-paraphrase",
+      "ms": 500.05010000000004,
+      "rank": null,
+      "slice": "paraphrase"
+    },
+    {
+      "id": "05-mixed",
+      "ms": 308.5009,
+      "rank": 1,
+      "slice": "mixed"
+    },
+    {
+      "id": "05-context_given",
+      "ms": 491.0383,
+      "rank": 1,
+      "slice": "context_given"
+    },
+    {
+      "id": "05-context_given",
+      "ms": 302.1868,
+      "rank": null,
+      "slice": "context_unbound"
+    },
+    {
+      "id": "06-literal",
+      "ms": 391.40209999999996,
+      "rank": 1,
+      "slice": "literal"
+    },
+    {
+      "id": "06-paraphrase",
+      "ms": 624.732,
+      "rank": 1,
+      "slice": "paraphrase"
+    },
+    {
+      "id": "06-mixed",
+      "ms": 240.44060000000002,
+      "rank": null,
+      "slice": "mixed"
+    },
+    {
+      "id": "06-context_given",
+      "ms": 438.1679,
+      "rank": 2,
+      "slice": "context_given"
+    },
+    {
+      "id": "06-context_given",
+      "ms": 170.9628,
+      "rank": null,
+      "slice": "context_unbound"
+    },
+    {
+      "id": "07-literal",
+      "ms": 494.5736,
+      "rank": 1,
+      "slice": "literal"
+    },
+    {
+      "id": "07-paraphrase",
+      "ms": 609.0471,
+      "rank": null,
+      "slice": "paraphrase"
+    },
+    {
+      "id": "07-mixed",
+      "ms": 375.9137,
+      "rank": 2,
+      "slice": "mixed"
+    },
+    {
+      "id": "07-context_given",
+      "ms": 458.2168,
+      "rank": 2,
+      "slice": "context_given"
+    },
+    {
+      "id": "07-context_given",
+      "ms": 250.4867,
+      "rank": null,
+      "slice": "context_unbound"
+    },
+    {
+      "id": "08-literal",
+      "ms": 393.3161,
+      "rank": 1,
+      "slice": "literal"
+    },
+    {
+      "id": "08-paraphrase",
+      "ms": 1261.1755,
+      "rank": null,
+      "slice": "paraphrase"
+    },
+    {
+      "id": "08-mixed",
+      "ms": 295.6735,
+      "rank": null,
+      "slice": "mixed"
+    },
+    {
+      "id": "08-context_given",
+      "ms": 560.3347,
+      "rank": 1,
+      "slice": "context_given"
+    },
+    {
+      "id": "08-context_given",
+      "ms": 253.7434,
+      "rank": null,
+      "slice": "context_unbound"
+    },
+    {
+      "id": "09-literal",
+      "ms": 338.9765,
+      "rank": 1,
+      "slice": "literal"
+    },
+    {
+      "id": "09-paraphrase",
+      "ms": 538.6417,
+      "rank": null,
+      "slice": "paraphrase"
+    },
+    {
+      "id": "09-mixed",
+      "ms": 226.95489999999998,
+      "rank": null,
+      "slice": "mixed"
+    },
+    {
+      "id": "09-context_given",
+      "ms": 583.6633,
+      "rank": 1,
+      "slice": "context_given"
+    },
+    {
+      "id": "09-context_given",
+      "ms": 274.7683,
+      "rank": null,
+      "slice": "context_unbound"
+    },
+    {
+      "id": "10-literal",
+      "ms": 305.3038,
+      "rank": 1,
+      "slice": "literal"
+    },
+    {
+      "id": "10-paraphrase",
+      "ms": 679.966,
+      "rank": null,
+      "slice": "paraphrase"
+    },
+    {
+      "id": "10-mixed",
+      "ms": 326.9163,
+      "rank": 1,
+      "slice": "mixed"
+    },
+    {
+      "id": "10-context_given",
+      "ms": 860.9887000000001,
+      "rank": 1,
+      "slice": "context_given"
+    },
+    {
+      "id": "10-context_given",
+      "ms": 312.11519999999996,
+      "rank": null,
+      "slice": "context_unbound"
+    },
+    {
+      "id": "11-literal",
+      "ms": 548.9321,
+      "rank": 1,
+      "slice": "literal"
+    },
+    {
+      "id": "11-paraphrase",
+      "ms": 513.981,
+      "rank": 1,
+      "slice": "paraphrase"
+    },
+    {
+      "id": "11-mixed",
+      "ms": 450.7013,
+      "rank": 1,
+      "slice": "mixed"
+    },
+    {
+      "id": "11-context_given",
+      "ms": 570.9593,
+      "rank": 1,
+      "slice": "context_given"
+    },
+    {
+      "id": "11-context_given",
+      "ms": 239.4393,
+      "rank": null,
+      "slice": "context_unbound"
+    },
+    {
+      "id": "12-literal",
+      "ms": 380.16470000000004,
+      "rank": 1,
+      "slice": "literal"
+    },
+    {
+      "id": "12-paraphrase",
+      "ms": 665.0397,
+      "rank": null,
+      "slice": "paraphrase"
+    },
+    {
+      "id": "12-mixed",
+      "ms": 230.8608,
+      "rank": null,
+      "slice": "mixed"
+    },
+    {
+      "id": "12-context_given",
+      "ms": 572.0846,
+      "rank": 1,
+      "slice": "context_given"
+    },
+    {
+      "id": "12-context_given",
+      "ms": 284.2475,
+      "rank": null,
+      "slice": "context_unbound"
+    },
+    {
+      "id": "13-literal",
+      "ms": 442.1408,
+      "rank": 1,
+      "slice": "literal"
+    },
+    {
+      "id": "13-paraphrase",
+      "ms": 761.5395000000001,
+      "rank": null,
+      "slice": "paraphrase"
+    },
+    {
+      "id": "13-mixed",
+      "ms": 339.1193,
+      "rank": null,
+      "slice": "mixed"
+    },
+    {
+      "id": "13-context_given",
+      "ms": 580.3804,
+      "rank": 1,
+      "slice": "context_given"
+    },
+    {
+      "id": "13-context_given",
+      "ms": 317.4832,
+      "rank": null,
+      "slice": "context_unbound"
+    },
+    {
+      "id": "14-literal",
+      "ms": 380.1934,
+      "rank": 1,
+      "slice": "literal"
+    },
+    {
+      "id": "14-paraphrase",
+      "ms": 915.2006,
+      "rank": null,
+      "slice": "paraphrase"
+    },
+    {
+      "id": "14-mixed",
+      "ms": 286.1013,
+      "rank": 1,
+      "slice": "mixed"
+    },
+    {
+      "id": "14-context_given",
+      "ms": 405.723,
+      "rank": 1,
+      "slice": "context_given"
+    },
+    {
+      "id": "14-context_given",
+      "ms": 247.3554,
+      "rank": 1,
+      "slice": "context_unbound"
+    },
+    {
+      "id": "15-literal",
+      "ms": 481.2825,
+      "rank": 1,
+      "slice": "literal"
+    },
+    {
+      "id": "15-paraphrase",
+      "ms": 544.3818,
+      "rank": null,
+      "slice": "paraphrase"
+    },
+    {
+      "id": "15-mixed",
+      "ms": 255.0648,
+      "rank": null,
+      "slice": "mixed"
+    },
+    {
+      "id": "15-context_given",
+      "ms": 474.2998,
+      "rank": 1,
+      "slice": "context_given"
+    },
+    {
+      "id": "15-context_given",
+      "ms": 257.2133,
+      "rank": null,
+      "slice": "context_unbound"
+    },
+    {
+      "id": "16-literal",
+      "ms": 723.884,
+      "rank": 1,
+      "slice": "literal"
+    },
+    {
+      "id": "16-paraphrase",
+      "ms": 779.0601,
+      "rank": 1,
+      "slice": "paraphrase"
+    },
+    {
+      "id": "16-mixed",
+      "ms": 248.061,
+      "rank": null,
+      "slice": "mixed"
+    },
+    {
+      "id": "16-context_given",
+      "ms": 861.1573999999999,
+      "rank": 1,
+      "slice": "context_given"
+    },
+    {
+      "id": "16-context_given",
+      "ms": 341.6524,
+      "rank": null,
+      "slice": "context_unbound"
+    },
+    {
+      "id": "17-literal",
+      "ms": 404.6293,
+      "rank": 1,
+      "slice": "literal"
+    },
+    {
+      "id": "17-paraphrase",
+      "ms": 470.5067,
+      "rank": 1,
+      "slice": "paraphrase"
+    },
+    {
+      "id": "17-mixed",
+      "ms": 224.4098,
+      "rank": null,
+      "slice": "mixed"
+    },
+    {
+      "id": "17-context_given",
+      "ms": 554.4288,
+      "rank": 1,
+      "slice": "context_given"
+    },
+    {
+      "id": "17-context_given",
+      "ms": 224.7544,
+      "rank": null,
+      "slice": "context_unbound"
+    }
+  ]
+}

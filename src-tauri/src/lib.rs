@@ -1,0 +1,238 @@
+pub mod api;
+pub mod agent_models;
+pub mod chat;
+mod magpie_state;
+pub mod magpie;
+pub mod claude;
+pub mod claude_sdk;
+mod claude_files;
+mod claude_import;
+mod memory_mcp;
+mod tool_permission;
+mod weather;
+mod codex_store;
+mod codex_jobs;
+pub mod reminders;
+mod chat_store;
+mod commands;
+pub mod context;
+pub mod db;
+pub mod dispatch;
+pub mod memory;
+mod migrations;
+pub mod models;
+mod model_specs;
+pub mod plugins;
+pub mod proxy;
+pub mod secrets;
+
+pub fn run() {
+    use tauri::Manager;
+    let app = tauri::Builder::default()
+        .register_asynchronous_uri_scheme_protocol(plugins::resources::PACKAGE_SCHEME, |ctx, request, responder| {
+            let app = ctx.app_handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                responder.respond(plugins::resources::handle_package_request(&app, request));
+            });
+        })
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            crate::claude_sdk::set_resource_dir(app.path().resource_dir()?);
+            let default = std::env::var_os("LOCALAPPDATA")
+                .map(std::path::PathBuf::from)
+                .unwrap_or(app.path().app_local_data_dir()?)
+                .join("hino-ai-chat");
+            #[cfg(debug_assertions)]
+            let default = std::env::var_os("HINO_DATA_DIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or(default);
+            let database = std::fs::create_dir_all(&default)
+                .map_err(|_| "无法创建本地数据目录。".to_string())
+                .and_then(|_| db::Db::open(&default.join("chat.sqlite")));
+            app.manage(plugins::PluginHost::new(default.clone()));
+            app.manage(chat::AppState::new(database));
+            {
+                let host = app.state::<plugins::PluginHost>();
+                host.runtime().attach_app(app.handle().clone());
+            }
+            let plugin_app = app.handle().clone();
+            tauri::async_runtime::spawn_blocking(move || plugins::start_enabled_plugins(&plugin_app));
+            {
+                let state = app.state::<chat::AppState>();
+                state.with_db(|db| db.recover_codex_tasks()).map_err(std::io::Error::other)?;
+                state.with_db(|db| db.recover_reminders()).map_err(std::io::Error::other)?;
+            }
+            codex_jobs::start(app.handle().clone());
+            {
+                let state = app.state::<chat::AppState>();
+                let _ = state.with_db(|db| db.recover_memory_jobs(&state.background.session));
+            }
+            let memory_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    let state = memory_handle.state::<chat::AppState>();
+                    if state.background.stopped.is_cancelled() {
+                        break;
+                    }
+                    if let Ok(Some((input, cancel))) = state.begin_memory_work() {
+                        state.run_memory_work(input, cancel).await;
+                    }
+                }
+            });
+            // Local lexical indexing only. Durable DB work resumes on next launch.
+            // Foreground generation has priority; this index loop never calls APIs.
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    let state = handle.state::<chat::AppState>();
+                    if state.index_cancel.is_cancelled() {
+                        break;
+                    }
+                    if state.active.lock().map(|a| a.is_some()).unwrap_or(true) {
+                        continue;
+                    }
+                    let bots = state.with_db(|db| db.bots()).unwrap_or_default();
+                    for bot in bots {
+                        if state.index_cancel.is_cancelled() {
+                            break;
+                        }
+                        let pending = state
+                            .with_db(|db| {
+                                let s = db.memory_store();
+                                let scope = s.scope(&bot.id).map_err(|e| e.to_string())?;
+                                s.history_index_status(&scope)
+                                    .map(|s| !s.complete)
+                                    .map_err(|e| e.to_string())
+                            })
+                            .unwrap_or(false);
+                        if pending {
+                            let _ = state.index_history_step(&bot.id);
+                        }
+                    }
+                }
+            });
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let state = window.state::<chat::AppState>();
+                state.index_cancel.cancel();
+                state.codex.stopped.cancel();
+                let _ = state.shutdown_memory_work();
+                let cancel = state
+                    .active
+                    .lock()
+                    .ok()
+                    .and_then(|a| a.as_ref().map(|a| a.cancel.clone()));
+                if cancel.is_some() || state.codex.active.lock().map(|a| a.is_some()).unwrap_or(true) {
+                    api.prevent_close();
+                    if let Some(cancel) = cancel { cancel.cancel(); }
+                    let w = window.clone();
+                    tauri::async_runtime::spawn(async move {
+                        loop {
+                            let state = w.state::<chat::AppState>();
+                            if state
+                                .active
+                                .lock()
+                                .map(|a| a.is_none())
+                                .unwrap_or(true) && state.codex.active.lock().map(|a| a.is_none()).unwrap_or(false)
+                            {
+                                let _ = w.destroy();
+                                break;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        }
+                    });
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            plugins::list_plugins,
+            plugins::install_plugin,
+            plugins::set_plugin_enabled,
+            plugins::delete_plugin,
+            plugins::rollback_plugin,
+            plugins::plugin_config,
+            plugins::save_plugin_config,
+            plugins::plugin_appearance,
+            plugins::plugin_media_url,
+            plugins::plugin_server_call,
+            plugins::plugins_startup_skipped,
+            codex_jobs::list_codex_tasks,
+            reminders::list_reminders,
+            reminders::cancel_reminder,
+            tool_permission::resolve_tool_permission,
+            commands::bootstrap,
+            commands::budget_defaults,
+            commands::save_budget_defaults,
+            commands::refresh_model_metadata,
+            memory::control_commands::interpret_memory_control,
+            memory::control_commands::list_memory_controls,
+            memory::control_commands::resolve_memory_control,
+            commands::list_conversations,
+            commands::read_messages,
+            commands::new_conversation,
+            commands::delete_conversation,
+            commands::get_agent_workspace,
+            commands::set_agent_workspace,
+            commands::save_provider,
+            commands::delete_provider,
+            commands::list_agent_models,
+            commands::save_agent_model,
+            commands::delete_agent_model,
+            commands::activate_agent_model,
+            commands::get_magpie_status,
+            commands::refresh_magpie,
+            commands::save_magpie_gateway,
+            commands::select_magpie_model,
+            commands::test_magpie_model,
+            commands::test_agent_model,
+            commands::preview_claude_import,
+            commands::import_claude_extensions,
+            commands::select_model,
+            commands::remember_conversation,
+            commands::set_theme,
+            commands::set_agent_permission_mode,
+            commands::set_agent_runtime,
+            commands::send_message,
+            commands::stop_generation,
+            commands::chat_privacy_status,
+            commands::cancel_chat_privacy,
+            commands::chat_model_profile,
+            commands::save_chat_model_profile,
+            commands::save_bot,
+            commands::read_bot_avatar,
+            commands::bot_conversation_count,
+            commands::delete_bot,
+            memory::commands::list_memories,
+            memory::commands::mutate_memory,
+            memory::commands::memory_sources,
+            memory::history_commands::search_history,
+            memory::history_commands::history_index_status,
+            memory::history_commands::index_history_step,
+            memory::history_commands::history_neighbors,
+            memory::history_commands::history_source,
+            memory::job_commands::memory_settings,
+            memory::job_commands::memory_history_ranges,
+            memory::job_commands::configure_memory,
+            memory::job_commands::authorize_memory_backfill,
+            memory::job_commands::retry_memory_job,
+            memory::job_commands::memory_input_activity
+        ])
+        .build(tauri::generate_context!())
+        .expect("hino AI Chat could not start");
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            let host = app_handle.state::<plugins::PluginHost>();
+            host.runtime().stop_all();
+        }
+    });
+}

@@ -1,0 +1,105 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover" />
+    <title>Hino Scene Live</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #000;
+        overscroll-behavior: none;
+        user-select: none;
+      }
+      #poster {
+        position: fixed;
+        inset: 0;
+        background: #000 center/cover no-repeat;
+        display: none;
+      }
+      #poster.visible {
+        display: block;
+      }
+      #wp {
+        position: fixed;
+        inset: 0;
+        overflow: hidden;
+      }
+      #wp > iframe.we-fallback {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        border: none;
+        background: transparent;
+      }
+      #wp > video.we-fallback,
+      #wp > img.we-fallback {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        border: none;
+        object-fit: cover;
+        background: transparent;
+      }
+    </style>
+    <script>
+      /*
+       * 宿主的 appearance iframe 是 allow-scripts 沙箱，沙箱标志会传递给子框架，
+       * 因此本页无法使用 Cache Storage（读取 window.caches 直接 SecurityError）。
+       * WebWallGL 3.0.1 的烘焙缓存在启动时无条件读取 window.caches，
+       * 这里提供内存版 Cache Storage 垫片（只服务同页烘焙缓存，不落盘）。
+       */
+      (() => {
+        let blocked = false;
+        try {
+          void window.caches;
+        } catch {
+          blocked = true;
+        }
+        if (!blocked) return;
+        const stores = new Map();
+        const keyOf = (request) => (typeof request === "string" ? request : (request && request.url) || String(request));
+        const openStore = (name) => {
+          if (!stores.has(name)) {
+            const entries = new Map();
+            stores.set(name, {
+              match: async (request) => {
+                const hit = entries.get(keyOf(request));
+                return hit ? hit.clone() : undefined;
+              },
+              put: async (request, response) => {
+                entries.set(keyOf(request), response.clone());
+              },
+              delete: async (request) => entries.delete(keyOf(request)),
+              keys: async () => [...entries.keys()],
+            });
+          }
+          return stores.get(name);
+        };
+        Object.defineProperty(window, "caches", {
+          configurable: true,
+          value: {
+            open: async (name) => openStore(String(name)),
+            has: async (name) => stores.has(String(name)),
+            delete: async (name) => stores.delete(String(name)),
+            keys: async () => [...stores.keys()],
+            match: async () => undefined,
+          },
+        });
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="poster" aria-hidden="true"></div>
+    <div id="wp"></div>
+    <script src="./engine/webwallgl.global.min.js"></script>
+    <script src="./renderer.js"></script>
+  </body>
+</html>

@@ -1,0 +1,252 @@
+{
+  "manifestVersion": 1,
+  "pluginApi": 1,
+  "id": "wallpaper-engine",
+  "name": "壁纸引擎",
+  "version": "1.8.1",
+  "description": "移植自 dsh-plugin-wallpaper-engine 1.4.2（提交 17f659a）：发现本机 Wallpaper Engine 工程，渲染图片、视频、Web 与 Scene 壁纸（内置 WebWallGL 3.0.1），首帧确认、回退链与运行状态可见，提供网页 WE API、播放控制与玻璃面板参数；1.7.0 接入系统媒体桥（WASAPI 回环频谱与 GSMTC 正在播放）；1.8.0 收紧媒体能力边界并补齐网页壁纸媒体快照，新增玻璃独立开关；1.8.1 修正单关媒体信息时的频谱/封面/控制边界与网页封面令牌，并修复媒体桥重开退避竞态。",
+  "capabilities": ["appearance", "ui", "server", "media"],
+  "appearance": {
+    "kind": "surface",
+    "entry": "ui/background.html"
+  },
+  "ui": {
+    "entry": "ui/settings.html",
+    "title": "壁纸引擎"
+  },
+  "server": {
+    "entry": "server.mjs"
+  },
+  "config": [
+    {
+      "key": "selected",
+      "label": "当前壁纸",
+      "kind": "text",
+      "default": "",
+      "description": "由壁纸设置页选择的工程标识。"
+    },
+    {
+      "key": "fit",
+      "label": "填充方式",
+      "kind": "select",
+      "default": "cover",
+      "options": [
+        { "value": "cover", "label": "裁剪铺满" },
+        { "value": "contain", "label": "完整显示" },
+        { "value": "fill", "label": "拉伸铺满" },
+        { "value": "center", "label": "居中原始尺寸" }
+      ]
+    },
+    {
+      "key": "mute",
+      "label": "视频静音",
+      "kind": "boolean",
+      "default": true
+    },
+    {
+      "key": "volume",
+      "label": "视频音量",
+      "kind": "range",
+      "default": 0,
+      "min": 0,
+      "max": 100,
+      "step": 5
+    },
+    {
+      "key": "paused",
+      "label": "暂停播放",
+      "kind": "boolean",
+      "default": false
+    },
+    {
+      "key": "playbackRate",
+      "label": "播放倍速",
+      "kind": "select",
+      "default": "1",
+      "options": [
+        { "value": "0.5", "label": "0.5×" },
+        { "value": "0.75", "label": "0.75×" },
+        { "value": "1", "label": "1×" },
+        { "value": "1.25", "label": "1.25×" },
+        { "value": "1.5", "label": "1.5×" },
+        { "value": "2", "label": "2×" }
+      ]
+    },
+    {
+      "key": "sceneFps",
+      "label": "帧率档位（Scene / Web）",
+      "kind": "select",
+      "default": "60",
+      "options": [
+        { "value": "60", "label": "60 fps" },
+        { "value": "30", "label": "30 fps" },
+        { "value": "15", "label": "15 fps" }
+      ]
+    },
+    {
+      "key": "pictureSlideSeconds",
+      "label": "幻灯片间隔（秒，0=跟随壁纸）",
+      "kind": "range",
+      "default": 0,
+      "min": 0,
+      "max": 600,
+      "step": 5
+    },
+    {
+      "key": "flip",
+      "label": "水平翻转",
+      "kind": "boolean",
+      "default": false
+    },
+    {
+      "key": "switchTransition",
+      "label": "切换过渡",
+      "kind": "select",
+      "default": "cut",
+      "options": [
+        { "value": "cut", "label": "直接切换" },
+        { "value": "fade", "label": "淡入淡出" },
+        { "value": "push", "label": "推移" },
+        { "value": "wipe", "label": "擦除" },
+        { "value": "iris", "label": "圆形展开" },
+        { "value": "zoom", "label": "缩放" },
+        { "value": "bars", "label": "条纹" }
+      ]
+    },
+    {
+      "key": "dim",
+      "label": "背景压暗",
+      "kind": "range",
+      "default": 0,
+      "min": 0,
+      "max": 80,
+      "step": 5
+    },
+    {
+      "key": "glass",
+      "label": "侧栏与输入框玻璃",
+      "kind": "boolean",
+      "default": true,
+      "description": "关闭后侧栏与输入框按完全不透明保存，壁纸继续播放；主对话区遮罩由宿主固定，当前不可调。"
+    },
+    {
+      "key": "glassAlpha",
+      "label": "玻璃记忆：不透明度",
+      "kind": "range",
+      "default": 82,
+      "min": 40,
+      "max": 100,
+      "step": 1,
+      "description": "内部状态：关闭玻璃前的面板不透明度，由壁纸设置页维护。"
+    },
+    {
+      "key": "glassBlur",
+      "label": "玻璃记忆：模糊",
+      "kind": "range",
+      "default": 14,
+      "min": 0,
+      "max": 40,
+      "step": 1,
+      "description": "内部状态：关闭玻璃前的面板模糊，由壁纸设置页维护。"
+    },
+    {
+      "key": "panelAlpha",
+      "label": "面板不透明度",
+      "kind": "range",
+      "default": 82,
+      "min": 40,
+      "max": 100,
+      "step": 1
+    },
+    {
+      "key": "panelBlur",
+      "label": "面板模糊",
+      "kind": "range",
+      "default": 14,
+      "min": 0,
+      "max": 40,
+      "step": 1
+    },
+    {
+      "key": "mediaAudio",
+      "label": "系统音频反应",
+      "kind": "boolean",
+      "default": true,
+      "description": "用 WASAPI 回环采集系统输出，向 Scene/Web 壁纸推送 64 段频谱；关闭后释放音频采集。"
+    },
+    {
+      "key": "mediaNowPlaying",
+      "label": "系统媒体信息与封面",
+      "kind": "boolean",
+      "default": true,
+      "description": "读取系统媒体会话的曲名、封面与播放状态，并向壁纸提供播放控制。"
+    },
+    {
+      "key": "mediaLyricsOnline",
+      "label": "在线歌词查询",
+      "kind": "boolean",
+      "default": false,
+      "description": "默认关闭；开启后媒体桥才会向固定上游在线歌词服务发起查询。"
+    },
+    {
+      "key": "extraRoots",
+      "label": "额外壁纸目录",
+      "kind": "text",
+      "default": "",
+      "description": "多个项目目录或扫描根用分号分隔；用于便携项目或非 Steam 安装。"
+    },
+    {
+      "key": "hiddenIds",
+      "label": "隐藏的壁纸",
+      "kind": "text",
+      "default": "",
+      "description": "内部状态：逗号分隔的壁纸工程标识，由壁纸设置页维护。"
+    },
+    {
+      "key": "rotationEnabled",
+      "label": "壁纸轮播",
+      "kind": "boolean",
+      "default": false
+    },
+    {
+      "key": "rotationIds",
+      "label": "轮播列表",
+      "kind": "text",
+      "default": "",
+      "description": "内部状态：按轮播顺序排列的工程标识，逗号分隔。"
+    },
+    {
+      "key": "rotationInterval",
+      "label": "轮播间隔",
+      "kind": "select",
+      "default": "30",
+      "options": [
+        { "value": "1", "label": "1 分钟" },
+        { "value": "5", "label": "5 分钟" },
+        { "value": "15", "label": "15 分钟" },
+        { "value": "30", "label": "30 分钟" },
+        { "value": "60", "label": "1 小时" },
+        { "value": "120", "label": "2 小时" },
+        { "value": "360", "label": "6 小时" },
+        { "value": "720", "label": "12 小时" },
+        { "value": "1440", "label": "1 天" }
+      ]
+    },
+    {
+      "key": "rotationOrder",
+      "label": "轮播顺序",
+      "kind": "select",
+      "default": "sequence",
+      "options": [
+        { "value": "sequence", "label": "顺序" },
+        { "value": "random", "label": "随机" }
+      ]
+    }
+  ],
+  "restart": {
+    "enable": false,
+    "disable": false,
+    "update": false,
+    "config": false
+  }
+}

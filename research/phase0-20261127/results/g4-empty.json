@@ -1,0 +1,21 @@
+{
+  "dataset": "g4-extraction-synthetic-v1",
+  "expected_cases": 108,
+  "evaluated_cases": 0,
+  "real_model_status": "pending_real_model_validation",
+  "quality_gate_passed": false,
+  "fact_coverage": null,
+  "episode_coverage": null,
+  "counts": {
+    "source_errors": 0,
+    "unsupported": 0,
+    "epistemic_errors": 0,
+    "lock_errors": 0,
+    "fact_total": 0,
+    "fact_covered": 0,
+    "episode_total": 0,
+    "episode_covered": 0
+  },
+  "cases": [],
+  "note": "Only externally obtained real model outputs with complete coverage can qualify. Controlled proposals test the scorer/engineering only; lexical scoring still needs human semantic audit."
+}

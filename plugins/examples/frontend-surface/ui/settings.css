@@ -1,0 +1,74 @@
+@font-face {
+  font-family: "HinoTest";
+  src: url("../assets/test-font.ttf") format("truetype");
+}
+html,
+body {
+  margin: 0;
+  min-height: 100%;
+  background: #faf9f5;
+  color: #2f2e2a;
+  font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif;
+}
+main {
+  padding: 16px 20px 20px;
+}
+h2 {
+  margin: 0 0 4px;
+  font-family: "HinoTest", "Segoe UI", serif;
+  font-size: 22px;
+  font-weight: 500;
+  color: #ad5f47;
+}
+p {
+  margin: 0 0 14px;
+  font-size: 12px;
+  color: #68665f;
+  line-height: 1.6;
+}
+label {
+  display: block;
+  font-size: 12px;
+  font-weight: 600;
+  margin-bottom: 12px;
+}
+input[type="range"] {
+  display: block;
+  width: 100%;
+  margin-top: 6px;
+  accent-color: #ad5f47;
+}
+input[type="text"] {
+  display: block;
+  width: 100%;
+  margin-top: 6px;
+  height: 32px;
+  padding: 0 9px;
+  border: 1px solid #dedbd2;
+  border-radius: 6px;
+  background: #fffefa;
+  color: inherit;
+}
+button {
+  height: 32px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 7px;
+  background: #ad5f47;
+  color: #fffefa;
+  cursor: pointer;
+}
+button:hover {
+  background: #974c37;
+}
+#status {
+  margin-left: 10px;
+  font-size: 12px;
+  color: #68665f;
+}
+#mark {
+  float: right;
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+}

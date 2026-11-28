@@ -1,0 +1,6 @@
+{
+  "name": "llama-b11193-bin-win-cpu-x64.zip",
+  "digest": "sha256:1110e183589e0e2ac5b365fb5c3c4a7e149e0760c1989cac18ee426b08e5813a",
+  "size": 18579356,
+  "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b11193/llama-b11193-bin-win-cpu-x64.zip"
+}

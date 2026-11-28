@@ -1,0 +1,16 @@
+{
+  "model": "qwen06",
+  "startup_s": 1.1545774000005622,
+  "time_to_first_vector_s": 1.2964038000009168,
+  "dimension": 1024,
+  "peak_rss_mib": 1195.75,
+  "wall_s": 1.3976063000009162,
+  "cpu_s_sampled": 2.78125,
+  "average_core_equivalent_sampled": 1.9900096328974595,
+  "runtime": {
+    "numpy": "2.5.5",
+    "onnxruntime": "1.32.0",
+    "tokenizers": "0.23.3",
+    "psutil": "7.2.2"
+  }
+}

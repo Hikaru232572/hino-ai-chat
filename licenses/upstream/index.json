@@ -1,0 +1,11 @@
+{
+  "react-remove-scroll-bar@2.3.8": "react-remove-scroll-bar.txt",
+  "alloc-stdlib@0.3.0": "alloc-stdlib.txt",
+  "eventsource-stream@0.2.3": "eventsource-stream.txt",
+  "selectors@0.38.0": "selectors.txt",
+  "tauri-plugin@2.7.2": "tauri-plugin.txt",
+  "webview2-com@0.39.1": "webview2-com.txt",
+  "webview2-com-macros@0.8.1": "webview2-com-macros.txt",
+  "webview2-com-sys@0.39.1": "webview2-com.txt",
+  "zopfli@0.8.4": "zopfli.txt"
+}

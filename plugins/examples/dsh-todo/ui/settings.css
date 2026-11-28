@@ -1,0 +1,15 @@
+:root { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
+body {
+  margin: 14px;
+  color: CanvasText;
+  font: 13px/1.5 "Segoe UI", "Microsoft YaHei", sans-serif;
+}
+h2 { font-size: 16px; margin: 0 0 10px; }
+form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+input, select, button { font: inherit; padding: 4px 7px; }
+input { flex: 1 1 130px; min-width: 0; }
+ul { padding: 0; list-style: none; }
+li { display: flex; align-items: center; gap: 8px; padding: 6px 0; }
+li span { flex: 1; overflow-wrap: anywhere; }
+li button { flex: none; }

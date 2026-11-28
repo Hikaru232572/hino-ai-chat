@@ -1,0 +1,11 @@
+{
+  "manifestVersion": 1,
+  "pluginApi": 1,
+  "id": "dsh-todo",
+  "name": "待办清单",
+  "version": "1.0.0",
+  "description": "移植自 DSH 的待办清单。独立维护任务、状态和优先级。",
+  "capabilities": ["ui", "server"],
+  "ui": { "entry": "ui/settings.html", "title": "待办清单" },
+  "server": { "entry": "server.mjs" }
+}

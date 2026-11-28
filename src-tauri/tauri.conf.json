@@ -1,0 +1,51 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "hino AI Chat",
+  "version": "0.3.0",
+  "identifier": "chat.hino.desktop",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "npm run build && powershell -NoProfile -ExecutionPolicy Bypass -File tools/prepare-agent-sdk.ps1",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "hino AI Chat",
+        "width": 1180,
+        "height": 820,
+        "minWidth": 720,
+        "minHeight": 540,
+        "decorations": false,
+        "backgroundColor": "#faf9f6"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src ipc: http://ipc.localhost; frame-src 'self' hino-plugin: http://hino-plugin.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "resources": [
+      "../resources/THIRD_PARTY_NOTICES.txt",
+      "resources/agent-sdk/bridge.mjs",
+      "resources/agent-sdk/node.exe",
+      "resources/agent-sdk/node_modules/**/*"
+    ],
+    "targets": ["nsis"],
+    "icon": ["icons/icon.ico", "icons/32x32.png", "icons/128x128.png"],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "embedBootstrapper"
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "installerHooks": "windows/installer-hooks.nsh",
+        "languages": ["SimpChinese", "English"],
+        "displayLanguageSelector": false
+      }
+    }
+  }
+}

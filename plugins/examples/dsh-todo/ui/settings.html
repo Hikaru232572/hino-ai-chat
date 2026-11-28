@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>待办清单</title>
+    <link rel="stylesheet" href="./settings.css" />
+  </head>
+  <body>
+    <h2>待办清单</h2>
+    <form id="task-form">
+      <label for="title">待办标题</label>
+      <input id="title" type="text" required maxlength="500" autocomplete="off" />
+      <label for="status">状态</label>
+      <select id="status">
+        <option value="backlog">待规划</option>
+        <option value="todo" selected>待办</option>
+        <option value="in-progress">进行中</option>
+        <option value="blocked">受阻</option>
+        <option value="done">完成</option>
+      </select>
+      <label for="priority">优先级</label>
+      <select id="priority">
+        <option value="p0">P0</option><option value="p1">P1</option>
+        <option value="p2" selected>P2</option><option value="p3">P3</option>
+      </select>
+      <button type="button" id="submit" disabled>添加待办</button>
+      <button type="reset" id="cancel" hidden>取消编辑</button>
+    </form>
+    <p id="notice" role="status">正在加载待办…</p>
+    <button type="button" id="reload">重新读取</button>
+    <ul id="tasks" aria-label="待办列表"></ul>
+    <script src="./bridge.js"></script>
+    <script src="./settings.js"></script>
+  </body>
+</html>

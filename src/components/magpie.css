@@ -1,0 +1,86 @@
+.magpie-status,
+.magpie-hint {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.magpie-status {
+  margin: 0 0 18px;
+}
+.magpie-status strong {
+  color: var(--ink);
+}
+.magpie-actions {
+  display: flex;
+  gap: 14px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-bottom: 20px;
+}
+.provider-form .magpie-clear {
+  display: flex;
+  gap: 7px;
+  align-items: center;
+  font-weight: 400;
+}
+.provider-form .magpie-clear input {
+  width: auto;
+  height: auto;
+  margin: 0;
+}
+.magpie-catalog-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  font-size: 12px;
+}
+.magpie-catalog-heading span {
+  color: var(--muted);
+  font-size: 11px;
+}
+.magpie-models {
+  max-height: 260px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  margin: 0 0 18px;
+}
+.magpie-model {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  padding: 10px 11px;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  color: var(--ink);
+  background: transparent;
+  overflow-wrap: anywhere;
+}
+.magpie-model:last-child {
+  border-bottom: 0;
+}
+.magpie-model:hover,
+.magpie-model.selected {
+  background: var(--canvas);
+}
+.magpie-model.selected {
+  box-shadow: inset 3px 0 var(--accent);
+}
+.magpie-model:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.magpie-model small {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.4;
+}
+.magpie-test {
+  margin: 18px 0;
+}
+.magpie-test .magpie-hint {
+  margin: 5px 0;
+}
