@@ -28,6 +28,10 @@ pub mod secrets;
 
 pub fn run() {
     use tauri::Manager;
+    let mut context = tauri::generate_context!();
+    if cfg!(debug_assertions) && context.config().identifier == "chat.hino.desktop" {
+        context.config_mut().identifier.push_str(".debug");
+    }
     let app = tauri::Builder::default()
         .register_asynchronous_uri_scheme_protocol(plugins::resources::PACKAGE_SCHEME, |ctx, request, responder| {
             let app = ctx.app_handle().clone();
@@ -44,14 +48,16 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             crate::claude_sdk::set_resource_dir(app.path().resource_dir()?);
+            #[cfg(not(debug_assertions))]
             let default = std::env::var_os("LOCALAPPDATA")
                 .map(std::path::PathBuf::from)
                 .unwrap_or(app.path().app_local_data_dir()?)
                 .join("hino-ai-chat");
             #[cfg(debug_assertions)]
-            let default = std::env::var_os("HINO_DATA_DIR")
-                .map(std::path::PathBuf::from)
-                .unwrap_or(default);
+            let default = match std::env::var_os("HINO_DATA_DIR") {
+                Some(path) if !path.is_empty() => std::path::PathBuf::from(path),
+                _ => app.path().app_local_data_dir()?.join("debug-data"),
+            };
             let database = std::fs::create_dir_all(&default)
                 .map_err(|_| "无法创建本地数据目录。".to_string())
                 .and_then(|_| db::Db::open(&default.join("chat.sqlite")));
@@ -227,7 +233,7 @@ pub fn run() {
             memory::job_commands::retry_memory_job,
             memory::job_commands::memory_input_activity
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("hino AI Chat could not start");
     app.run(|app_handle, event| {
         if let tauri::RunEvent::Exit = event {

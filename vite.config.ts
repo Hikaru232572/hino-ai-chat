@@ -1,5 +1,8 @@
+/// <reference types="vitest/config" />
+
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
+import { configDefaults } from "vitest/config";
 
 export default defineConfig({
   plugins: [react()],
@@ -12,6 +15,7 @@ export default defineConfig({
         "**/.local/**",
         "**/.oil-ui/**",
         "**/.git/**",
+        "**/research/**",
         "**/artifacts/**",
         "**/resources/**",
         "**/dist/**",
@@ -20,6 +24,9 @@ export default defineConfig({
         "**/*.sqlite*",
       ],
     },
+  },
+  test: {
+    exclude: [...configDefaults.exclude, "research/**"],
   },
   clearScreen: false,
   build: { target: "es2022" },

@@ -48,6 +48,8 @@ import {
 import PluginSurface from "./components/PluginSurface";
 import BotAvatar from "./components/BotAvatar";
 import hinoIcon from "./assets/hino-icon.png";
+
+const devLane = import.meta.env.DEV && (import.meta.env.VITE_HINO_DEV_LANE || "dev");
 import BotEditor from "./components/BotEditor";
 import ContextNotice from "./components/ContextNotice";
 import MemoryPanel from "./components/MemoryPanel";
@@ -691,10 +693,10 @@ export default function App() {
           <button
             className="brand"
             onClick={() => void s.newChat()}
-            title="hino AI Chat"
+            title={devLane ? `hino AI Chat [${devLane}]` : "hino AI Chat"}
           >
             <span className="brand-wordmark">
-              Hino<span>.</span>
+              Hino<span>.</span>{devLane && ` [${devLane}]`}
             </span>
           </button>
           <button

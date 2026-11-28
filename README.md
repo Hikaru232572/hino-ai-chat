@@ -9,10 +9,12 @@ Hino 是一款 Windows x64 个人 AI 助手。它使用 Tauri、React、Rust 和
 ~~~powershell
 npm ci
 npm run prepare:agent-sdk
-npm run tauri -- dev
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/run-dev.ps1 -Lane local -Port 1420
 ~~~
 
 在「设置 → 全局模型」填写自己的 Anthropic Messages 兼容端点、模型和 API Key。使用 `npm run tauri -- build` 构建 Windows 安装包。内置运行资源由锁文件和准备脚本获取。
+
+本机正式版、Codex 记忆开发和 DeepSeek Harness 功能开发的目录、启动命令和合并流程见 [Hino 并行开发指南](docs/PARALLEL_DEVELOPMENT.md)。
 
 ## 源码目录
 
