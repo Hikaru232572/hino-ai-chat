@@ -11,11 +11,11 @@ Hino 是 Windows 上的 Tauri 桌面应用。除了分支上的源码，它还�
 | DeepSeek Harness 功能开发 | `dev/dsh` | `D:\hino-ai-chat-main\worktrees\dsh` | 1422 |
 | 集成验收 | `integration` | `D:\hino-ai-chat-main\worktrees\integration` | 1423 |
 
-主仓库位于 `D:\hino-ai-chat-main\hino-ai-chat-main`。它以本机 v0.3.0 源码快照建立 Git 历史。当前正式版工件来自 `stable-v0.3.0`，继续读取 `%LOCALAPPDATA%\hino-ai-chat` 中原有的聊天、设置和插件数据。启动 EXE 时让其配套的 `resources` 保持在同一目录。运行正式版只需打开 EXE，源码提交和开发服务器随时可以独立变动。
+主仓库位于 `D:\hino-ai-chat-main\hino-ai-chat-main`。它以本机 v0.3.0 源码快照建立 Git 历史。当前正式版工件来自 `stable-v0.3.0`，继续读取 `%LOCALAPPDATA%\hino-ai-chat` 中原有的聊天、设置和插件数据。双击桌面的「Hino 正式版」即可启动。启动 EXE 时让其配套的 `resources` 保持在同一目录。
 
 在 Codex 中以 `memory` 目录为工作区，延续[记忆系统架构报告](../research/reports/Hino-Memory-Architecture.md)第 12 节的实施顺序和阶段验收。继续前核对[阶段 0 报告](../research/reports/Hino-Memory-Phase0.md)列出的剩余项。阶段 0 的大模型权重、生成环境和参考仓库仍在原源码目录的 `research` 下。运行研究脚本时按报告选择对应资产和目录。
 
-在 DeepSeek Harness 里选择 `dsh` 目录作为工作区，然后发起图标、UI 动画或其它功能任务。给两边的任务都注明分支和工作目录，并要求在当前路线提交里程碑。
+在 DeepSeek Harness 的「工作区」里选择已添加的「Hino 功能开发」，然后发起图标、UI 动画或其它功能任务。给两边的任务都注明分支和工作目录，并要求在当前路线提交里程碑。
 
 ## 启动开发版
 

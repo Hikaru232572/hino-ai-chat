@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
   [Parameter(Mandatory)]
-  [ValidatePattern('^[a-z][a-z0-9]{0,23}$')]
+  [ValidatePattern('(?-i:^[a-z][a-z0-9]{0,23}$)')]
   [string] $Lane,
 
   [Parameter(Mandatory)]
