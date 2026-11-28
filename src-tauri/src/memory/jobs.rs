@@ -62,6 +62,7 @@ pub struct MemorySettingsStatus {
     pub jobs: Vec<MemoryJobStatus>,
     pub ranges: Vec<MemoryConversationRange>,
     pub paused_reason: Option<String>,
+    pub live_expires_at: Option<i64>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MemoryConversationRange {
@@ -117,6 +118,9 @@ impl Db {
             )
             .map_err(err)?;
         let ranges = self.memory_history_ranges(bot, None)?;
+        let live_expires_at = config.1.as_deref().and_then(|model| {
+            self.memory_organizer_authorization(bot, model).ok().and_then(|route| route.expires_at)
+        });
         Ok(MemorySettingsStatus {
             bot_id: bot.into(),
             enabled: config.0,
@@ -127,6 +131,7 @@ impl Db {
             jobs,
             ranges,
             paused_reason,
+            live_expires_at,
         })
     }
     pub fn memory_history_ranges(
@@ -156,8 +161,18 @@ impl Db {
         .map_err(err)?;
         if enabled {
             tx.execute("UPDATE bot_memory_state SET auto_from_seq=(SELECT coalesce(max(m.seq),0) FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE c.bot_id=?1) WHERE bot_id=?1 AND auto_from_seq IS NULL",[bot]).map_err(err)?;
+            let model = model.ok_or("请独立选择整理模型。")?;
+            let route = self.organizer_route_for(model, &self.chat_endpoint(model)?)?;
+            let newest_seq = tx.query_row(
+                "SELECT coalesce(max(m.seq),0) FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE c.bot_id=?",
+                [bot],
+                |r| r.get::<_, i64>(0),
+            ).map_err(err)?;
+            self.grant_memory_remote(bot, "live", "", model, &route, Some(newest_seq))?;
         }
-        tx.execute("INSERT INTO memory_settings(bot_id,model_entry_id,enabled) VALUES(?,?,?) ON CONFLICT(bot_id) DO UPDATE SET model_entry_id=excluded.model_entry_id,enabled=excluded.enabled,revision=revision+1",params![bot,model,enabled]).map_err(err)?;
+        tx.execute("INSERT INTO memory_settings(bot_id,model_entry_id,enabled,backfill_enabled) VALUES(?,?,?,?)
+                    ON CONFLICT(bot_id) DO UPDATE SET model_entry_id=excluded.model_entry_id,enabled=excluded.enabled,
+                    backfill_enabled=excluded.backfill_enabled,revision=revision+1",params![bot,model,enabled,enabled]).map_err(err)?;
         // Resume is explicit. In-flight configuration is never rebound silently.
         // Pause only active work; resume also invalidates paused work. Preserve history.
         tx.execute("UPDATE memory_jobs SET status=CASE WHEN ? THEN 'invalidated' ELSE 'paused' END,error_code=CASE WHEN ? THEN 'configuration_changed' ELSE 'user_paused' END,lease_owner=NULL,lease_until=NULL WHERE bot_id=? AND (status IN ('pending','running','retry_wait') OR (? AND status='paused'))",params![enabled,enabled,bot,enabled]).map_err(err)?;
@@ -196,19 +211,38 @@ impl Db {
             "SELECT consent_id FROM memory_backfill_consent WHERE bot_id=? AND conversation_id=? AND from_seq=? AND to_seq=? ORDER BY rowid LIMIT 1",
             params![bot,conv,from,to], |r| r.get(0),
         ).optional().map_err(err)?;
-        if let Some(consent) = existing {
-            // Failed jobs still require the separate, explicit retry operation.
-            tx.commit().map_err(err)?;
-            return Ok(consent);
+        let consent = if let Some(consent) = existing {
+            consent
+        } else {
+            let consent = id();
+            tx.execute("INSERT INTO memory_backfill_consent(consent_id,bot_id,conversation_id,from_seq,to_seq,consumed_seq,created_at) VALUES(?,?,?,?,?,?,?)",params![consent,bot,conv,from,to,from,now()]).map_err(err)?;
+            consent
+        };
+        let model = tx.query_row(
+            "SELECT model_entry_id FROM memory_settings WHERE bot_id=?",
+            [bot],
+            |r| r.get::<_, Option<String>>(0),
+        ).optional().map_err(err)?.flatten();
+        if let Some(model) = model {
+            let route = self.organizer_route_for(&model, &self.chat_endpoint(&model)?)?;
+            self.grant_memory_remote(bot, "backfill", &consent, &model, &route, None)?;
+            tx.execute("UPDATE memory_settings SET backfill_enabled=1 WHERE bot_id=?", [bot]).map_err(err)?;
+            tx.execute("UPDATE memory_jobs SET status='invalidated',error_code='authorization_changed'
+                        WHERE bot_id=? AND consent_id=? AND status='paused' AND error_code IN ('authorization_required','user_paused')",
+                params![bot,consent],
+            ).map_err(err)?;
         }
-        let consent = id();
-        tx.execute("INSERT INTO memory_backfill_consent(consent_id,bot_id,conversation_id,from_seq,to_seq,consumed_seq,created_at) VALUES(?,?,?,?,?,?,?)",params![consent,bot,conv,from,to,from,now()]).map_err(err)?;
         tx.commit().map_err(err)?;
         Ok(consent)
     }
     pub fn enqueue_memory_jobs(&self, unix: i64) -> JResult<()> {
-        let configs=self.conn.prepare("SELECT s.bot_id,s.model_entry_id,b.auto_from_seq FROM memory_settings s JOIN bot_memory_state b ON b.bot_id=s.bot_id WHERE s.enabled=1 AND s.model_entry_id IS NOT NULL AND b.paused_reason IS NULL").map_err(err)?.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?))).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
-        for (bot, model, baseline) in configs {
+        let configs=self.conn.prepare("SELECT s.bot_id,s.model_entry_id,coalesce(b.auto_from_seq,0),s.enabled,s.backfill_enabled
+         FROM memory_settings s JOIN bot_memory_state b ON b.bot_id=s.bot_id
+         WHERE (s.enabled=1 OR s.backfill_enabled=1) AND s.model_entry_id IS NOT NULL AND b.paused_reason IS NULL")
+        .map_err(err)?.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,bool>(3)?,r.get::<_,bool>(4)?))).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
+        for (bot, model, baseline, live_enabled, backfill_enabled) in configs {
+            if live_enabled {
+            let live_cutoff = self.organizer_after_seq(&bot, &model)?.unwrap_or(baseline);
             let convs = self
                 .conn
                 .prepare("SELECT id FROM conversations WHERE bot_id=? ORDER BY rowid")
@@ -221,7 +255,7 @@ impl Db {
             let mut total_turns = 0;
             let mut oldest = i64::MAX;
             for conv in convs {
-                let from=self.conn.query_row("SELECT consumed_seq FROM memory_progress WHERE bot_id=? AND conversation_id=? AND lane='live'",params![bot,conv],|r|r.get::<_,i64>(0)).optional().map_err(err)?.unwrap_or(baseline);
+                let from=self.conn.query_row("SELECT consumed_seq FROM memory_progress WHERE bot_id=? AND conversation_id=? AND lane='live'",params![bot,conv],|r|r.get::<_,i64>(0)).optional().map_err(err)?.unwrap_or(baseline).max(live_cutoff);
                 let (count,time):(i64,Option<i64>)=self.conn.query_row("SELECT count(*),min(CAST(strftime('%s',u.created_at) AS INTEGER)) FROM messages u WHERE u.conversation_id=? AND u.seq>? AND u.role='user' AND u.status='complete' AND EXISTS(SELECT 1 FROM messages a WHERE a.conversation_id=u.conversation_id AND a.turn_id=u.turn_id AND a.role='assistant' AND a.status<>'streaming')",params![conv,from],|r|Ok((r.get(0)?,r.get(1)?))).map_err(err)?;
                 total_turns += count;
                 oldest = oldest.min(time.unwrap_or(i64::MAX));
@@ -231,6 +265,10 @@ impl Db {
                 for (conv, from) in live {
                     self.enqueue_range(&bot, &model, &conv, "live", (from, i64::MAX), None)?;
                 }
+            }
+            }
+            if !backfill_enabled {
+                continue;
             }
             let consents=self.conn.prepare("SELECT consent_id,conversation_id,consumed_seq,to_seq FROM memory_backfill_consent WHERE bot_id=? AND consumed_seq<to_seq ORDER BY rowid").map_err(err)?.query_map([&bot],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?))).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
             for (consent, conv, from, to) in consents {
@@ -426,7 +464,7 @@ impl Db {
         if busy {
             return Ok(None);
         }
-        let jobs=tx.prepare("SELECT j.job_id FROM memory_jobs j JOIN memory_settings s ON s.bot_id=j.bot_id JOIN bot_memory_state b ON b.bot_id=j.bot_id WHERE s.enabled=1 AND b.paused_reason IS NULL AND j.status IN ('pending','retry_wait') AND j.next_run<=? ORDER BY CASE j.lane WHEN 'explicit' THEN 0 WHEN 'live' THEN 1 ELSE 2 END,j.rowid LIMIT 20").map_err(err)?.query_map([unix],|r|r.get::<_,String>(0)).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
+        let jobs=tx.prepare("SELECT j.job_id FROM memory_jobs j JOIN memory_settings s ON s.bot_id=j.bot_id JOIN bot_memory_state b ON b.bot_id=j.bot_id WHERE (CASE WHEN j.lane='backfill' THEN s.backfill_enabled ELSE s.enabled END)=1 AND b.paused_reason IS NULL AND j.status IN ('pending','retry_wait') AND j.next_run<=? ORDER BY CASE j.lane WHEN 'explicit' THEN 0 WHEN 'live' THEN 1 ELSE 2 END,j.rowid LIMIT 20").map_err(err)?.query_map([unix],|r|r.get::<_,String>(0)).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
         for job in jobs {
             tx.execute("UPDATE memory_jobs SET status='running',lease_owner=?,lease_until=?,error_code=NULL WHERE job_id=?",params![session,(unix+240).to_string(),job]).map_err(err)?;
             if let Ok(input) = self.load_memory_job(&job) {
@@ -532,7 +570,7 @@ impl Db {
         {
             return Err("stale".into());
         }
-        let valid:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM memory_jobs j JOIN memory_settings s ON s.bot_id=j.bot_id WHERE job_id=? AND j.bot_id=? AND j.conversation_id=? AND j.from_seq=? AND j.to_seq=? AND j.status='running' AND j.lease_owner=? AND CAST(j.lease_until AS INTEGER)>? AND s.enabled=1 AND s.model_entry_id=j.model_entry_id AND j.model_entry_id=? AND j.config_fingerprint=? AND j.source_manifest=?)",params![input.job_id,input.bot_id,input.conversation_id,input.from_seq,input.to_seq,input.lease_owner,chrono::Utc::now().timestamp(),input.model_entry_id,input.config_fingerprint,encode(&input.sources).map_err(err)?],|r|r.get(0)).map_err(err)?;
+        let valid:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM memory_jobs j JOIN memory_settings s ON s.bot_id=j.bot_id WHERE job_id=? AND j.bot_id=? AND j.conversation_id=? AND j.from_seq=? AND j.to_seq=? AND j.status='running' AND j.lease_owner=? AND CAST(j.lease_until AS INTEGER)>? AND (CASE WHEN j.lane='backfill' THEN s.backfill_enabled ELSE s.enabled END)=1 AND s.model_entry_id=j.model_entry_id AND j.model_entry_id=? AND j.config_fingerprint=? AND j.source_manifest=?)",params![input.job_id,input.bot_id,input.conversation_id,input.from_seq,input.to_seq,input.lease_owner,chrono::Utc::now().timestamp(),input.model_entry_id,input.config_fingerprint,encode(&input.sources).map_err(err)?],|r|r.get(0)).map_err(err)?;
         if !valid {
             return Err("lease_or_configuration".into());
         }
@@ -610,13 +648,21 @@ impl Db {
         Ok(())
     }
     pub fn reserve_memory_attempt(&self, input: &ExecutionInput, day: &str) -> JResult<String> {
+        self.reserve_memory_attempt_with_audit(input, day, None)
+    }
+    pub(crate) fn reserve_memory_attempt_with_audit(
+        &self,
+        input: &ExecutionInput,
+        day: &str,
+        remote: Option<(&remote::OrganizerPermit, &[u8], &ExecutionInput)>,
+    ) -> JResult<String> {
         let tx = self.conn.unchecked_transaction().map_err(err)?;
         self.validate_memory_job(input)?;
         if chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").is_err() {
             return Err("budget_day".into());
         }
         let b = self.memory_budget(day)?;
-        let i = input.estimated_input() as i64;
+        let i = remote.map(|(_, _, disclosed)| disclosed).unwrap_or(input).estimated_input() as i64;
         let o = input.output_budget as i64;
         if b.attempts >= 20 || b.input_reserved + i > 160000 || b.output_reserved + o > 20000 {
             return Err("daily_budget".into());
@@ -624,6 +670,19 @@ impl Db {
         tx.execute("INSERT INTO memory_daily_budget(budget_day,attempts,input_reserved,output_reserved) VALUES(?,1,?,?) ON CONFLICT(budget_day) DO UPDATE SET attempts=attempts+1,input_reserved=input_reserved+excluded.input_reserved,output_reserved=output_reserved+excluded.output_reserved",params![day,i,o]).map_err(err)?;
         let attempt = id();
         tx.execute("INSERT INTO memory_attempts(attempt_id,bot_id,job_id,budget_day,reserved_input,reserved_output,counting_mode,outcome) VALUES(?,?,?,?,?,?,'utf8_conservative','unknown')",params![attempt,input.bot_id,input.job_id,day,i,o]).map_err(err)?;
+        if let Some((permit, payload, disclosed)) = remote {
+            let sources: Vec<_> = disclosed.messages.iter().map(|message| remote_audit::DeliverySource {
+                kind: "message", id: &message.source.id, revision: message.source.revision,
+                byte_from: 0, byte_to: message.content.len(),
+            }).chain(disclosed.candidates.iter().map(|item| remote_audit::DeliverySource {
+                kind: "memory", id: &item.id, revision: item.revision,
+                byte_from: 0, byte_to: item.content.len(),
+            })).collect();
+            self.record_memory_delivery(remote_audit::Delivery {
+                id: &attempt, bot: &input.bot_id, grant: &permit.grant, job_or_turn: &input.job_id,
+                transport: "organizer_http", payload, sources: &sources,
+            })?;
+        }
         tx.commit().map_err(err)?;
         Ok(attempt)
     }
@@ -660,6 +719,7 @@ impl Db {
             tx.execute("UPDATE memory_daily_budget SET input_reserved=max(0,input_reserved+?1),output_reserved=max(0,output_reserved+?2) WHERE budget_day=(SELECT budget_day FROM memory_attempts WHERE attempt_id=?3)",params![di,do_,attempt]).map_err(err)?;
         }
         tx.execute("UPDATE memory_attempts SET outcome=?,used_input=coalesce(?,used_input),used_output=coalesce(?,used_output),http_status=coalesce(?,http_status) WHERE attempt_id=?",params![outcome,i.map(|v|v.max(0)),o.map(|v|v.max(0)),status,attempt]).map_err(err)?;
+        self.mark_memory_delivery(attempt, outcome, None)?;
         tx.commit().map_err(err)
     }
     pub fn fail_memory_job(
@@ -863,6 +923,7 @@ impl Db {
                 )
                 .map_err(err)?;
             let current=tx.query_row("SELECT consumed_seq FROM memory_progress WHERE bot_id=? AND conversation_id=? AND lane='live'",params![input.bot_id,input.conversation_id],|r|r.get::<_,i64>(0)).optional().map_err(err)?.unwrap_or(baseline);
+            let current = current.max(self.organizer_after_seq(&input.bot_id, &input.model_entry_id)?.unwrap_or(baseline));
             if current != input.from_seq {
                 return Err("cursor_conflict".into());
             }

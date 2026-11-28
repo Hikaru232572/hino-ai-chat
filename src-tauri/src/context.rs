@@ -197,6 +197,8 @@ pub struct PreparedContext {
     pub(crate) profile: ModelProfile,
     pub(crate) wire: Vec<WireMessage>,
     pub(crate) current: String,
+    pub(crate) remote: Option<crate::memory::remote::RemoteChatPolicy>,
+    pub(crate) replayable: bool,
     pub notice: ContextNotice,
 }
 impl PreparedContext {
@@ -209,6 +211,12 @@ impl PreparedContext {
             .filter(|m| m.kind != "message")
             .map(rendered)
             .collect()
+    }
+    pub(crate) fn allows_remote_history(&self) -> bool {
+        self.remote.as_ref().is_none_or(|policy| policy.grant.is_some())
+    }
+    pub(crate) fn allows_agent_resume(&self) -> bool {
+        self.allows_remote_history() && self.replayable
     }
 }
 /// Token estimate from text shape, not UTF-8 bytes. CJK characters are close
@@ -467,6 +475,8 @@ impl ContextAssembler {
             profile,
             wire,
             current,
+            remote: None,
+            replayable: true,
             notice: ContextNotice {
                 mode: notice_mode.into(),
                 estimated_input: used,

@@ -21,6 +21,13 @@ export interface MemorySettingsStatus {
     message_count: number;
   }[];
   paused_reason?: string | null;
+  live_expires_at?: number | null;
+}
+export interface MemoryRemoteAuthorization {
+  recipient: string;
+  model_label: string;
+  confirmation: string;
+  expires_at: number | null;
 }
 export interface MemoryJobStatus {
   job_id: string;

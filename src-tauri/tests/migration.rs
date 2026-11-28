@@ -55,7 +55,7 @@ fn legacy_upgrade_creates_verified_backup_and_restores_without_data_loss() {
     assert_eq!(
         c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        18
+        19
     );
     assert_eq!(
         c.query_row("SELECT bot_id FROM conversations", [], |r| r
@@ -136,4 +136,64 @@ fn failed_migration_rolls_back_and_future_version_is_untouched() {
             .unwrap(),
         99
     );
+}
+
+#[test]
+fn v18_upgrade_preserves_legacy_jobs_and_ranges_without_creating_remote_grants() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = legacy(dir.path());
+    let old = Connection::open(&path).unwrap();
+    old.pragma_update(None, "foreign_keys", true).unwrap();
+    for migration in [
+        include_str!("../migrations/002_bots.sql"),
+        include_str!("../migrations/003_memory.sql"),
+        include_str!("../migrations/004_memory_search.sql"),
+        include_str!("../migrations/005_history_search.sql"),
+        include_str!("../migrations/006_memory_jobs.sql"),
+        include_str!("../migrations/007_memory_controls.sql"),
+        include_str!("../migrations/008_agent_sessions.sql"),
+        include_str!("../migrations/009_agent_context_cleanup.sql"),
+        include_str!("../migrations/010_codex_tasks.sql"),
+        include_str!("../migrations/011_reminders.sql"),
+        include_str!("../migrations/012_auto_memory_cleanup.sql"),
+        include_str!("../migrations/013_agent_workspace.sql"),
+        include_str!("../migrations/014_agent_config_root.sql"),
+        include_str!("../migrations/015_agent_models.sql"),
+        include_str!("../migrations/016_magpie_gateway.sql"),
+        include_str!("../migrations/017_memory_evidence.sql"),
+        include_str!("../migrations/018_memory_revisions.sql"),
+    ] {
+        old.execute_batch(migration).unwrap();
+    }
+    old.execute_batch(
+        "PRAGMA user_version=18;
+         INSERT INTO memory_settings(bot_id,model_entry_id,enabled) VALUES('hino','m',1);
+         INSERT INTO memory_backfill_consent(
+              consent_id,bot_id,conversation_id,from_seq,to_seq,consumed_seq,created_at)
+         VALUES('old-range','hino','c',0,2,1,'old-time');",
+    ).unwrap();
+    drop(old);
+    drop(Db::open(&path).unwrap());
+    let upgraded = Connection::open(&path).unwrap();
+    assert_legacy(&upgraded);
+    let state: (i64, i64, i64, i64) = upgraded.query_row(
+        "SELECT enabled,backfill_enabled,
+                (SELECT consumed_seq FROM memory_backfill_consent WHERE consent_id='old-range'),
+                (SELECT count(*) FROM memory_remote_grants) FROM memory_settings WHERE bot_id='hino'",
+        [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+    ).unwrap();
+    assert_eq!(state, (1,0,1,0));
+    for table in ["memory_fts_config", "history_fts_config"] {
+        let enabled: i64 = upgraded.query_row(&format!("SELECT v FROM {table} WHERE k='secure-delete'"),
+            [], |row| row.get(0)).unwrap();
+        assert_eq!(enabled, 1);
+    }
+    let (_, _, uncheckpointed): (i64, i64, i64) = upgraded.query_row("PRAGMA wal_checkpoint(TRUNCATE)",
+        [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+    assert_eq!(uncheckpointed, 0);
+    let backup = std::fs::read_dir(dir.path()).unwrap().filter_map(Result::ok)
+        .find(|entry| entry.file_name().to_string_lossy().contains("v18-backup")).unwrap();
+    let restored = Connection::open_with_flags(backup.path(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert_legacy(&restored);
+    assert_eq!(restored.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), 18);
 }

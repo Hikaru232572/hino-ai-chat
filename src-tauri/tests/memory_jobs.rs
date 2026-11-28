@@ -103,6 +103,49 @@ fn timed_proposal(input: &ExecutionInput, quote: &str, content: &str) -> MemoryP
     p
 }
 
+#[tokio::test]
+async fn legacy_organizer_settings_do_not_authorize_remote_content() {
+    let f = Fixture::new();
+    f.sql.execute("INSERT INTO memory_settings(bot_id,model_entry_id,enabled) VALUES('a',?,1)", [&f.model]).unwrap();
+    f.sql.execute("UPDATE bot_memory_state SET auto_from_seq=0 WHERE bot_id='a'", []).unwrap();
+    f.turn(1, "只允许本地保存的合成正文", "complete");
+    let input = f.claim();
+    let endpoint = f.db.chat_endpoint(&input.model_entry_id).unwrap();
+    let state = hino_chat_core::chat::AppState::new(Ok(f.db));
+    let result = hino_chat_core::dispatch::RequestDispatcher::dispatch_memory(
+        &state, &input, &endpoint, &tokio_util::sync::CancellationToken::new(),
+        |_, _| async { panic!("legacy configuration is not a content grant") },
+    ).await;
+    assert!(matches!(result, Err(ExecutionError::ConsentRequired)));
+    assert_eq!(count(&f.sql, "memory_attempts"), 0);
+}
+
+#[tokio::test]
+async fn live_organizer_authorization_neither_rebinds_the_target_nor_includes_backfill() {
+    let f = Fixture::new();
+    f.turn(1, "仅用于旧范围验证的合成正文", "complete");
+    f.enable();
+    f.sql.execute("INSERT INTO memory_backfill_consent(consent_id,bot_id,conversation_id,from_seq,to_seq,consumed_seq,created_at)
+                  VALUES('legacy-range','a','c',0,2,0,'2025-01-01T00:00:00Z')", []).unwrap();
+    let input = f.claim();
+    let endpoint = f.db.chat_endpoint(&input.model_entry_id).unwrap();
+    let state = hino_chat_core::chat::AppState::new(Ok(f.db));
+    let backfill = hino_chat_core::dispatch::RequestDispatcher::dispatch_memory(
+        &state, &input, &endpoint, &tokio_util::sync::CancellationToken::new(),
+        |_, _| async { panic!("live purpose must not release old history") },
+    ).await;
+    assert!(matches!(backfill, Err(ExecutionError::ConsentRequired)));
+    state.with_db(|db| db.authorize_memory_backfill("a", "c", 0, 2)).unwrap();
+    let mut other_endpoint = endpoint;
+    other_endpoint.url = "http://127.0.0.1:7/v1/chat/completions".into();
+    let other = hino_chat_core::dispatch::RequestDispatcher::dispatch_memory(
+        &state, &input, &other_endpoint, &tokio_util::sync::CancellationToken::new(),
+        |_, _| async { panic!("authorizing a range must not rebind the destination") },
+    ).await;
+    assert!(matches!(other, Err(ExecutionError::ConsentRequired)));
+    assert_eq!(count(&f.sql, "memory_attempts"), 0);
+}
+
 fn stored_diagnostics(f: &Fixture, job: &str) -> serde_json::Value {
     let json: String = f
         .sql
@@ -1838,8 +1881,13 @@ async fn j_http_real_adapter_reserves_before_post_and_commits_noop() {
             [format!("http://127.0.0.1:{port}/v1")],
         )
         .unwrap();
+    f.turn(0, "组织授权之前的旧原文", "complete");
     f.enable();
     f.turn(1, "喜欢无糖咖啡", "complete");
+    f.turn(2, "另一个现在的兴趣", "complete");
+    f.sql.execute_batch("INSERT INTO message_context_links(bot_id,assistant_message_id,kind,source_ref,source_version)
+        VALUES('a','a1','message','u1',1),('a','a2','message','u2',1),('a','a2','message','u0',1);
+        UPDATE messages SET content='旧原文的跨用途回声' WHERE id='a2';").unwrap();
     let input = f.claim();
     let job = input.job_id.clone();
     let path = f.path.clone();
@@ -1850,7 +1898,7 @@ async fn j_http_real_adapter_reserves_before_post_and_commits_noop() {
             .unwrap();
         let mut bytes = vec![];
         let mut buf = [0; 4096];
-        let payload = loop {
+        let (payload, payload_bytes) = loop {
             let n = socket.read(&mut buf).unwrap();
             assert!(n > 0);
             bytes.extend_from_slice(&buf[..n]);
@@ -1867,8 +1915,8 @@ async fn j_http_real_adapter_reserves_before_post_and_commits_noop() {
                     .parse()
                     .unwrap();
                 if bytes.len() >= i + 4 + len {
-                    break serde_json::from_slice::<serde_json::Value>(&bytes[i + 4..i + 4 + len])
-                        .unwrap();
+                    break (serde_json::from_slice::<serde_json::Value>(&bytes[i + 4..i + 4 + len])
+                        .unwrap(), len);
                 }
             }
         };
@@ -1882,8 +1930,16 @@ async fn j_http_real_adapter_reserves_before_post_and_commits_noop() {
         assert_eq!(payload["max_tokens"], 1024);
         assert_eq!(payload["stream"], false);
         assert_eq!(payload["model"], "organizer");
+        let audit: (String, String, i64, String, i64) = sql.query_row(
+            "SELECT purpose,outcome,payload_bytes,payload_mac,source_count
+             FROM memory_remote_deliveries WHERE job_or_turn_id=?",
+            [&job], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
+        ).unwrap();
+        assert_eq!((audit.0.as_str(), audit.1.as_str(), audit.2), ("live", "started", payload_bytes as i64));
+        assert_eq!(audit.3.len(), 64);
+        assert_eq!(audit.4, 3);
         let body=serde_json::json!({"choices":[{"message":{"content":serde_json::json!({"protocol_version":1,"job_id":job,"changes":[]}).to_string()},"finish_reason":"stop"}],"usage":{"prompt_tokens":70,"completion_tokens":20}}).to_string();
-        write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
+        write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Request-Id: synthetic-request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
         payload
     });
     let state = hino_chat_core::chat::AppState::new(Ok(f.db));
@@ -1903,6 +1959,13 @@ async fn j_http_real_adapter_reserves_before_post_and_commits_noop() {
         .unwrap();
     let payload = server.join().unwrap();
     assert!(!payload.to_string().contains("b-c"));
+    assert!(!payload.to_string().contains("digest"));
+    assert!(!payload.to_string().contains("旧原文的跨用途回声"));
+    assert_eq!(
+        f.sql.query_row("SELECT outcome,length(provider_ack_mac) FROM memory_remote_deliveries",
+            [], |r| Ok((r.get::<_, String>(0)?,r.get::<_, i64>(1)?))).unwrap(),
+        ("success".into(), 64),
+    );
     assert_eq!(
         f.sql
             .query_row("SELECT outcome FROM memory_attempts", [], |r| r
@@ -1910,6 +1973,59 @@ async fn j_http_real_adapter_reserves_before_post_and_commits_noop() {
             .unwrap(),
         "success"
     );
+    state.with_db(|db| {
+        let operation = db.interpret_memory_control("a", Some("c"), "audit-forget", "忘记无糖咖啡")?.unwrap();
+        db.resolve_memory_control("a", &operation.operation_id, operation.revision,
+            ControlResolution::Confirm {
+                selected: vec![TargetRef::Message { id:"u1".into(), revision:1 }],
+                content: None, epistemic: None,
+            })?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(f.sql.query_row(
+        "SELECT count(*) FROM memory_remote_delivery_sources WHERE source_ref IN ('u1','a1')", [],
+        |r| r.get::<_, i64>(0)).unwrap(), 0);
+    assert_eq!(count(&f.sql, "memory_remote_deliveries"), 1);
+}
+
+#[tokio::test]
+async fn backfill_authorization_runs_without_live_and_blocks_recognized_credentials() {
+    let f = Fixture::new();
+    f.turn(0, "Authorization: Bearer synthetic-token", "complete");
+    f.db.configure_memory("a", Some(&f.model), false).unwrap();
+    f.db.authorize_memory_backfill("a", "c", 0, 2).unwrap();
+    let input = f.claim();
+    assert!(!f.db.memory_settings("a").unwrap().enabled);
+    assert_eq!((input.from_seq, input.to_seq), (0, 2));
+    let endpoint = f.db.chat_endpoint(&f.model).unwrap();
+    let state = hino_chat_core::chat::AppState::new(Ok(f.db));
+    let result = hino_chat_core::dispatch::RequestDispatcher::dispatch_memory(
+        &state, &input, &endpoint, &tokio_util::sync::CancellationToken::new(),
+        |_, _| async { panic!("recognized credentials must never reach proxy resolution") },
+    ).await;
+    assert!(matches!(result, Err(ExecutionError::ProtectedPayload)));
+    assert_eq!(count(&f.sql, "memory_attempts"), 0);
+    assert_eq!(count(&f.sql, "memory_remote_deliveries"), 0);
+}
+
+#[tokio::test]
+async fn expired_organizer_grant_cannot_resolve_proxy_or_charge_budget() {
+    let f = Fixture::new();
+    f.enable();
+    f.turn(1, "合成事实已授权但授权过期", "complete");
+    let input = f.claim();
+    let before = chrono::Utc::now().timestamp();
+    f.sql.execute("UPDATE memory_remote_grants SET approved_at=?1,expires_at=?2 WHERE purpose='live'",
+        params![before-2,before-1]).unwrap();
+    let endpoint = f.db.chat_endpoint(&f.model).unwrap();
+    let state = hino_chat_core::chat::AppState::new(Ok(f.db));
+    let result = hino_chat_core::dispatch::RequestDispatcher::dispatch_memory(
+        &state, &input, &endpoint, &tokio_util::sync::CancellationToken::new(),
+        |_, _| async { panic!("expired grant must stop before proxy resolution") },
+    ).await;
+    assert!(matches!(result, Err(ExecutionError::ConsentRequired)));
+    assert_eq!(count(&f.sql, "memory_attempts"), 0);
+    assert_eq!(count(&f.sql, "memory_remote_deliveries"), 0);
 }
 
 #[tokio::test]

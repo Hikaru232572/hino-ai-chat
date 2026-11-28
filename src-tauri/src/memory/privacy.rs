@@ -142,7 +142,19 @@ impl MemoryStore<'_> {
         self.collect_restrictions(scope, false)
     }
     pub(crate) fn prune_committed_version_history(&self, scope: &BotScope) -> Result<()> {
-        self.prune_version_history(scope, &self.collect_restrictions(scope, true)?)
+        let restrictions = self.collect_restrictions(scope, true)?;
+        self.prune_version_history(scope, &restrictions)?;
+        self.prune_remote_delivery_sources(scope, &restrictions)
+    }
+
+    fn prune_remote_delivery_sources(&self, scope: &BotScope, restrictions: &Restrictions) -> Result<()> {
+        let mut delete = self.conn.prepare("DELETE FROM memory_remote_delivery_sources WHERE bot_id=?1 AND source_kind=?2 AND source_ref=?3")?;
+        for (kind, refs) in [("message", &restrictions.messages), ("memory", &restrictions.memories)] {
+            for source in refs {
+                delete.execute(params![scope.id(), kind, source])?;
+            }
+        }
+        Ok(())
     }
     fn collect_restrictions(&self, scope: &BotScope, committed_only: bool) -> Result<Restrictions> {
         self.versions(scope)?;
@@ -433,6 +445,7 @@ impl MemoryStore<'_> {
             }
         }
         self.prune_version_history(scope, r)?;
+        self.prune_remote_delivery_sources(scope, r)?;
         Ok(affected)
     }
     pub fn apply_user_mutation(

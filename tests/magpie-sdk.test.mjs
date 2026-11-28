@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -122,7 +122,7 @@ async function runProbe(mode) {
       res.writeHead(404).end();
       return;
     }
-    if (mode === "text") {
+    if (mode === "text" || mode === "memory-disabled") {
       stream(
         res,
         { type: "text", text: "plain text only" },
@@ -170,6 +170,27 @@ async function runProbe(mode) {
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
       CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: "1",
     });
+    let input = { type: "probe", cwd: workspace, model: "group/example-route", effort: "low", env };
+    if (mode === "memory-disabled") {
+      const autoMemoryDirectory = path.join(workspace, "old-auto-memory");
+      mkdirSync(autoMemoryDirectory);
+      writeFileSync(path.join(autoMemoryDirectory, "MEMORY.md"), "# SYNTHETIC_NATIVE_MEMORY_SENTINEL\n");
+      env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = "1";
+      input = {
+        type: "start",
+        cwd: workspace,
+        model: "group/example-route",
+        env,
+        prompt: "SYNTHETIC_CURRENT_INPUT",
+        systemPromptAppend: "SYNTHETIC_PERSONA",
+        settings: { autoMemoryEnabled: false, autoMemoryDirectory, fallbackModel: [] },
+        mcpServers: {},
+        plugins: [],
+        allowedTools: [],
+        permissionMode: "default",
+        fullAccess: false,
+      };
+    }
     child = spawn(node, [bridge], {
       cwd: workspace,
       env,
@@ -185,7 +206,7 @@ async function runProbe(mode) {
       stderr += chunk;
     });
     child.stdin.write(
-      `${JSON.stringify({ type: "probe", cwd: workspace, model: "group/example-route", effort: "low", env })}\n`,
+      `${JSON.stringify(input)}\n`,
     );
     const exit = once(child, "exit");
     let timer;
@@ -247,6 +268,15 @@ describe.skipIf(missing.length > 0)(
       expect(events, stderr).toContainEqual(
         expect.objectContaining({ type: "probe_result", passed: false }),
       );
+    }, 40_000);
+    it("keeps a legacy native memory file out of a bundled SDK turn", async () => {
+      const { requests, events, stderr } = await runProbe("memory-disabled");
+      const wire = JSON.stringify(requests.filter((entry) => entry.url.startsWith("/v1/messages")));
+      expect(wire, stderr).toContain("SYNTHETIC_CURRENT_INPUT");
+      expect(wire).toContain("SYNTHETIC_PERSONA");
+      expect(wire).not.toContain("SYNTHETIC_NATIVE_MEMORY_SENTINEL");
+      expect(events.some((event) => event.type === "sdk" && event.message.type === "result"
+        && !event.message.is_error), stderr).toBe(true);
     }, 40_000);
   },
 );

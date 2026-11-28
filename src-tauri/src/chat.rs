@@ -1,5 +1,5 @@
 use crate::{
-    context::{ContextAssembler, PreparedContext},
+    context::PreparedContext,
     db::Db,
     models::*,
 };
@@ -90,11 +90,10 @@ impl AppState {
     ) -> Result<(String, String, Vec<WireMessage>, Endpoint), String> {
         self.begin_submission(request, conv, cancel.clone())?;
         let result = (|| {
-            let input = self.with_db(|db| {
-                db.context_input(conv, model, text)
+            let p = self.with_db(|db| {
+                db.prepare_remote_chat(conv, model, text, None)
                     .map_err(|e| e.to_string())
             })?;
-            let p = ContextAssembler::assemble(input, None).map_err(|e| e.to_string())?;
             self.register_context(request, Arc::new(p.clone()))?;
             if cancel.is_cancelled() {
                 return Err("已取消请求准备。".into());
@@ -508,7 +507,7 @@ where
     let prepared = if cancel.is_cancelled() {
         Err(ContextError::Cancelled)
     } else {
-        let input = {
+        {
             let guard = state.db.lock().map_err(|_| "本地数据库状态不可用。")?;
             let db = guard.as_ref().map_err(Clone::clone)?;
             if agent_model.as_ref().is_some_and(|selected| {
@@ -516,10 +515,9 @@ where
             }) {
                 Err(ContextError::Stale)
             } else {
-                db.context_input(conversation, model, text)
+                db.prepare_remote_chat(conversation, model, text, compatibility_binding)
             }
-        };
-        input.and_then(|input| ContextAssembler::assemble(input, compatibility_binding))
+        }
     };
     tokio::task::yield_now().await;
     let prepared = match prepared {
@@ -597,6 +595,18 @@ where
     event.messages = None;
     let mut content = String::new();
     let mut last_save = Instant::now();
+    let authorization_timer = prepared.remote.as_ref().and_then(|policy| policy.grant.as_ref())
+        .map(|grant| {
+            let expires = grant.expires_at.saturating_mul(1000);
+            let privacy = active.privacy_cancel.clone();
+            let stop = cancel.clone();
+            tokio::spawn(async move {
+                let delay = expires.saturating_sub(chrono::Utc::now().timestamp_millis()).max(0);
+                tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+                privacy.cancel();
+                stop.cancel();
+            })
+        });
     let result = crate::dispatch::RequestDispatcher::dispatch(
         state,
         &prepared,
@@ -647,6 +657,9 @@ where
         },
     )
     .await;
+    if let Some(timer) = authorization_timer {
+        timer.abort();
+    }
     // Final check, save and privacy qualification share the same short DB lock.
     let (private, status, error) = {
         let guard = state.db.lock().map_err(|_| "本地数据库状态不可用。")?;
@@ -712,7 +725,7 @@ mod delivery_tests {
     fn turn() -> (AppState, Arc<PreparedContext>, CancellationToken) {
         let db = Db::memory().unwrap();
         let conversation = db.new_conversation(None).unwrap();
-        let context = Arc::new(ContextAssembler::assemble(
+        let context = Arc::new(crate::context::ContextAssembler::assemble(
             db.context_input(&conversation.id, crate::claude::MODEL, "合成回合").unwrap(),
             None,
         ).unwrap());

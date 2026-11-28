@@ -1,4 +1,5 @@
 pub mod api;
+mod agent_egress;
 pub mod agent_models;
 pub mod chat;
 mod magpie_state;
@@ -229,6 +230,9 @@ pub fn run() {
             memory::job_commands::memory_settings,
             memory::job_commands::memory_history_ranges,
             memory::job_commands::configure_memory,
+            memory::job_commands::memory_remote_authorization,
+            memory::job_commands::set_memory_chat_authorization,
+            memory::job_commands::revoke_memory_organizer_authorization,
             memory::job_commands::authorize_memory_backfill,
             memory::job_commands::retry_memory_job,
             memory::job_commands::memory_input_activity

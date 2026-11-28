@@ -5,6 +5,8 @@
 use crate::{api::normalize_base, models::*, secrets};
 use rusqlite::{params, OptionalExtension};
 
+pub(crate) const KEYLESS_AGENT_PLACEHOLDER: &str = "hino-local-no-key";
+
 pub struct RuntimeModel {
     pub(crate) entry_id: String,
     pub(crate) name: String,
@@ -27,6 +29,25 @@ impl RuntimeModel {
             && self.api_key == other.api_key
             && self.magpie.as_ref().map(|b| (b.revision, &b.effort))
                 == other.magpie.as_ref().map(|b| (b.revision, &b.effort))
+    }
+}
+
+/// Claude Code expands its native model aliases before submitting an HTTP body.
+/// A named custom route or full model ID continues to match exactly.
+pub(crate) fn permits_wire_model(configured: &str, wire: &str) -> bool {
+    let configured = configured.strip_suffix("[1m]").unwrap_or(configured);
+    let wire = wire.strip_suffix("[1m]").unwrap_or(wire);
+    if configured == wire {
+        return true;
+    }
+    match configured {
+        "sonnet" => wire.starts_with("claude-sonnet-"),
+        "opus" => wire.starts_with("claude-opus-"),
+        "haiku" => wire.starts_with("claude-haiku-") || wire.starts_with("claude-3-5-haiku-"),
+        "fable" => wire.starts_with("claude-fable-"),
+        "mythos" => wire.starts_with("claude-mythos-"),
+        "opusplan" => wire.starts_with("claude-opus-") || wire.starts_with("claude-sonnet-"),
+        _ => false,
     }
 }
 
@@ -289,7 +310,7 @@ impl crate::db::Db {
     }
 }
 
-fn messages_url(base_url: &str) -> Result<String, String> {
+pub(crate) fn messages_url(base_url: &str) -> Result<String, String> {
     let base = if base_url.is_empty() {
         "https://api.anthropic.com".to_string()
     } else {

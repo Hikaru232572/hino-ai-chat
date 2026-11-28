@@ -13,6 +13,8 @@ mod jobs;
 mod policy;
 mod privacy;
 mod retrieval;
+pub(crate) mod remote;
+pub(crate) mod remote_audit;
 pub(crate) mod scheduler;
 mod store;
 mod time_evidence;

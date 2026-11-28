@@ -10,7 +10,7 @@ export const useMemorySettings = create<{
   open: (bot: string) => Promise<void>;
   close: () => void;
   refresh: () => Promise<void>;
-  save: (model: string | null, enabled: boolean) => Promise<void>;
+  save: (model: string | null, enabled: boolean, confirmation?: string) => Promise<void>;
   retry: (job: string) => Promise<void>;
 }>((set, get) => ({
   botId: null,
@@ -38,13 +38,13 @@ export const useMemorySettings = create<{
       if (identity === request) set({ error: String(e) });
     }
   },
-  save: async (model, enabled) => {
+  save: async (model, enabled, confirmation) => {
     const bot = get().botId;
     if (!bot || get().busy) return;
     const request = ++identity;
     set({ busy: true, error: "" });
     try {
-      const value = await bridge.configureMemory(bot, model, enabled);
+      const value = await bridge.configureMemory(bot, model, enabled, confirmation);
       if (identity === request) set({ value });
     } catch (e) {
       if (identity === request) set({ error: String(e) });

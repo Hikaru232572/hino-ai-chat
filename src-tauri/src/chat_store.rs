@@ -363,6 +363,42 @@ impl Db {
         model: &str,
         text: &str,
     ) -> Result<ContextInput, ContextError> {
+        self.context_input_with_history(conv, model, text, true)
+    }
+    pub(crate) fn prepare_remote_chat(
+        &self, conv: &str, model: &str, text: &str, compatibility: Option<&str>,
+    ) -> Result<PreparedContext, ContextError> {
+        let bot = self.conversation_bot(conv).map_err(|_| ContextError::Stale)?;
+        let policy = self.remote_chat_policy(&bot, model).map_err(|_| ContextError::Invalid)?;
+        let mut input = self.context_input_with_history(conv, model, text, policy.grant.is_some())?;
+        fn protected(source: &Material) -> bool {
+            use crate::memory::remote::contains_credential;
+            contains_credential(&source.message.content)
+                || source.evidence.as_ref().and_then(|e| e.topic_key.as_deref()).is_some_and(contains_credential)
+        }
+        input.turns.retain(|turn| !turn.iter().any(protected));
+        input.references.retain(|source| !protected(source));
+        let store = self.memory_store();
+        input.memories.retain(|source| {
+            store.memory_allowed_for_remote(&input.scope, &source.id).unwrap_or(false)
+        });
+        input.excerpts.retain(|source| {
+            !protected(source) && store.raw_message(&input.scope, &source.id).is_ok_and(|message| {
+                !crate::memory::remote::contains_credential(&message.content)
+            })
+        });
+        if crate::memory::remote::contains_credential(text) {
+            input.recall_notes.push("本轮输入含可识别的凭证格式，后续不会自动提供此轮内容。".into());
+        }
+        let mut prepared = crate::context::ContextAssembler::assemble(input, compatibility)?;
+        prepared.replayable = !crate::memory::remote::contains_credential(text)
+            && !store.matches_restricted_text(&prepared.scope, text).map_err(privacy_error)?;
+        prepared.remote = Some(policy);
+        Ok(prepared)
+    }
+    fn context_input_with_history(
+        &self, conv: &str, model: &str, text: &str, allow_history: bool,
+    ) -> Result<ContextInput, ContextError> {
         let bot = self
             .bot(
                 &self
@@ -386,6 +422,19 @@ impl Db {
             .check_chat_privacy(&scope, conv, persona.as_ref().map(|m| m.content.as_str()))
             .map_err(privacy_error)?;
         let (profile, config) = self.profile_config(model)?;
+        if !allow_history {
+            let mut recall_notes = vec!["当前模型未获准接收此人物的历史及记忆，本轮只提供当前输入和已配置的人格。".into()];
+            if store.matches_restricted_text(&scope, text).map_err(privacy_error)? {
+                recall_notes.push("重新提及了已识别的受限内容，本次输入可发送，但不作为自动整理证据。".into());
+            }
+            return Ok(ContextInput {
+                versions: store.versions(&scope).map_err(privacy_error)?,
+                scope,
+                conversation: conv.into(), model: model.into(), config, profile, persona,
+                current: text.into(), turns: vec![], references: vec![], memories: vec![],
+                excerpts: vec![], filtered_turns: 0, recall_notes,
+            });
+        }
         let mut st = self.conn.prepare("SELECT m.id,m.turn_id FROM messages m WHERE m.conversation_id=?1 AND m.turn_id IN (SELECT turn_id FROM messages WHERE conversation_id=?1 AND role='assistant' AND status IN ('complete','stopped') AND length(content)>0) ORDER BY m.seq").map_err(sql_error)?;
         let rows = st
             .query_map([conv], |r| {
@@ -617,6 +666,14 @@ impl Db {
     }
     pub fn validate_context(&self, p: &PreparedContext) -> Result<(), ContextError> {
         let store = self.memory_store();
+        if let Some(policy) = &p.remote {
+            let current = self.remote_chat_policy(p.scope.id(), &p.model).map_err(|_| ContextError::Stale)?;
+            if current.route_digest != policy.route_digest
+                || (policy.grant.is_some() && policy.grant != current.grant)
+            {
+                return Err(ContextError::Stale);
+            }
+        }
         if p.model == crate::claude::MODEL {
             let bot = self.bot(p.scope.id()).map_err(|_| ContextError::Stale)?;
             if p.wire.first().map(|m| m.content.as_str()) != Some(crate::claude::persona(&bot).as_str()) {
@@ -763,7 +820,7 @@ impl Db {
             tx.execute("INSERT INTO messages(id,conversation_id,turn_id,role,content,status,model_label,created_at) VALUES(?,?,?,?,?,?,?,?)",params![mid,p.conversation,turn,role,content,status,label,now()]).map_err(|_|"写入消息失败。")?;
         }
         // Exact selected source references, including current user input; no duplicate body.
-        if self
+        if !p.replayable || self
             .memory_store()
             .matches_restricted_text(&p.scope, &p.current)
             .map_err(|e| e.to_string())?
