@@ -461,6 +461,118 @@ fn phase2_development_qualifies_elliptical_fields_against_recent_user_entities()
 }
 
 #[test]
+fn phase2_verified_subject_limits_inferred_fields_but_retains_branch_names() {
+    let db = Db::memory().unwrap();
+    let conv = db.new_conversation(None).unwrap();
+    add(
+        &db,
+        "hino",
+        "杉河石岸西馆设备检修偏好",
+        "杉河石岸西馆检查设备时惯用圆头扳手。",
+    );
+    let get = |q| db.context_input(&conv.id, "claude-code", q).unwrap();
+    let missing = get("现在杉河石岸东馆工具偏好是什么？");
+    assert!(missing.memories.is_empty() && missing.excerpts.is_empty());
+    let found = get("现在杉河石岸西馆工具偏好是什么？");
+    assert_eq!(found.memories.len(), 1, "{:?}", found.memories);
+    assert!(found.memories[0].message.content.contains("圆头扳手"));
+}
+
+#[test]
+fn phase2_only_answer_bearing_fields_become_evidence() {
+    let db = Db::memory().unwrap();
+    let conv = db.new_conversation(None).unwrap();
+    let old = db.new_conversation(None).unwrap();
+    add(
+        &db,
+        "hino",
+        "苔渡笛社收件标牌",
+        "苔渡笛社的收件标牌是青布条。",
+    );
+    add(
+        &db,
+        "hino",
+        "苔渡笛社进门标牌",
+        "苔渡笛社的进门标牌尚未确定。",
+    );
+    turn(&db, &conv.id, "今天我们先聊苔渡笛社。", "好。");
+    turn(&db, &old.id, "苔渡笛社的收件标牌是银木片。", "好。");
+    let store = db.memory_store();
+    let scope = store.scope("hino").unwrap();
+    let index = || {
+        let batch = store.prepare_history_batch(&scope).unwrap().tokenize();
+        assert!(store.commit_history_batch(&scope, batch).unwrap().complete);
+    };
+    index();
+    let question = "苔渡笛社的进门标牌是什么？";
+    let get = || db.context_input(&conv.id, "claude-code", question).unwrap();
+    let missing = get();
+    assert!(missing.memories.is_empty(), "{:?}", missing.memories);
+    assert!(missing.excerpts.is_empty(), "{:?}", missing.excerpts);
+    assert!(missing
+        .turns
+        .iter()
+        .flatten()
+        .any(|m| m.message.content.contains("先聊苔渡笛社")));
+
+    turn(&db, &old.id, "苔渡笛社进门的标牌用双叶木片。", "好。");
+    index();
+    let found = get();
+    assert!(found.memories.is_empty(), "{:?}", found.memories);
+    assert_eq!(found.excerpts.len(), 1, "{:?}", found.excerpts);
+    assert!(found.excerpts[0].message.content.contains("双叶木片"));
+}
+
+#[test]
+fn phase2_specific_field_must_match_even_when_category_or_action_overlaps() {
+    let db = Db::memory().unwrap();
+    let conv = db.new_conversation(None).unwrap();
+    let old = db.new_conversation(None).unwrap();
+    add(
+        &db,
+        "hino",
+        "桐沙书屋办公地址",
+        "桐沙书屋的办公地址是南侧河埠。",
+    );
+    turn(&db, &old.id, "桐沙书屋的巡检人员是小王。", "好。");
+    let store = db.memory_store();
+    let scope = store.scope("hino").unwrap();
+    let batch = store.prepare_history_batch(&scope).unwrap().tokenize();
+    assert!(store.commit_history_batch(&scope, batch).unwrap().complete);
+    for question in ["桐沙书屋的收件地址是什么？", "桐沙书屋的巡检时间表是什么？"]
+    {
+        let found = db.context_input(&conv.id, "claude-code", question).unwrap();
+        assert!(
+            found.memories.is_empty() && found.excerpts.is_empty(),
+            "{question}: {found:?}"
+        );
+    }
+    let found = db
+        .context_input(&conv.id, "claude-code", "桐沙书屋的办公地址是什么？")
+        .unwrap();
+    assert_eq!(found.memories.len(), 1);
+}
+
+#[test]
+fn phase2_named_institutions_are_checked_literally() {
+    let db = Db::memory().unwrap();
+    let conv = db.new_conversation(None).unwrap();
+    add(
+        &db,
+        "hino",
+        "青溪信局交接标记",
+        "青溪信局的交接标记是长红旗。",
+    );
+    let found = db
+        .context_input(&conv.id, "claude-code", "青溪邮局的交接标记是什么？")
+        .unwrap();
+    assert!(
+        found.memories.is_empty() && found.excerpts.is_empty(),
+        "{found:?}"
+    );
+}
+
+#[test]
 fn phase2_development_assistant_guess_is_not_fact_evidence() {
     let db = Db::memory().unwrap();
     let old = db.new_conversation(None).unwrap();

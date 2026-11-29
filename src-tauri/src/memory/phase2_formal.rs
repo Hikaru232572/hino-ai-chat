@@ -108,6 +108,7 @@ fn prepare(
 }
 
 async fn replay(use_dense: bool) {
+    let audit = env::var_os("HINO_DEV_LEXICAL_AUDIT").is_some();
     let state = AppState::new(Db::memory());
     assert_eq!(state.embedding.bundle.is_some(), use_dense);
     let (capture, mut received) = tokio::sync::mpsc::unbounded_channel();
@@ -119,6 +120,24 @@ async fn replay(use_dense: bool) {
     let mut rows = Vec::new();
     for case in fixtures::cases() {
         let replay = fixtures::seed(&case, &url);
+        for [text, reply] in &case.focus_turns {
+            let prior = replay
+                .db
+                .prepare_remote_chat(&replay.conversation, &replay.model, text, None)
+                .unwrap();
+            assert!(!prior.allows_remote_history() && prior.sources.is_empty());
+            let (assistant, _) = replay.db.commit_context(&prior, "Synthetic setup").unwrap();
+            replay
+                .db
+                .finish(&assistant, reply, "complete", None)
+                .unwrap();
+        }
+        if !case.focus_turns.is_empty() {
+            let store = replay.db.memory_store();
+            let scope = store.scope("hino").unwrap();
+            let batch = store.prepare_history_batch(&scope).unwrap().tokenize();
+            assert!(store.commit_history_batch(&scope, batch).unwrap().complete);
+        }
         let unauthorized = if use_dense {
             None
         } else {
@@ -136,13 +155,34 @@ async fn replay(use_dense: bool) {
             Some(record["evidence"].clone())
         };
         authorize(&replay.db, &replay.model);
-        let planning = case.focus.as_ref().map(|_| {
+        let planning = (audit || case.focus.is_some()).then(|| {
             let store = replay.db.memory_store();
             let scope = store.scope("hino").unwrap();
             let recent = query::recent_user_focus(&store, &scope, &replay.conversation).unwrap();
             let plan = QueryPlan::build(&store, &scope, &case.question, &recent).unwrap();
+            let candidates = audit.then(|| {
+                std::iter::once(&case.question)
+                    .chain(plan.rewrite.iter())
+                    .map(|text| {
+                        let found = MemoryRetriever::search_candidates(
+                            &store,
+                            &scope,
+                            text,
+                            10,
+                            &[],
+                            plan.historical,
+                            None,
+                        )
+                        .unwrap();
+                        json!({"query": text, "sources": found.items.iter().map(|item| {
+                        replay.sources.get(&item.memory.id)
+                    }).collect::<Vec<_>>()})
+                    })
+                    .collect::<Vec<_>>()
+            });
             json!({"entity_candidates": plan.entity_candidates, "anchor": plan.anchor,
-                   "rewrite": plan.rewrite, "semantic_queries": plan.semantic_queries()})
+                   "rewrite": plan.rewrite, "semantic_queries": plan.semantic_queries(),
+                   "lexical_candidates": candidates, "recent_user_turns": recent.len()})
         });
         *state.db.lock().unwrap() = Ok(replay.db);
         if use_dense {
@@ -167,9 +207,11 @@ async fn replay(use_dense: bool) {
             &case.question,
             &dense,
         );
+        let notes = context.notice.reasons.clone();
         let mut row = fixtures::record(&case, &replay.sources, context, start.elapsed());
         row["planning"] = json!(planning);
-        if case.slice == "ambiguous" {
+        row["notes"] = json!(notes);
+        if audit || case.slice == "ambiguous" {
             let mut reply = String::new();
             send_events(
                 &state,

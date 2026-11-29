@@ -9,6 +9,8 @@ pub struct Case {
     pub slice: String,
     pub question: String,
     pub focus: Option<String>,
+    #[serde(default)]
+    pub focus_turns: Vec<[String; 2]>,
     sources: Vec<Source>,
 }
 
@@ -54,7 +56,9 @@ pub fn cases() -> Vec<Case> {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(rows.len(), 400);
+    if env::var_os("HINO_DEV_LEXICAL_AUDIT").is_none() {
+        assert_eq!(rows.len(), 400);
+    }
     rows
 }
 
@@ -186,7 +190,9 @@ pub fn record(
 }
 
 pub fn write(rows: &[Value]) {
-    assert_eq!(rows.len(), 400);
+    if env::var_os("HINO_DEV_LEXICAL_AUDIT").is_none() {
+        assert_eq!(rows.len(), 400);
+    }
     fs::write(
         env::var_os("HINO_FORMAL_REPLAY").unwrap(),
         serde_json::to_vec_pretty(rows).unwrap(),

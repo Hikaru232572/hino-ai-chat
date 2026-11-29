@@ -7,6 +7,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "query_field.rs"]
+mod field;
+use field::RequestedField;
+
 const LIMIT: usize = 6;
 const FOCUS_TURNS: usize = 4;
 const READ_BUDGET: Duration = Duration::from_millis(250);
@@ -84,6 +88,9 @@ impl Slot {
         .find_map(|(slot, terms)| contains_any(q, terms).then_some(slot))
     }
     fn covered(self, text: &str) -> bool {
+        if field::unavailable(text) {
+            return false;
+        }
         if self == Self::Reason {
             if text.trim_end().ends_with(['?', '？'])
                 || contains_any(
@@ -164,6 +171,45 @@ fn han(c: char) -> bool {
 fn topic_prefix(topic: &str) -> Option<&str> {
     let end = topic.char_indices().nth(4)?.0;
     topic[..end].chars().all(han).then_some(&topic[..end])
+}
+
+fn verified_reference<'a>(text: &str, topic: &'a str) -> Option<&'a str> {
+    if mentions(text, topic) {
+        return Some(topic);
+    }
+    let prefix = topic_prefix(topic)?;
+    // A longer literal match keeps the branch or team in a scoped name.
+    // One partial character beyond the base is not an independent name.
+    let rest = &topic[prefix.len()..];
+    text.match_indices(prefix)
+        .map(|(start, _)| {
+            let query_tail = &text[start + prefix.len()..];
+            let shared = rest
+                .chars()
+                .zip(query_tail.chars())
+                .take_while(|(a, b)| a == b)
+                .map(|(c, _)| c.len_utf8())
+                .sum::<usize>();
+            if shared >= 2 * '字'.len_utf8() {
+                &topic[..prefix.len() + shared]
+            } else {
+                prefix
+            }
+        })
+        .max_by_key(|reference| reference.len())
+}
+
+fn reconcile_reference(inferred: &str, verified: Option<&str>) -> String {
+    let inferred = normalize(inferred);
+    let Some((name, tail)) =
+        verified.and_then(|name| inferred.strip_prefix(name).map(|tail| (name, tail)))
+    else {
+        return inferred;
+    };
+    if let Some(field_at) = field::inferred_field_start(tail) {
+        return format!("{name}{}", &tail[..field_at]);
+    }
+    inferred
 }
 
 pub(crate) fn missing_subject(text: &str) -> bool {
@@ -422,6 +468,7 @@ pub(crate) struct QueryPlan {
     unresolved: bool,
     pub(crate) historical: bool,
     slot: Option<Slot>,
+    requested_field: Option<RequestedField>,
     recorded: Option<(String, String)>,
     event_day: Option<NaiveDate>,
     read_history: bool,
@@ -484,13 +531,10 @@ impl QueryPlan {
         let known = |s: &str| -> Result<Vec<String>> {
             let mut out = names(s);
             let mut matches = rows.query(params![scope.id(), s])?;
+            let text = normalize(s);
             while let Some(row) = matches.next()? {
                 let topic = normalize(&row.get::<_, String>(0)?);
-                let name = if mentions(s, &topic) {
-                    Some(topic.as_str())
-                } else {
-                    topic_prefix(&topic).filter(|prefix| mentions(s, prefix))
-                };
+                let name = verified_reference(&text, &topic);
                 if let Some(name) = name.filter(|name| !out.iter().any(|n| n == name)) {
                     let item = store.inspect(scope, &row.get::<_, String>(1)?)?;
                     if store.memory_allowed(scope, &item, &restrictions)? {
@@ -551,8 +595,13 @@ impl QueryPlan {
             .flatten();
         #[cfg(test)]
         let entity_candidates = anchors.clone();
-        let anchor = if let Some((name, _)) = explicit.filter(|_| !uses_recent) {
-            Some(name.clone())
+        let anchor = if ambiguous {
+            None
+        } else if let Some((name, _)) = explicit.filter(|_| !uses_recent) {
+            Some(reconcile_reference(
+                name,
+                (anchors.len() == 1).then(|| anchors[0].as_str()),
+            ))
         } else if anchors.len() == 1 {
             anchors.pop()
         } else if anchors.is_empty() {
@@ -561,6 +610,19 @@ impl QueryPlan {
             None
         };
         let unresolved = follow && anchor.is_none() && date.is_none();
+        let requested_field = if !ambiguous && !restricted && recorded.is_none() {
+            let body = question_body(&original);
+            let body = date
+                .and_then(|(_, date)| body.strip_prefix(date))
+                .map_or(body, |rest| question_body(rest.trim_start()));
+            let body = TIME_PREFIXES
+                .iter()
+                .find_map(|prefix| body.strip_prefix(prefix))
+                .unwrap_or(body);
+            RequestedField::requested(body, anchor.as_deref(), slot.is_some())
+        } else {
+            None
+        };
         let mut alternate = date.filter(|_| recorded.is_some()).map_or_else(
             || original.clone(),
             |(_, s)| {
@@ -620,6 +682,7 @@ impl QueryPlan {
             unresolved,
             historical,
             slot,
+            requested_field,
             recorded,
             event_day,
             read_history: historical || !current,
@@ -728,6 +791,7 @@ pub(crate) struct RecallBudget {
     anchor: Option<String>,
     focus_qualifier: Option<String>,
     slot: Option<Slot>,
+    requested_field: Option<RequestedField>,
     historical: bool,
     visited: HashSet<String>,
 }
@@ -739,6 +803,7 @@ impl Default for RecallBudget {
             anchor: None,
             focus_qualifier: None,
             slot: None,
+            requested_field: None,
             historical: false,
             visited: HashSet::new(),
         }
@@ -754,6 +819,7 @@ impl RecallBudget {
             anchor: None,
             focus_qualifier: None,
             slot: None,
+            requested_field: None,
             historical: true,
             visited: HashSet::new(),
         }
@@ -781,6 +847,9 @@ impl RecallBudget {
         true
     }
     pub(crate) fn matching_memory(&self, item: &MemoryItem) -> bool {
+        if !supports_requested_field(&self.requested_field, &item.content, self.anchor.as_deref()) {
+            return false;
+        }
         if self.focus_qualifier.is_some() {
             return (matches_subject(
                 &item.content,
@@ -804,6 +873,7 @@ impl RecallBudget {
     }
     pub(crate) fn matching_history(&self, item: &HistoryExcerpt) -> bool {
         item.role == "user"
+            && supports_requested_field(&self.requested_field, &item.text, self.anchor.as_deref())
             && matches_subject(
                 &item.text,
                 self.anchor.as_deref(),
@@ -834,6 +904,16 @@ fn matches_subject(text: &str, anchor: Option<&str>, field: Option<&str>) -> boo
     // cannot supply the field for the selected subject.
     text.split(['，', '。', '；', '！', '？', ',', '.', ';', '!', '?', '\n'])
         .any(|clause| mentions(clause, anchor) && mentions(clause, field))
+}
+
+fn supports_requested_field(
+    field: &Option<RequestedField>,
+    text: &str,
+    anchor: Option<&str>,
+) -> bool {
+    field
+        .as_ref()
+        .is_none_or(|field| field.covered(text, anchor))
 }
 
 pub(crate) fn recall(
@@ -907,6 +987,11 @@ pub(crate) fn recall(
                 .any(|i| plan.qualifies_memory(&i.memory));
         memory.items.retain(|item| {
             plan.explicit_event(&item.memory)
+                && supports_requested_field(
+                    &plan.requested_field,
+                    &item.memory.content,
+                    plan.anchor.as_deref(),
+                )
                 && plan.slot.is_none_or(|s| {
                     s.covered(&item.memory.content)
                         && (s != Slot::Reason || item.memory.epistemic == Epistemic::Asserted)
@@ -933,6 +1018,9 @@ pub(crate) fn recall(
                 continue;
             }
             if h.role != "user" && plan.recorded.is_none() {
+                continue;
+            }
+            if !supports_requested_field(&plan.requested_field, &h.text, plan.anchor.as_deref()) {
                 continue;
             }
             let missing = plan.slot.is_some_and(|s| !s.covered(&h.text));
@@ -1006,6 +1094,7 @@ pub(crate) fn recall(
                 anchor: plan.anchor.clone(),
                 focus_qualifier: plan.focus_qualifier.clone(),
                 slot: plan.slot,
+                requested_field: plan.requested_field.clone(),
                 historical: plan.historical,
                 visited: std::iter::once(&plan.original)
                     .chain(plan.rewrite.iter())
