@@ -26,7 +26,7 @@ impl MemoryStore<'_> {
         Ok(source)
     }
 
-    fn live_source_matches(
+    pub(super) fn live_source_matches(
         &self,
         scope: &BotScope,
         reference: &str,
@@ -242,9 +242,10 @@ impl MemoryStore<'_> {
                 continue;
             }
             let eligible = match source.source_kind.as_str() {
-                "manual" => source.state == "live",
+                "manual" => source.state == "live" && !super::cognition_rules::observation(item),
                 "retained" => {
                     source.state == "retained" && !restricted.messages.contains(&reference)
+                        && !super::cognition_rules::observation(item)
                 }
                 "message" => {
                     if source.state != "live" || restricted.messages.contains(&reference) {

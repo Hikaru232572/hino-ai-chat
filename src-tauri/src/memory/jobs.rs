@@ -528,7 +528,7 @@ impl Db {
                 // Permanent privacy/cancellation and local-control qualifications
                 // are deliberate exclusions, not unprocessed evidence. Provisional
                 // rules (whose evidence flag is still true) keep the range paused.
-                if !evidence {
+                if !evidence || restrictions.cognition_echoes.contains(&mid) {
                     continue;
                 }
                 if restrictions.messages.contains(&mid) {
@@ -669,7 +669,8 @@ impl Db {
         }
         input.candidates.clear();
         for m in memories {
-            if input.candidates.iter().any(|old| old.id == m.id) {
+            if super::cognition_rules::observation(&m)
+                || input.candidates.iter().any(|old| old.id == m.id) {
                 continue;
             }
             input.candidates.push(m);
@@ -1317,6 +1318,7 @@ impl Db {
         if corrected {
             s.prune_committed_version_history(&scope).map_err(err)?;
         }
+        s.form_cognition(&scope, input, recorded_at).map_err(err)?;
         if let Some(root) = repair {
             if tx.execute("UPDATE memory_jobs SET needs_rebuild=0 WHERE job_id=? AND needs_rebuild=1", [root]).map_err(err)? != 1 {
                 return Err("repair_conflict".into());

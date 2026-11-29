@@ -1,4 +1,5 @@
 use super::{
+    cognition_rules::{matches_query, observation},
     index::{self, normalize, tokens},
     types::*,
     MemoryStore,
@@ -98,7 +99,7 @@ impl MemoryRetriever {
             let mut topics = HashSet::new();
             for id in &ids {
                 let item = store.inspect(scope, id)?;
-                if item.kind == MemoryKind::Fact {
+                if item.kind == MemoryKind::Fact && !observation(&item) {
                     if let Some(topic) = item.topic_key {
                         topics.insert(topic);
                     }
@@ -111,7 +112,7 @@ impl MemoryRetriever {
                 for id in candidates {
                     let id = id?;
                     let item = store.inspect(scope, &id)?;
-                    if store.memory_allowed(scope, &item, &restrictions)? {
+                    if !observation(&item) && store.memory_allowed(scope, &item, &restrictions)? {
                         if !ids.contains(&id) {
                             ids.push(id.clone());
                         }
@@ -126,9 +127,13 @@ impl MemoryRetriever {
         let mut seen = HashSet::new();
         for id in ids {
             let item = store.inspect(scope, &id)?;
+            let is_observation = observation(&item);
+            if !matches_query(&item, &query, historical) {
+                continue;
+            }
             if !historical && item.status != MemoryStatus::Active { continue; }
             if !historical
-                && item.kind == MemoryKind::Fact
+                && item.kind == MemoryKind::Fact && !is_observation
                 && item
                     .topic_key
                     .as_ref()
@@ -155,7 +160,7 @@ impl MemoryRetriever {
                 continue;
             }
             let text = normalize(&item.content);
-            if event_question
+            if event_question && !is_observation
                 && (item.kind != MemoryKind::Episode
                     || (!asks_plan && item.epistemic == Epistemic::Plan))
             {

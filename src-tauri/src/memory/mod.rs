@@ -1,6 +1,8 @@
 //! Canonical memory/safety, scoped local management and lexical recall.
 //! Local indexing and versioned proposal-only organization.
 pub mod commands;
+mod cognition;
+pub(crate) mod cognition_rules;
 pub mod control;
 pub mod control_commands;
 pub mod executor;

@@ -375,6 +375,7 @@ export interface MemoryEvidence {
   revision: number;
   kind: MemoryItem["kind"];
   epistemic: MemoryItem["epistemic"];
+  observation?: boolean;
   topic_key?: string | null;
   occurred_start: string | null;
   occurred_end?: string | null;

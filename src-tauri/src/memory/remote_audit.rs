@@ -21,7 +21,7 @@ pub(crate) struct Delivery<'a> {
     pub(crate) sources: &'a [DeliverySource<'a>],
 }
 
-fn hmac(key: &[u8], data: &[u8]) -> String {
+pub(super) fn hmac(key: &[u8], data: &[u8]) -> String {
     let mut block = [0_u8; 64];
     if key.len() > block.len() {
         block[..32].copy_from_slice(&Sha256::digest(key));

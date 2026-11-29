@@ -13,6 +13,7 @@ pub(crate) struct Restrictions {
     pub memories: HashSet<String>,
     pub direct_memories: HashSet<String>,
     pub messages: HashSet<String>,
+    pub cognition_echoes: HashSet<String>,
     pub fingerprints: HashSet<String>,
     pub holds: Vec<String>,
 }
@@ -209,6 +210,7 @@ impl MemoryStore<'_> {
                 }
             }
         }
+        self.restrict_cognition_dependencies(scope, &mut out, !committed_only)?;
         loop {
             let previous = (out.messages.len(), out.memories.len());
             for mid in out.messages.clone() {
@@ -446,6 +448,7 @@ impl MemoryStore<'_> {
         }
         self.prune_version_history(scope, r)?;
         self.prune_remote_delivery_sources(scope, r)?;
+        self.reconsider_cognition(scope, r, recorded_at)?;
         Ok(affected)
     }
     pub fn apply_user_mutation(

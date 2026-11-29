@@ -986,7 +986,8 @@ pub(crate) fn recall(
                 .iter()
                 .any(|i| plan.qualifies_memory(&i.memory));
         memory.items.retain(|item| {
-            plan.explicit_event(&item.memory)
+            super::cognition_rules::matches_query(&item.memory, &plan.original, plan.historical)
+                && plan.explicit_event(&item.memory)
                 && supports_requested_field(
                     &plan.requested_field,
                     &item.memory.content,

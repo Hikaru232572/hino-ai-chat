@@ -438,8 +438,13 @@ impl Db {
             .check_chat_privacy(&scope, conv, persona.as_ref().map(|m| m.content.as_str()))
             .map_err(privacy_error)?;
         let (profile, config) = self.profile_config(model)?;
-        if !allow_history {
-            let mut recall_notes = vec!["当前模型未获准接收此人物的历史及记忆，本轮只提供当前输入和已配置的人格。".into()];
+        let cognition_counter = store.is_live_cognition_counter(&scope, text).map_err(privacy_error)?;
+        if !allow_history || cognition_counter {
+            let mut recall_notes = vec![if cognition_counter {
+                "当前陈述与已有认知观察冲突，本轮只提供当前输入和已配置的人格。".into()
+            } else {
+                "当前模型未获准接收此人物的历史及记忆，本轮只提供当前输入和已配置的人格。".into()
+            }];
             if store.matches_restricted_text(&scope, text).map_err(privacy_error)? {
                 recall_notes.push("重新提及了已识别的受限内容，本次输入可发送，但不作为自动整理证据。".into());
             }
@@ -599,7 +604,9 @@ impl Db {
             .items
             .into_iter()
             .filter(|i| explicit || !recent.contains(&i.memory.id))
-            .map(|i| Material {
+            .map(|i| {
+                let observation = crate::memory::cognition_rules::observation(&i.memory);
+                Material {
                 kind: "memory".into(),
                 id: i.memory.id.clone(),
                 revision: i.memory.revision,
@@ -609,6 +616,7 @@ impl Db {
                     revision: i.memory.revision,
                     kind: i.memory.kind,
                     epistemic: i.memory.epistemic,
+                    observation,
                     topic_key: i.memory.topic_key,
                     occurred_start: i.memory.occurred_start,
                     occurred_end: i.memory.occurred_end,
@@ -624,6 +632,7 @@ impl Db {
                     role: "user".into(),
                     content: i.memory.content,
                 },
+                }
             })
             .collect();
         Ok(ContextInput {
@@ -736,6 +745,7 @@ impl Db {
                         || e.revision != m.revision
                         || e.kind != m.kind
                         || e.epistemic != m.epistemic
+                        || e.observation != crate::memory::cognition_rules::observation(m)
                         || e.topic_key != m.topic_key
                         || e.occurred_start != m.occurred_start
                         || e.valid_from != m.valid_from
@@ -807,6 +817,9 @@ impl Db {
             for mid in [&user, &assistant] {
                 tx.execute("INSERT INTO message_ai_state(message_id,bot_id,ai_allowed,evidence_allowed) VALUES(?,?,0,0)",params![mid,p.scope.id()]).map_err(|_|"保存新提及的整理限制失败。")?;
             }
+        } else {
+            self.memory_store().quarantine_live_cognition_counter(&p.scope, &user, &p.current)
+                .map_err(|e| e.to_string())?;
         }
         let mut links: Vec<_> = p
             .sources

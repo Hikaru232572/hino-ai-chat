@@ -412,9 +412,16 @@ impl Db {
         tx.commit().map_err(|e| e.to_string())?;
         let items: Vec<_> = memories.items.iter().map(|i| {
             let m = &i.memory;
-            json!({"id":m.id,"revision":m.revision,"kind":m.kind,"content":m.content,"epistemic":m.epistemic,"topic_key":m.topic_key,
+            let mut result = json!({"id":m.id,"revision":m.revision,"kind":m.kind,"content":m.content,"epistemic":m.epistemic,"topic_key":m.topic_key,
                 "occurred_start":m.occurred_start,"occurred_end":m.occurred_end,"time_precision":m.time_precision,"time_zone":m.time_zone,
-                "valid_from":m.valid_from,"valid_to":m.valid_to,"sources":i.sources})
+                "valid_from":m.valid_from,"valid_to":m.valid_to,"sources":i.sources});
+            if crate::memory::cognition_rules::observation(m) {
+                result["kind"] = json!("observation");
+                result["basis"] = json!("observation");
+                result["confidence"] = json!("supported");
+                result["usage"] = json!("限于条目所述情景的归纳。目标意向不能证明事件已完成。");
+            }
+            result
         }).collect();
         Ok(
             json!({"memories":items,"history":history.items,"memory_index_pending":memories.index_pending,"history_complete":history.complete}),

@@ -424,8 +424,12 @@ export function MemoryPanelBody({
                 <li key={item.id}>
                   <div className="memory-row-heading">
                     <span>
-                      {item.kind === "fact" ? "长期信息" : "共同经历"} ·{" "}
-                      {basis[item.epistemic]} · {statuses[item.status]}
+                      {!item.manual_lock && item.algorithm_version.startsWith("cognition-")
+                        ? item.epistemic === "plan"
+                          ? "限域观察（目标意向）"
+                          : "限域观察（多来源归纳）"
+                        : `${item.kind === "fact" ? "长期信息" : "共同经历"} · ${basis[item.epistemic]}`}
+                      {" · "}{statuses[item.status]}
                     </span>
                     {item.manual_lock && (
                       <span className="memory-lock">

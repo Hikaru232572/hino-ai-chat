@@ -55,7 +55,7 @@ fn legacy_upgrade_creates_verified_backup_and_restores_without_data_loss() {
     assert_eq!(
         c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        22
+        23
     );
     assert_eq!(
         c.query_row("SELECT bot_id FROM conversations", [], |r| r
