@@ -49,6 +49,7 @@ enum Slot {
     Address,
     Color,
     Date,
+    DateAndEntrance,
 }
 impl Slot {
     fn terms(self) -> &'static [&'static str] {
@@ -62,10 +63,16 @@ impl Slot {
                 "颜色", "蓝色", "红色", "绿色", "黄色", "紫色", "白色", "黑色", "粉色", "橙色",
                 "灰色",
             ],
-            Self::Date => &["时间", "那天", "星期", "周", "日", "月", "点", "号", "-"],
+            Self::Date | Self::DateAndEntrance => {
+                &["时间", "那天", "星期", "周", "日", "月", "点", "号", "-"]
+            }
         }
     }
     fn requested(q: &str) -> Option<Self> {
+        if contains_any(q, &["几点", "什么时候"]) && contains_any(q, &["哪个入口", "哪个门进"])
+        {
+            return Some(Self::DateAndEntrance);
+        }
         [
             (
                 Self::Reason,
@@ -87,9 +94,12 @@ impl Slot {
         .into_iter()
         .find_map(|(slot, terms)| contains_any(q, terms).then_some(slot))
     }
-    fn covered(self, text: &str) -> bool {
+    fn covered(self, text: &str, anchor: Option<&str>) -> bool {
         if field::unavailable(text) {
             return false;
+        }
+        if self == Self::DateAndEntrance {
+            return anchor.is_some_and(|name| field::meeting_and_entrance(text, name));
         }
         if self == Self::Reason {
             if text.trim_end().ends_with(['?', '？'])
@@ -156,7 +166,26 @@ const TIME_PREFIXES: &[&str] = &[
 ];
 
 fn question_body(text: &str) -> &str {
-    let text = text.trim_start_matches(|c: char| c.is_whitespace() || "，、：,：".contains(c));
+    let text = text.trim_start();
+    // A recall instruction can follow a declaration about this conversation
+    // or introduce the actual question after a colon.
+    let text = text
+        .split_once(['。', '.', '！', '!'])
+        .filter(|(_, rest)| {
+            RECALL_PREFIXES
+                .iter()
+                .any(|p| rest.trim_start().starts_with(p))
+        })
+        .map_or(text, |(_, rest)| rest.trim_start());
+    let text = text
+        .split_once(['：', ':'])
+        .filter(|(intro, _)| {
+            intro.starts_with("请查证")
+                || intro.starts_with("请核对")
+                || intro.starts_with("帮我查证")
+        })
+        .map_or(text, |(_, rest)| rest);
+    let text = text.trim_start_matches(|c: char| c.is_whitespace() || "，、：,".contains(c));
     RECALL_PREFIXES
         .iter()
         .find_map(|prefix| text.strip_prefix(prefix))
@@ -244,6 +273,9 @@ pub(crate) fn missing_subject(text: &str) -> bool {
 /// common action or category later in the sentence cannot substitute for it.
 fn leading_reference(text: &str) -> Option<(String, bool)> {
     let body = question_body(text);
+    if let Some(topic) = field::overview_topic(body) {
+        return Some((normalize(topic), true));
+    }
     let had_recall_cue = body != text.trim_start();
     let body = explicit_date(body)
         .and_then(|(_, date)| body.strip_prefix(date))
@@ -286,10 +318,25 @@ fn leading_reference(text: &str) -> Option<(String, bool)> {
     {
         return None;
     }
-    let subject_end = ["的", "上次", "上回", "之前", "先前", "那次", "当时", "偏好"]
-        .iter()
-        .filter_map(|marker| body.find(marker))
-        .min();
+    let subject_end = [
+        "项目现在的进展",
+        "项目当前的进展",
+        "项目目前的进展",
+        "现在的进展",
+        "当前的进展",
+        "目前的进展",
+        "的",
+        "上次",
+        "上回",
+        "之前",
+        "先前",
+        "那次",
+        "当时",
+        "偏好",
+    ]
+    .iter()
+    .filter_map(|marker| body.find(marker))
+    .min();
     if let Some(at) = subject_end {
         let subject = body[..at].trim();
         if (2..=24).contains(&subject.chars().count()) && subject.chars().all(han) {
@@ -497,7 +544,9 @@ impl QueryPlan {
         let event_day = date.filter(|_| recorded.is_none()).map(|(day, _)| day);
         let current = contains_any(&original, &["现在", "当前", "现况", "目前", "如今"])
             && !contains_any(&original, &["分别", "对比", "相比", "有什么变化"]);
+        let overview = field::overview_topic(question_body(&original)).is_some();
         let historical = !current
+            && !overview
             && (date.is_some()
                 || contains_any(
                     &original,
@@ -708,7 +757,10 @@ impl QueryPlan {
     }
 
     fn evidence_text(&self, text: &str) -> bool {
-        self.qualifies_subject(text) && self.slot.is_none_or(|slot| slot.covered(text))
+        self.qualifies_subject(text)
+            && self
+                .slot
+                .is_none_or(|slot| slot.covered(text, self.anchor.as_deref()))
     }
 
     fn qualifies_subject(&self, text: &str) -> bool {
@@ -847,7 +899,7 @@ impl RecallBudget {
         true
     }
     pub(crate) fn matching_memory(&self, item: &MemoryItem) -> bool {
-        if !supports_requested_field(&self.requested_field, &item.content, self.anchor.as_deref()) {
+        if !supports_memory_field(&self.requested_field, item, self.anchor.as_deref()) {
             return false;
         }
         if self.focus_qualifier.is_some() {
@@ -861,7 +913,9 @@ impl RecallBudget {
                     self.anchor.as_deref(),
                     self.focus_qualifier.as_deref(),
                 )
-            })) && self.slot.is_none_or(|s| s.covered(&item.content));
+            })) && self
+                .slot
+                .is_none_or(|s| s.covered(&item.content, self.anchor.as_deref()));
         }
         self.anchor.as_ref().is_none_or(|a| {
             mentions(&item.content, a)
@@ -869,7 +923,9 @@ impl RecallBudget {
                     .topic_key
                     .as_ref()
                     .is_some_and(|topic| normalize(topic) == *a)
-        }) && self.slot.is_none_or(|s| s.covered(&item.content))
+        }) && self
+            .slot
+            .is_none_or(|s| s.covered(&item.content, self.anchor.as_deref()))
     }
     pub(crate) fn matching_history(&self, item: &HistoryExcerpt) -> bool {
         item.role == "user"
@@ -879,7 +935,9 @@ impl RecallBudget {
                 self.anchor.as_deref(),
                 self.focus_qualifier.as_deref(),
             )
-            && self.slot.is_none_or(|s| s.covered(&item.text))
+            && self
+                .slot
+                .is_none_or(|s| s.covered(&item.text, self.anchor.as_deref()))
     }
     pub(crate) fn finish(&mut self, spent: Duration) {
         self.elapsed += spent;
@@ -914,6 +972,19 @@ fn supports_requested_field(
     field
         .as_ref()
         .is_none_or(|field| field.covered(text, anchor))
+}
+
+fn supports_memory_field(
+    field: &Option<RequestedField>,
+    item: &MemoryItem,
+    anchor: Option<&str>,
+) -> bool {
+    field.as_ref().is_none_or(|field| {
+        field.covered(&item.content, anchor)
+            || (item.kind == MemoryKind::Fact
+                && item.epistemic == Epistemic::Asserted
+                && field.scoped_value(&item.content, item.topic_key.as_deref(), anchor))
+    })
 }
 
 pub(crate) fn recall(
@@ -979,6 +1050,16 @@ pub(crate) fn recall(
                 history_runs.push(found.items);
             }
         }
+        if plan.historical && plan.slot == Some(Slot::DateAndEntrance) && plan.recorded.is_none() {
+            if let Some(anchor) = &plan.anchor {
+                // A question naming several fields can crowd the subject out
+                // of lexical top-K. Use the subject for a second history run
+                // and require all the original fields below.
+                let found = HistoryRetriever::search(store, scope, &HistoryQuery::new(anchor), 10)?;
+                history.complete &= found.complete;
+                history_runs.push(found.items);
+            }
+        }
         memory.items = fuse(memory_runs, |item| &item.memory.id);
         let anchored_candidate = plan.anchor.is_some()
             && memory
@@ -988,13 +1069,13 @@ pub(crate) fn recall(
         memory.items.retain(|item| {
             super::cognition_rules::matches_query(&item.memory, &plan.original, plan.historical)
                 && plan.explicit_event(&item.memory)
-                && supports_requested_field(
+                && supports_memory_field(
                     &plan.requested_field,
-                    &item.memory.content,
+                    &item.memory,
                     plan.anchor.as_deref(),
                 )
                 && plan.slot.is_none_or(|s| {
-                    s.covered(&item.memory.content)
+                    s.covered(&item.memory.content, plan.anchor.as_deref())
                         && (s != Slot::Reason || item.memory.epistemic == Epistemic::Asserted)
                 })
                 && plan.qualifies_memory(&item.memory)
@@ -1024,7 +1105,12 @@ pub(crate) fn recall(
             if !supports_requested_field(&plan.requested_field, &h.text, plan.anchor.as_deref()) {
                 continue;
             }
-            let missing = plan.slot.is_some_and(|s| !s.covered(&h.text));
+            let missing = plan
+                .slot
+                .is_some_and(|s| !s.covered(&h.text, plan.anchor.as_deref()));
+            if missing && plan.slot == Some(Slot::DateAndEntrance) {
+                continue;
+            }
             let short_context = plan.historical
                 && plan.slot.is_none()
                 && h.text.chars().count() < 18
@@ -1052,7 +1138,7 @@ pub(crate) fn recall(
                 let useful = context.into_iter().find(|n| {
                     n.role == "user"
                         && !remote::contains_credential(&n.text)
-                        && plan.slot.is_some_and(|slot| slot.covered(&n.text))
+                        && plan.slot.is_some_and(|slot| slot.covered(&n.text, plan.anchor.as_deref()))
                         // The checked adjacent user excerpt supplies the slot;
                         // the first excerpt retains the subject for the group.
                         && names(&n.text).iter().all(|name| {

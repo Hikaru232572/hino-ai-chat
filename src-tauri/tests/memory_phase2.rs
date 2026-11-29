@@ -1,5 +1,144 @@
 use hino_chat_core::{db::Db, memory::*, models::*};
 
+#[test]
+fn scoped_topic_values_answer_overviews_and_activity_questions() {
+    let db = Db::memory().unwrap();
+    let conv = db.new_conversation(None).unwrap();
+    add(&db, "hino", "晨间烘焙", "用户的晨间烘焙：做燕麦司康。");
+    add(&db, "hino", "周末烘焙", "用户的周末烘焙：做芝麻薄饼。");
+    add(&db, "hino", "邻居晨间烘焙", "邻居的晨间烘焙：做红豆面包。");
+    let store = db.memory_store();
+    let scope = store.scope("hino").unwrap();
+    let recalled = MemoryRetriever::search(&store, &scope, "晨间烘焙", 10).unwrap();
+    let revoked = recalled
+        .items
+        .iter()
+        .find(|item| item.memory.content.contains("红豆面包"))
+        .unwrap();
+    let get = |question| db.context_input(&conv.id, "claude-code", question).unwrap();
+    assert!(get("晨间烘焙的课程费用是多少？").memories.is_empty());
+
+    let assert_value = |question| {
+        let found = get(question);
+        assert_eq!(found.memories.len(), 1, "{question}: {:?}", found.memories);
+        assert!(found.memories[0].message.content.contains("燕麦司康"));
+    };
+    assert_value("晨间烘焙喜欢做什么？");
+    store
+        .apply_user_mutation(
+            &scope,
+            UserMutation::Delete {
+                operation_id: id(),
+                target: revoked.memory.reference(),
+            },
+        )
+        .unwrap();
+    assert_value("关于晨间烘焙，你能根据记忆概括吗？");
+    assert!(get("晨间烘焙用什么方式？").memories.is_empty());
+    add(&db, "hino", "夜间烘焙", "用户的夜间烘焙：烤箱坏了。");
+    assert!(get("夜间烘焙喜欢做什么？").memories.is_empty());
+}
+
+#[test]
+fn current_project_progress_uses_the_effective_value() {
+    let db = Db::memory().unwrap();
+    let conv = db.new_conversation(None).unwrap();
+    let store = db.memory_store();
+    let scope = store.scope("hino").unwrap();
+    for (topic, text, until) in [
+        (
+            "白桦图册",
+            "白桦图册项目进展：等待排期。",
+            Some("2024-01-01T00:00:00Z"),
+        ),
+        ("白桦图册", "白桦图册项目进展：正在校对。", None),
+        ("落叶图册", "落叶图册项目进展：已经交付。", None),
+    ] {
+        let mut draft = MemoryDraft::fact(text, vec![]);
+        draft.topic_key = Some(topic.into());
+        draft.valid_to = until.map(str::to_owned);
+        store
+            .apply_user_mutation(
+                &scope,
+                UserMutation::Add {
+                    operation_id: id(),
+                    draft,
+                },
+            )
+            .unwrap();
+    }
+    let found = db
+        .context_input(&conv.id, "claude-code", "白桦图册项目现在的进展是什么？")
+        .unwrap();
+    assert_eq!(found.memories.len(), 1, "{:?}", found.memories);
+    assert!(found.memories[0].message.content.contains("正在校对"));
+}
+
+#[test]
+fn historical_question_finds_the_named_event_and_both_requested_values() {
+    let db = Db::memory().unwrap();
+    let old = db.new_conversation(None).unwrap();
+    turn(
+        &db,
+        &old.id,
+        "北岭植物园观鸟讨论的集合时间为9点，入口为4号门。",
+        "好的。",
+    );
+    turn(
+        &db,
+        &old.id,
+        "北岭植物园观鸟讨论的集合时间为7点。",
+        "好的。",
+    );
+    turn(
+        &db,
+        &old.id,
+        "北岭植物园观鸟讨论的集合时间为8点，南岭植物园入口为3号门。",
+        "好的。",
+    );
+    turn(
+        &db,
+        &old.id,
+        "北岭植物园观鸟讨论的集合时间为8点，南岭植物园人很多，入口为3号门。",
+        "好的。",
+    );
+    turn(
+        &db,
+        &old.id,
+        "北岭植物园观鸟集合地点在4号门，入口为3号门。",
+        "好的。",
+    );
+    turn(
+        &db,
+        &old.id,
+        "南岭的安排再确认吧。",
+        "北岭植物园观鸟讨论的集合时间为6点，入口为1号门。",
+    );
+    turn(
+        &db,
+        &old.id,
+        "南岭植物园观鸟讨论的集合时间为10点，入口为2号门。",
+        "好的。",
+    );
+    let store = db.memory_store();
+    let scope = store.scope("hino").unwrap();
+    let batch = store.prepare_history_batch(&scope).unwrap().tokenize();
+    assert!(store.commit_history_batch(&scope, batch).unwrap().complete);
+    let conv = db.new_conversation(None).unwrap();
+    let found = db
+        .context_input(
+            &conv.id,
+            "claude-code",
+            "请查证当时的安排：北岭植物园观鸟当时说几点集合、从哪个入口进？",
+        )
+        .unwrap();
+    assert_eq!(found.excerpts.len(), 1, "{:?}", found.excerpts);
+    assert!(found.excerpts[0]
+        .message
+        .content
+        .contains("9点，入口为4号门"));
+}
+
 fn add(db: &Db, bot: &str, topic: &str, text: &str) {
     let store = db.memory_store();
     let scope = store.scope(bot).unwrap();

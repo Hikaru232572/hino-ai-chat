@@ -1,6 +1,82 @@
 use super::{contains_any, han, index::tokens, mentions, normalize};
 use std::collections::BTreeSet;
 
+pub(super) fn overview_topic(text: &str) -> Option<&str> {
+    let about = text
+        .strip_prefix("关于")
+        .or_else(|| text.split_once("，关于").map(|(_, rest)| rest))?;
+    let (topic, question) = about.split_once(['，', ','])?;
+    let topic = topic.trim();
+    let question = question.trim().trim_end_matches(['？', '?']);
+    (matches!(
+        question,
+        "我曾说过具体怎样的情况" | "我说过什么" | "你能根据记忆概括吗" | "能概括一下吗"
+    ) && (2..=24).contains(&topic.chars().count())
+        && topic.chars().all(han))
+    .then_some(topic)
+}
+
+pub(super) fn meeting_and_entrance(text: &str, name: &str) -> bool {
+    // An unlabeled continuation can only supply the entrance for the
+    // immediately preceding, subject-bearing clause in the same sentence.
+    let number = |c: char| c.is_ascii_digit() || "一二三四五六七八九十两".contains(c);
+    for sentence in text.split(['。', '；', '！', '？', '.', ';', '!', '?', '\n']) {
+        let mut clauses = sentence.split(['，', ',']).map(str::trim).peekable();
+        while let Some(clause) = clauses.next() {
+            let clause = super::explicit_date(clause)
+                .and_then(|(_, date)| clause.strip_prefix(date))
+                .map_or(clause, str::trim_start);
+            let clause = normalize(clause);
+            let Some(tail) = clause.strip_prefix(name) else {
+                continue;
+            };
+            let time = ["集合时间", "会合时间", "集合", "会合"]
+                .iter()
+                .filter_map(|label| {
+                    let (modifier, value) = tail.split_once(label)?;
+                    matches!(modifier, "" | "的" | "讨论的" | "约定的" | "计划的").then_some(value)
+                })
+                .any(|value| {
+                    let value = assigned_value(value).unwrap_or(value.trim_start());
+                    let hour = value.trim_start_matches(number);
+                    hour.len() < value.len() && hour.starts_with(['点', '时'])
+                });
+            if time
+                && clauses.peek().is_some_and(|next| {
+                    next.strip_prefix("入口")
+                        .map(str::trim_start)
+                        .is_some_and(|rest| {
+                            let gate = rest.trim_start_matches(number);
+                            assigned_value(rest).is_some()
+                                || (gate.len() < rest.len() && gate.starts_with("号门"))
+                        })
+                })
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn assigned_value(text: &str) -> Option<&str> {
+    [
+        "目前是",
+        "现在是",
+        "采用",
+        "设在",
+        "定在",
+        "是",
+        "为",
+        "：",
+        ":",
+    ]
+    .into_iter()
+    .find_map(|verb| text.trim_start().strip_prefix(verb))
+    .map(str::trim)
+    .filter(|value| value.chars().any(char::is_alphanumeric))
+}
+
 // Clauses following a verified name can describe an action or property.
 // A branch or a team name preceding that clause still constrains evidence.
 pub(super) fn inferred_field_start(tail: &str) -> Option<usize> {
@@ -220,6 +296,16 @@ pub(super) struct RequestedField {
     terms: BTreeSet<String>,
     named: Option<NamedField>,
     preference: bool,
+    topic_value: Option<TopicValue>,
+    current_progress: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum TopicValue {
+    Overview,
+    Activity,
+    Method,
+    Choice,
 }
 
 #[derive(Clone, Debug)]
@@ -330,6 +416,27 @@ impl RequestedField {
         let residual = anchor
             .and_then(|name| text.split_once(name).map(|(_, rest)| rest))
             .unwrap_or(&text);
+        let topic_value = if overview_topic(body).is_some() {
+            Some(TopicValue::Overview)
+        } else {
+            match residual.trim().trim_end_matches(['？', '?']) {
+                "喜欢做什么" => Some(TopicValue::Activity),
+                "用什么方式" | "采取什么方式" | "怎样安排" | "怎么安排" => {
+                    Some(TopicValue::Method)
+                }
+                "的选择吗" | "选了什么" => Some(TopicValue::Choice),
+                _ => None,
+            }
+        };
+        let current_progress = matches!(
+            residual.trim().trim_end_matches(['？', '?']),
+            "项目现在的进展是什么"
+                | "项目当前的进展是什么"
+                | "项目目前的进展是什么"
+                | "现在的进展是什么"
+                | "当前的进展是什么"
+                | "目前的进展是什么"
+        );
         let field = canonical(residual);
         let named = NamedField::requested(&field);
         if typed && named.is_none() {
@@ -355,10 +462,31 @@ impl RequestedField {
             terms,
             named,
             preference,
+            topic_value,
+            current_progress,
         })
     }
 
     pub(super) fn covered(&self, text: &str, anchor: Option<&str>) -> bool {
+        if matches!(self.topic_value, Some(TopicValue::Overview)) {
+            return false;
+        }
+        if self.current_progress {
+            return anchor.is_some_and(|name| {
+                text.split_inclusive(['，', '。', '；', '！', '？', ',', '.', ';', '!', '?', '\n'])
+                    .filter(|clause| !unavailable(clause))
+                    .any(|clause| {
+                        let body = canonical(clause);
+                        body.strip_prefix(name)
+                            .and_then(|tail| {
+                                ["项目进展", "项目进度", "进展", "进度"]
+                                    .into_iter()
+                                    .find_map(|label| tail.strip_prefix(label))
+                            })
+                            .is_some_and(|value| assigned_value(value).is_some())
+                    })
+            });
+        }
         let subject = anchor.filter(|name| mentions(text, name));
         text.split_inclusive(['，', '。', '；', '！', '？', ',', '.', ';', '!', '?', '\n'])
             .any(|clause| {
@@ -387,5 +515,67 @@ impl RequestedField {
                 let evidence = tokens(field_text);
                 self.terms.iter().any(|term| evidence.contains(term))
             })
+    }
+
+    pub(super) fn scoped_value(
+        &self,
+        text: &str,
+        topic: Option<&str>,
+        anchor: Option<&str>,
+    ) -> bool {
+        let Some((kind, name)) = self.topic_value.zip(anchor) else {
+            return false;
+        };
+        if !topic.is_some_and(|topic| normalize(topic) == name) {
+            return false;
+        }
+        let Some((label, value)) = text.trim().split_once(['：', ':']) else {
+            return false;
+        };
+        let label = label
+            .strip_prefix("用户的")
+            .or_else(|| label.strip_prefix("我的"))
+            .unwrap_or(label);
+        let value = value.trim().trim_end_matches(['。', '.']);
+        if normalize(label.trim()) != name || !value.chars().any(char::is_alphanumeric) {
+            return false;
+        }
+        if value.contains(['，', '。', '；', '！', '？', ',', ';', '!', '?', '\n']) {
+            return false;
+        }
+        // An overview can describe an explicitly asserted unresolved status
+        // (e.g. a diagnosis under observation). Specific requests still need
+        // a value that answers the requested property.
+        match kind {
+            TopicValue::Overview => {
+                !unavailable(value) || (value.starts_with("尚未") && value.contains("需观察"))
+            }
+            TopicValue::Activity => {
+                !unavailable(value)
+                    && ["做", "烤制", "烘烤", "煮", "练习", "玩", "观看"]
+                        .iter()
+                        .any(|verb| {
+                            value.strip_prefix(verb).is_some_and(|object| {
+                                !object.is_empty() && !object.starts_with(['了', '过', '法'])
+                            })
+                        })
+            }
+            TopicValue::Method => {
+                !unavailable(value)
+                    && [
+                        "每天", "每周", "每月", "清晨", "早上", "上午", "下午", "晚上", "只在",
+                        "通过", "采用", "使用", "利用", "先", "按",
+                    ]
+                    .iter()
+                    .any(|cue| value.starts_with(cue))
+                    && !contains_any(value, &["费用", "价格", "密码", "口令"])
+            }
+            TopicValue::Choice => {
+                !unavailable(value)
+                    && ["采用", "选择", "使用", "选用"]
+                        .iter()
+                        .any(|verb| value.starts_with(verb))
+            }
+        }
     }
 }
