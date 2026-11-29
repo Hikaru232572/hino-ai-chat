@@ -124,15 +124,20 @@ async fn phase2_formal_dense_replay() {
 
 fn filler_bytes() -> Vec<u8> {
     let mut seed = 20261128u32;
-    (0..DIMENSION)
-        .flat_map(|_| {
+    let magnitude = 1.0 / (DIMENSION as f32).sqrt();
+    let values = (0..DIMENSION)
+        .map(|_| {
             seed ^= seed << 13;
             seed ^= seed >> 17;
             seed ^= seed << 5;
-            let magnitude = 1.0 / (DIMENSION as f32).sqrt();
-            (if seed & 1 == 0 { magnitude } else { -magnitude }).to_le_bytes()
+            if seed & 1 == 0 {
+                magnitude
+            } else {
+                -magnitude
+            }
         })
-        .collect()
+        .collect::<Vec<_>>();
+    pack_vector(&values).unwrap()
 }
 
 fn add_fact(db: &Db, topic: &str, body: &str) -> String {
@@ -181,11 +186,7 @@ fn populate(db: &Db, n: usize) -> (Vec<(usize, String, String)>, f64) {
     for (ordinal, entity, answer) in [
         (1, "松柳剧团", "朱砂纸盒"),
         (
-            if n > MAX_DOCUMENTS {
-                MAX_DOCUMENTS
-            } else {
-                n / 2
-            },
+            if n > 20_000 { 20_000 } else { n / 2 },
             "海盐车站",
             "蜡笔木牌",
         ),
@@ -256,7 +257,7 @@ async fn encode_sentinels(state: &AppState, ids: &[(usize, String, String)]) {
         .with_db(|db| {
             let tx = db.conn.unchecked_transaction().unwrap();
             for ((doc, _), vector) in sources.iter().zip(vectors) {
-                let bytes: Vec<u8> = vector.into_iter().flat_map(f32::to_le_bytes).collect();
+                let bytes = pack_vector(&vector).unwrap();
                 tx.execute(
                     "UPDATE memory_embeddings SET vector=?1 WHERE doc_rowid=?2",
                     params![bytes, doc.row],
@@ -478,10 +479,11 @@ fn phase2_formal_full_scan() {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .unwrap();
-    let query: Vec<_> = vector
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-        .collect();
+    let (scale, values) = packed_parts(&vector).unwrap();
+    let query = values
+        .iter()
+        .map(|&value| f32::from(value as i8) * scale)
+        .collect::<Vec<_>>();
     marker("baseline");
     std::thread::sleep(Duration::from_millis(600));
     marker("storage_scan");
@@ -589,4 +591,97 @@ async fn phase2_formal_backfill_sample() {
         json!({"kind": "backfill", "startup_ms":startup_ms,"batch_documents":8,
         "batch_ms":samples,"foreground_while_worker_busy":contention}),
     );
+}
+
+#[tokio::test]
+#[ignore = "profiles the existing isolated 20k benchmark database with the pinned BGE worker"]
+async fn phase2_formal_resource_breakdown() {
+    let state = AppState::new(Db::open(&db_path()));
+    let (conversation, model) = state
+        .with_db(|db| {
+            let model = fixtures::mock_model(db, "http://127.0.0.1:9/v1");
+            authorize(db, &model);
+            Ok((db.new_conversation(Some(&model)).unwrap().id, model))
+        })
+        .unwrap();
+    marker("worker");
+    prime_worker(&state).await;
+    let mut runs = Vec::new();
+    for run in 0..8 {
+        let x = state
+            .with_db(|db| {
+                let store = db.memory_store();
+                let scope = store.scope("hino").unwrap();
+                let start = Instant::now();
+                let plan = QueryPlan::build(&store, &scope, LOOPBACK_QUESTION, &[]).unwrap();
+                let plan_ms = ms(start.elapsed());
+                let start = Instant::now();
+                let snapshot = capture(&store, scope.clone(), plan.semantic_queries(), 0).unwrap();
+                let read_ms = ms(start.elapsed());
+                let start = Instant::now();
+                let mut lexical_ms = None;
+                let mut context_ms = None;
+                if run < 2 {
+                    super::super::MemoryRetriever::search(&store, &scope, LOOPBACK_QUESTION, 6)
+                        .unwrap();
+                    lexical_ms = Some(ms(start.elapsed()));
+                    let start = Instant::now();
+                    db.prepare_remote_chat(&conversation, &model, LOOPBACK_QUESTION, None)
+                        .unwrap();
+                    context_ms = Some(ms(start.elapsed()));
+                }
+                // Use the real, preassembled local input so the serialization
+                // and budget work is measured separately from SQLite recall.
+                let input = db
+                    .context_input(&conversation, &model, LOOPBACK_QUESTION)
+                    .unwrap();
+                let start = Instant::now();
+                let assembled = crate::context::ContextAssembler::assemble(input, None).unwrap();
+                let assembly_ms = ms(start.elapsed());
+                assert!(
+                    assembled.notice.memory_count > 0,
+                    "probe must assemble evidence"
+                );
+                Ok((
+                    snapshot,
+                    plan_ms,
+                    read_ms,
+                    lexical_ms,
+                    context_ms,
+                    assembly_ms,
+                ))
+            })
+            .unwrap();
+        let (snapshot, plan_ms, read_ms, lexical_ms, context_ms, assembly_ms) = x;
+        let documents = snapshot.indexed.len();
+        let start = Instant::now();
+        let vectors = state
+            .embedding
+            .slot
+            .lock()
+            .await
+            .worker
+            .as_mut()
+            .unwrap()
+            .embed(
+                &snapshot.query,
+                &Arc::downgrade(&state.db),
+                &snapshot.scope,
+                snapshot.versions.privacy_epoch,
+            )
+            .await
+            .unwrap();
+        let encode_ms = ms(start.elapsed());
+        let start = Instant::now();
+        rank(
+            snapshot.indexed,
+            vectors,
+            snapshot.scope.id().into(),
+            snapshot.versions,
+        );
+        let rank_ms = ms(start.elapsed());
+        runs.push(json!({"documents": documents, "query_plan_ms": plan_ms, "sqlite_capture_ms": read_ms,
+            "encode_ms": encode_ms, "rank_ms": rank_ms, "lexical_retrieval_ms": lexical_ms, "context_ms": context_ms, "evidence_assembly_ms": assembly_ms}));
+    }
+    output(json!({"samples": runs}));
 }

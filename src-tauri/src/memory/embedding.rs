@@ -20,9 +20,10 @@ use tokio::{
     sync::{oneshot, Mutex},
 };
 
-const SPACE: &str = "bge-m3-int8-469da05-cls-512-v1";
+pub(crate) const SPACE: &str = "bge-m3-int8-469da05-cls-512-q8-v2";
 const DIMENSION: usize = 1024;
-const MAX_DOCUMENTS: usize = 20_000;
+const PACKED_BYTES: usize = DIMENSION + size_of::<f32>();
+const MAX_DOCUMENTS: usize = 100_000;
 const BATCH: usize = 8;
 const QUERY_WAIT: Duration = Duration::from_millis(115);
 const WORKER_WAIT: Duration = Duration::from_secs(8);
@@ -41,6 +42,14 @@ pub(crate) struct DenseHits {
     source: Option<(String, ExpectedVersions)>,
 }
 impl DenseHits {
+    #[cfg(test)]
+    pub(super) fn for_test(memory_id: String) -> Self {
+        Self {
+            memory: vec![(memory_id, 0.95)],
+            ..Self::default()
+        }
+    }
+
     pub(super) fn has_history(&self) -> bool {
         !self.history.is_empty()
     }
@@ -139,7 +148,7 @@ fn capture(
     } else {
         store.conn.prepare(
             "SELECT d.doc_rowid,d.source_id,d.kind,d.source_revision,d.char_offset,d.char_length,e.vector
-             FROM memory_embeddings e JOIN search_documents d ON d.doc_rowid=e.doc_rowid
+             FROM memory_embeddings e INDEXED BY memory_embeddings_bot CROSS JOIN search_documents d ON d.doc_rowid=e.doc_rowid
              WHERE e.bot_id=?1 AND d.bot_id=?1 AND e.space=?2 AND d.dirty=0
              AND (d.kind='memory' OR d.generation=?3) ORDER BY e.doc_rowid LIMIT ?4"
         )?.query_map(params![scope.id(), SPACE, generation, MAX_DOCUMENTS as i64], |r| Ok((document(r)?,r.get(6)?)))?
@@ -199,10 +208,9 @@ fn persist(
         if text(&store, scope, d, &rules).as_ref() != Some(body) {
             continue;
         }
-        let bytes = vector
-            .into_iter()
-            .flat_map(f32::to_le_bytes)
-            .collect::<Vec<_>>();
+        let Some(bytes) = pack_vector(&vector) else {
+            continue;
+        };
         tx.execute(
             "INSERT OR IGNORE INTO memory_embeddings(doc_rowid,bot_id,space,vector)
              SELECT doc_rowid,bot_id,?1,?2 FROM search_documents WHERE doc_rowid=?3
@@ -214,27 +222,99 @@ fn persist(
     Ok(())
 }
 
+/// Per-vector scale keeps the encoding independent of the corpus and the row
+/// version. Invalid derived rows can be rebuilt from the authoritative source.
+fn pack_vector(values: &[f32]) -> Option<Vec<u8>> {
+    if values.len() != DIMENSION || values.iter().any(|value| !value.is_finite()) {
+        return None;
+    }
+    let maximum = values.iter().map(|value| value.abs()).fold(0.0, f32::max);
+    let scale = maximum / 127.0;
+    if scale < f32::MIN_POSITIVE {
+        return None;
+    }
+    let mut packed = Vec::with_capacity(PACKED_BYTES);
+    packed.extend_from_slice(&scale.to_le_bytes());
+    packed.extend(
+        values
+            .iter()
+            .map(|value| (value / scale).round() as i8 as u8),
+    );
+    Some(packed)
+}
+
+fn packed_parts(bytes: &[u8]) -> Option<(f32, &[u8])> {
+    if bytes.len() != PACKED_BYTES {
+        return None;
+    }
+    let (header, values) = bytes.split_at(size_of::<f32>());
+    let scale = f32::from_le_bytes(header.try_into().ok()?);
+    (scale.is_finite() && scale >= f32::MIN_POSITIVE).then_some((scale, values))
+}
+
+pub(crate) fn compact_v20_vectors(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    let mut select = conn.prepare("SELECT doc_rowid,bot_id,vector FROM memory_embeddings_v20")?;
+    let mut rows = select.query([])?;
+    let mut insert = conn.prepare(
+        "INSERT INTO memory_embeddings(doc_rowid,bot_id,space,vector) VALUES(?1,?2,?3,?4)",
+    )?;
+    while let Some(row) = rows.next()? {
+        let blob = row
+            .get_ref(2)?
+            .as_blob()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        if blob.len() != DIMENSION * size_of::<f32>() {
+            continue;
+        }
+        let value = blob
+            .chunks_exact(4)
+            .map(|bytes| f32::from_le_bytes(bytes.try_into().expect("four bytes")))
+            .collect::<Vec<_>>();
+        if let Some(packed) = pack_vector(&value) {
+            insert.execute(params![
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                SPACE,
+                packed
+            ])?;
+        }
+    }
+    drop(rows);
+    drop(select);
+    drop(insert);
+    conn.execute_batch("DROP TABLE memory_embeddings_v20")
+}
+
 fn rank(
-    mut corpus: Vec<(Document, Vec<u8>)>,
+    corpus: Vec<(Document, Vec<u8>)>,
     queries: Vec<Vec<f32>>,
     bot: String,
     versions: ExpectedVersions,
 ) -> DenseHits {
+    let encoded = queries
+        .iter()
+        .filter_map(|q| pack_vector(q))
+        .collect::<Vec<_>>();
+    let queries = encoded
+        .iter()
+        .filter_map(|q| packed_parts(q))
+        .collect::<Vec<_>>();
     let mut scored = Vec::new();
-    for (doc, bytes) in corpus.drain(..) {
-        if bytes.len() != DIMENSION * 4 {
+    for (doc, blob) in corpus {
+        let Some((scale, values)) = packed_parts(&blob) else {
             continue;
-        }
-        let mut totals = [0f32; 2];
-        for (i, b) in bytes.chunks_exact(4).enumerate() {
-            let f = f32::from_le_bytes(b.try_into().expect("four bytes"));
-            for (q, total) in queries.iter().zip(&mut totals) {
-                *total += q[i] * f;
-            }
-        }
-        let score = totals
-            .into_iter()
-            .take(queries.len())
+        };
+        let score = queries
+            .iter()
+            .map(|(query_scale, query)| {
+                // 127² × 1024 fits i32. Saturation is applied only at serialization.
+                let dot: i32 = values
+                    .iter()
+                    .zip(*query)
+                    .map(|(&a, &b)| i32::from(a as i8) * i32::from(b as i8))
+                    .sum();
+                dot as f32 * scale * query_scale
+            })
             .max_by(f32::total_cmp)
             .unwrap_or(0.0);
         if score.is_finite() && score >= 0.55 {
@@ -606,6 +686,13 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(count(), 1);
+        let stored_bytes: i64 = store
+            .conn
+            .query_row("SELECT length(vector) FROM memory_embeddings", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(stored_bytes as usize, DIMENSION + size_of::<f32>());
         let m = store.inspect(&scope, &item).unwrap();
         store
             .apply_user_mutation(

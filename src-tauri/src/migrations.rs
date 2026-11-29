@@ -4,7 +4,7 @@ use rusqlite::{types::ValueRef, Connection, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-pub(crate) const CURRENT_SCHEMA: i64 = 20;
+pub(crate) const CURRENT_SCHEMA: i64 = 21;
 fn db_error(_: rusqlite::Error) -> String {
     "数据库升级失败；已回滚，请保留原数据和备份。".into()
 }
@@ -293,6 +293,11 @@ fn migrate(c: &Connection, version: i64, path: Option<&Path>) -> Result<(), Stri
         tx.execute_batch(include_str!("../migrations/020_memory_embeddings.sql"))
             .map_err(db_error)?;
     }
+    if version < 21 {
+        tx.execute_batch(include_str!("../migrations/021_memory_compact_vectors.sql"))
+            .map_err(db_error)?;
+        crate::memory::embedding::compact_v20_vectors(&tx).map_err(db_error)?;
+    }
     before.verify(&tx)?;
     integrity(&tx)?;
     if version == 1 {
@@ -351,5 +356,44 @@ mod tests {
             2
         );
         assert!(c.prepare("SELECT * FROM memory_items").is_err());
+    }
+
+    #[test]
+    fn v20_projection_is_compacted_without_mutating_authoritative_evidence() {
+        use crate::{db::Db, memory::{MemoryDraft, UserMutation}};
+        use rusqlite::params;
+
+        let database = Db::memory().unwrap();
+        let store = database.memory_store();
+        let scope = store.scope("hino").unwrap();
+        let source = store.apply_user_mutation(&scope, UserMutation::Add {
+            operation_id: id(),
+            draft: MemoryDraft::fact("合成本地迁移校验原文。", vec![]),
+        }).unwrap().affected_ids.remove(0);
+        store.sync_memory_index(&scope).unwrap();
+        let before = store.inspect(&scope, &source).unwrap();
+        let conn = &database.conn;
+        conn.execute_batch("DROP TRIGGER memory_embedding_privacy; DROP TRIGGER memory_embedding_projection; DROP TABLE memory_embeddings;").unwrap();
+        conn.execute_batch(include_str!("../migrations/020_memory_embeddings.sql")).unwrap();
+        conn.pragma_update(None, "user_version", 20).unwrap();
+        let mut old_vector = vec![0_u8; 4096];
+        old_vector[..4].copy_from_slice(&1.0f32.to_le_bytes());
+        conn.execute(
+            "INSERT INTO memory_embeddings(doc_rowid,bot_id,space,vector)
+             SELECT doc_rowid,bot_id,'bge-m3-int8-469da05-cls-512-v1',?1
+             FROM search_documents WHERE source_id=?2", params![old_vector, source],
+        ).unwrap();
+
+        upgrade(conn, None).unwrap();
+        let (space, packed): (String, Vec<u8>) = conn.query_row(
+            "SELECT space,vector FROM memory_embeddings", [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(space, crate::memory::embedding::SPACE);
+        assert_eq!(packed.len(), 1028);
+        assert_eq!(packed[4], 127);
+        assert!(packed[5..].iter().all(|&code| code == 0));
+        let after = store.inspect(&scope, &source).unwrap();
+        assert_eq!(before.reference(), after.reference());
+        assert_eq!(before.content, after.content);
     }
 }

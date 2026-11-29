@@ -299,3 +299,168 @@ fn fixed_chinese_pairs() {
         assert!(failed.is_empty(), "{failed:#?}");
     }
 }
+
+#[test]
+fn phase2_development_reads_only_evidence_for_the_questioned_entity() {
+    let db = Db::memory().unwrap();
+    let conv = db.new_conversation(None).unwrap();
+    add(
+        &db,
+        "hino",
+        "鸦溪公益市集交接物",
+        "鸦溪公益市集撤场时交回铜叶牌。",
+    );
+    let get = |question| db.context_input(&conv.id, "claude-code", question).unwrap();
+    let missing = get("记得雁亭公益市集撤场时要交回什么吗？");
+    assert!(
+        missing.memories.is_empty() && missing.excerpts.is_empty(),
+        "shared action terms alone licensed unrelated evidence: {:?}",
+        missing.memories
+    );
+
+    add(
+        &db,
+        "hino",
+        "雁亭公益市集交接物",
+        "雁亭公益市集撤场时交回蓝玉尺。",
+    );
+    let found = get("记得雁亭公益市集撤场时要交回什么吗？");
+    let facts = found
+        .memories
+        .iter()
+        .map(|item| item.message.content.as_str())
+        .collect::<Vec<_>>();
+    assert!(
+        facts.iter().any(|body| body.contains("蓝玉尺")),
+        "{facts:?}"
+    );
+    assert!(
+        facts.iter().all(|body| !body.contains("铜叶牌")),
+        "{facts:?}"
+    );
+}
+
+#[test]
+fn phase2_development_checks_history_after_rejecting_an_unrelated_memory() {
+    let db = Db::memory().unwrap();
+    let old = db.new_conversation(None).unwrap();
+    turn(
+        &db,
+        &old.id,
+        "河鹿木工馆开工前要把石青瓶交给工坊值班人。",
+        "好的。",
+    );
+    add(
+        &db,
+        "hino",
+        "雪川木工馆交接物",
+        "雪川木工馆开工前要把漆木笔交给工坊值班人。",
+    );
+    let store = db.memory_store();
+    let scope = store.scope("hino").unwrap();
+    let batch = store.prepare_history_batch(&scope).unwrap().tokenize();
+    assert!(store.commit_history_batch(&scope, batch).unwrap().complete);
+    let conv = db.new_conversation(None).unwrap();
+    let found = db
+        .context_input(
+            &conv.id,
+            "claude-code",
+            "记得河鹿木工馆开工前要把什么交给值班人吗？",
+        )
+        .unwrap();
+    assert!(
+        found
+            .excerpts
+            .iter()
+            .any(|item| item.message.content.contains("石青瓶")),
+        "{found:?}"
+    );
+    assert!(
+        found
+            .memories
+            .iter()
+            .all(|item| !item.message.content.contains("漆木笔")),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn phase2_development_shared_prefix_does_not_justify_another_location() {
+    let db = Db::memory().unwrap();
+    let conv = db.new_conversation(None).unwrap();
+    add(
+        &db,
+        "hino",
+        "沂岸公坊南馆",
+        "沂岸公坊南馆上次中止，因为进水。",
+    );
+    let negative = db
+        .context_input(
+            &conv.id,
+            "claude-code",
+            "记得沂岸公坊北馆上次为什么中止吗？",
+        )
+        .unwrap();
+    assert!(negative.memories.is_empty() && negative.excerpts.is_empty());
+    let positive = db
+        .context_input(
+            &conv.id,
+            "claude-code",
+            "记得沂岸公坊南馆上次为什么中止吗？",
+        )
+        .unwrap();
+    assert!(positive
+        .memories
+        .iter()
+        .any(|item| item.message.content.contains("进水")));
+}
+
+#[test]
+fn phase2_development_assistant_guess_is_not_fact_evidence() {
+    let db = Db::memory().unwrap();
+    let old = db.new_conversation(None).unwrap();
+    turn(&db, &old.id, "到时候再收拾。", "我猜柳烟邮驿的外墙是蓝色。");
+    let store = db.memory_store();
+    let scope = store.scope("hino").unwrap();
+    let batch = store.prepare_history_batch(&scope).unwrap().tokenize();
+    assert!(store.commit_history_batch(&scope, batch).unwrap().complete);
+    let conv = db.new_conversation(None).unwrap();
+    let result = db
+        .context_input(&conv.id, "claude-code", "记得柳烟邮驿的外墙是什么颜色？")
+        .unwrap();
+    assert!(result.memories.is_empty() && result.excerpts.is_empty());
+}
+
+#[test]
+fn phase2_development_resolves_explicit_recent_user_topic_from_raw_history() {
+    let db = Db::memory().unwrap();
+    let old = db.new_conversation(None).unwrap();
+    turn(
+        &db,
+        &old.id,
+        "岩枳照相室关门前要把纸灯罩交给值班人。",
+        "记下了。",
+    );
+    let conv = db.new_conversation(None).unwrap();
+    turn(
+        &db,
+        &conv.id,
+        "我们接着说岩枳照相室。",
+        "你是说梧泉照相室吧？",
+    );
+    let store = db.memory_store();
+    let scope = store.scope("hino").unwrap();
+    let batch = store.prepare_history_batch(&scope).unwrap().tokenize();
+    assert!(store.commit_history_batch(&scope, batch).unwrap().complete);
+    let result = db
+        .context_input(&conv.id, "claude-code", "上次要交给值班人什么？")
+        .unwrap();
+    assert!(
+        result
+            .excerpts
+            .iter()
+            .any(|item| item.message.content.contains("纸灯罩")),
+        "{:?}",
+        result.excerpts
+    );
+}

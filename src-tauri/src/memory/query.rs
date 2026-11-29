@@ -124,34 +124,179 @@ fn contains_any(s: &str, terms: &[&str]) -> bool {
     terms.iter().any(|word| s.contains(word))
 }
 
-pub(crate) fn missing_subject(text: &str) -> bool {
-    let text = text.trim_start_matches(|c: char| c.is_whitespace() || "请".contains(c));
-    let text = ["你还记得", "你记得", "还记得", "记得", "帮我回忆", "我想问"]
-        .into_iter()
+const RECALL_PREFIXES: &[&str] = &[
+    "你还记得",
+    "你记得",
+    "还记得",
+    "记得",
+    "帮我回忆",
+    "我想问",
+    "请问",
+];
+const TIME_PREFIXES: &[&str] = &[
+    "上一回",
+    "上一次",
+    "上次",
+    "以前",
+    "之前",
+    "先前",
+    "那次",
+    "当时",
+    "现在",
+    "目前",
+    "当前",
+    "如今",
+];
+
+fn question_body(text: &str) -> &str {
+    let text = text.trim_start_matches(|c: char| c.is_whitespace() || "，、：,：".contains(c));
+    RECALL_PREFIXES
+        .iter()
         .find_map(|prefix| text.strip_prefix(prefix))
-        .unwrap_or(text);
-    let text = text.trim_start_matches(|c: char| c.is_whitespace() || "，、：".contains(c));
-    if ["它", "那个", "这个", "那件事", "这件事", "那里"]
-        .into_iter()
-        .any(|p| text.starts_with(p))
-    {
-        return !contains_any(text, &["另一个", "换个话题"]);
+        .unwrap_or(text)
+        .trim_start_matches(|c: char| c.is_whitespace() || "，、：,：".contains(c))
+}
+
+fn han(c: char) -> bool {
+    ('\u{3400}'..='\u{9fff}').contains(&c)
+}
+
+fn topic_prefix(topic: &str) -> Option<&str> {
+    let end = topic.char_indices().nth(4)?.0;
+    topic[..end].chars().all(han).then_some(&topic[..end])
+}
+
+pub(crate) fn missing_subject(text: &str) -> bool {
+    let text = question_body(text);
+    if contains_any(text, &["另一个", "换个话题"]) {
+        return false;
     }
     let text = text.strip_prefix('我').unwrap_or(text);
     [
-        "上次为什么",
-        "上次为何",
-        "那次为什么",
-        "那次为何",
-        "上次什么时候",
-        "那次是什么时候",
+        "它",
+        "那个",
+        "这个",
+        "那件事",
+        "这件事",
+        "那里",
         "他为什么",
         "她为什么",
         "他叫什么",
         "她叫什么",
+        "上一次",
+        "上一回",
+        "上次",
+        "那次",
+        "先前",
+        "以前",
     ]
-    .into_iter()
+    .iter()
     .any(|prefix| text.starts_with(prefix))
+}
+
+/// An explicit leading reference is grounded in the original question. A
+/// common action or category later in the sentence cannot substitute for it.
+fn leading_reference(text: &str) -> Option<(String, bool)> {
+    let body = question_body(text);
+    let had_recall_cue = body != text.trim_start();
+    let body = explicit_date(body)
+        .and_then(|(_, date)| body.strip_prefix(date))
+        .unwrap_or(body)
+        .trim_start();
+    let body = TIME_PREFIXES
+        .iter()
+        .find_map(|prefix| body.strip_prefix(prefix))
+        .unwrap_or(body)
+        .trim_start_matches(|c: char| c.is_whitespace() || "，、：,".contains(c));
+    if !(had_recall_cue
+        || text.trim_end().ends_with(['?', '？'])
+        || TIME_PREFIXES
+            .iter()
+            .any(|prefix| text.trim_start().starts_with(prefix)))
+        || [
+            "的",
+            "我",
+            "你",
+            "他",
+            "她",
+            "它",
+            "如何",
+            "为什么",
+            "什么时候",
+            "哪里",
+            "哪个",
+            "哪些",
+            "几",
+            "用什么",
+            "要交",
+            "交给",
+            "有什么",
+            "喜欢",
+            "偏好",
+            "是不是",
+        ]
+        .iter()
+        .any(|prefix| body.starts_with(prefix))
+    {
+        return None;
+    }
+    let subject_end = ["的", "上次", "上回", "之前", "先前", "那次", "当时", "偏好"]
+        .iter()
+        .filter_map(|marker| body.find(marker))
+        .min();
+    if let Some(at) = subject_end {
+        let subject = body[..at].trim();
+        if (2..=24).contains(&subject.chars().count()) && subject.chars().all(han) {
+            return Some((normalize(subject), true));
+        }
+    }
+    let interrogative = [
+        "几点",
+        "几时",
+        "哪天",
+        "什么时候",
+        "哪里",
+        "在哪",
+        "哪儿",
+        "多重",
+    ]
+    .iter()
+    .filter_map(|word| body.find(word))
+    .min();
+    if let Some(at) = interrogative {
+        let subject = body[..at].trim();
+        if (2..4).contains(&subject.chars().count()) && subject.chars().all(han) {
+            return Some((normalize(subject), true));
+        }
+    }
+    if Slot::requested(body)
+        .is_some_and(|slot| slot.terms().iter().any(|term| body.starts_with(term)))
+    {
+        return None;
+    }
+    topic_prefix(body).map(|subject| (normalize(subject), false))
+}
+
+fn stated_focus(text: &str) -> Option<String> {
+    let topic = [
+        "我们接着说",
+        "我们继续聊",
+        "我们再聊",
+        "接着说",
+        "继续聊",
+        "说回",
+        "话题是",
+    ]
+    .iter()
+    .find_map(|prefix| text.trim_start().strip_prefix(prefix))?
+    .trim_start()
+    .split(['。', '，', '！', '？', ',', ';', '；'])
+    .next()?
+    .trim();
+    ((2..=24).contains(&topic.chars().count())
+        && topic.chars().all(han)
+        && !contains_any(topic, &["和", "以及", "或者"]))
+    .then(|| normalize(topic))
 }
 
 fn explicit_date(text: &str) -> Option<(NaiveDate, &str)> {
@@ -326,9 +471,11 @@ impl QueryPlan {
         let restricted =
             remote::contains_credential(text) || store.matches_restricted_text(scope, text)?;
         let mut rows = store.conn.prepare(
-            "SELECT topic_key,id FROM memory_items WHERE bot_id=? AND topic_key IS NOT NULL
+            "SELECT topic_key,id FROM memory_items WHERE bot_id=?1 AND topic_key IS NOT NULL
             AND length(topic_key) BETWEEN 2 AND 32 AND status IN ('active','superseded')
-            AND instr(lower(?),lower(topic_key))>0 ORDER BY length(topic_key) DESC LIMIT 32",
+            AND (instr(lower(?2),lower(topic_key))>0
+               OR (length(topic_key)>4 AND instr(?2,substr(topic_key,1,4))>0))
+            ORDER BY length(topic_key) DESC LIMIT 32",
         )?;
         let restrictions = store.restrictions(scope)?;
         let known = |s: &str| -> Result<Vec<String>> {
@@ -336,10 +483,15 @@ impl QueryPlan {
             let mut matches = rows.query(params![scope.id(), s])?;
             while let Some(row) = matches.next()? {
                 let topic = normalize(&row.get::<_, String>(0)?);
-                if !out.contains(&topic) && mentions(s, &topic) {
+                let name = if mentions(s, &topic) {
+                    Some(topic.as_str())
+                } else {
+                    topic_prefix(&topic).filter(|prefix| mentions(s, prefix))
+                };
+                if let Some(name) = name.filter(|name| !out.iter().any(|n| n == name)) {
                     let item = store.inspect(scope, &row.get::<_, String>(1)?)?;
                     if store.memory_allowed(scope, &item, &restrictions)? {
-                        out.push(topic);
+                        out.push(name.to_owned());
                     }
                 }
             }
@@ -359,7 +511,11 @@ impl QueryPlan {
         } else {
             known(&original)?
         };
-        if follow && anchors.is_empty() && date.is_none() && !restricted {
+        let reference = (!restricted)
+            .then(|| leading_reference(&original))
+            .flatten();
+        let explicit = reference.as_ref().filter(|(_, explicit)| *explicit);
+        if follow && anchors.is_empty() && explicit.is_none() && date.is_none() && !restricted {
             // Most recent explicit user subject wins across turns. Multiple
             // subjects in that turn stay ambiguous. Never use assistant text.
             let mut remaining = 1200;
@@ -367,6 +523,11 @@ impl QueryPlan {
                 let count = turn.chars().count().min(remaining);
                 let prefix = turn.chars().take(count).collect::<String>();
                 anchors = known(&prefix)?;
+                if let Some(topic) = stated_focus(&prefix) {
+                    if anchors.is_empty() || anchors.iter().all(|prior| mentions(&topic, prior)) {
+                        anchors = vec![topic];
+                    }
+                }
                 remaining -= count;
                 if !anchors.is_empty()
                     || remaining == 0
@@ -376,9 +537,17 @@ impl QueryPlan {
                 }
             }
         }
-        let ambiguous = follow && anchors.len() > 1;
-        let unresolved = follow && anchors.is_empty() && date.is_none();
-        let anchor = (anchors.len() == 1).then(|| anchors.remove(0));
+        let ambiguous = explicit.is_none() && follow && anchors.len() > 1;
+        let anchor = if let Some((name, _)) = explicit {
+            Some(name.clone())
+        } else if anchors.len() == 1 {
+            anchors.pop()
+        } else if anchors.is_empty() {
+            reference.map(|(name, _)| name)
+        } else {
+            None
+        };
+        let unresolved = follow && anchor.is_none() && date.is_none();
         let mut alternate = date.filter(|_| recorded.is_some()).map_or_else(
             || original.clone(),
             |(_, s)| {
@@ -546,8 +715,14 @@ impl RecallBudget {
     /// A locally assembled context has no preflight budget. Allow one initial
     /// scoped tool search; remotely prepared contexts install their own budget.
     pub(crate) fn local_lookup() -> Self {
-        Self { remaining: supplementary_limit().min(1), elapsed: Duration::ZERO,
-            anchor: None, slot: None, historical: true, visited: HashSet::new() }
+        Self {
+            remaining: supplementary_limit().min(1),
+            elapsed: Duration::ZERO,
+            anchor: None,
+            slot: None,
+            historical: true,
+            visited: HashSet::new(),
+        }
     }
 
     pub(crate) fn claim(&mut self, query: &str) -> bool {
@@ -575,10 +750,7 @@ impl RecallBudget {
     }
     pub(crate) fn matching_history(&self, item: &HistoryExcerpt) -> bool {
         item.role == "user"
-            && self
-                .anchor
-                .as_ref()
-                .is_none_or(|a| mentions(&item.text, a))
+            && self.anchor.as_ref().is_none_or(|a| mentions(&item.text, a))
             && self.slot.is_none_or(|s| s.covered(&item.text))
     }
     pub(crate) fn finish(&mut self, spent: Duration) {
@@ -644,7 +816,10 @@ pub(crate) fn recall(
                 memory_runs.push(found.items);
             }
             if plan.read_history
-                && (plan.historical || memory_runs.iter().all(Vec::is_empty) || plan.slot.is_some())
+                && (plan.historical
+                    || memory_runs.iter().all(Vec::is_empty)
+                    || plan.slot.is_some()
+                    || plan.anchor.is_some())
             {
                 let mut q = HistoryQuery::new(query);
                 if let Some((from, to)) = &plan.recorded {
@@ -663,7 +838,7 @@ pub(crate) fn recall(
                     || i.memory
                         .topic_key
                         .as_ref()
-                        .is_some_and(|topic| normalize(topic) == *anchor)
+                        .is_some_and(|topic| mentions(topic, anchor))
             })
         });
         memory.items.retain(|item| {
@@ -678,7 +853,7 @@ pub(crate) fn recall(
                             .memory
                             .topic_key
                             .as_ref()
-                            .is_some_and(|topic| normalize(topic) == *a)
+                            .is_some_and(|topic| mentions(topic, a))
                 })
         });
         if dense.has_history() && plan.read_history && (plan.historical || memory.items.is_empty())
@@ -700,7 +875,7 @@ pub(crate) fn recall(
             if plan.anchor.as_ref().is_some_and(|a| !mentions(&h.text, a)) {
                 continue;
             }
-            if plan.slot == Some(Slot::Reason) && h.role != "user" {
+            if h.role != "user" && plan.recorded.is_none() {
                 continue;
             }
             let missing = plan.slot.is_some_and(|s| !s.covered(&h.text));
@@ -731,7 +906,12 @@ pub(crate) fn recall(
                 let useful = context.into_iter().find(|n| {
                     n.role == "user"
                         && !remote::contains_credential(&n.text)
-                        && plan.evidence_text(&n.text)
+                        && plan.slot.is_some_and(|slot| slot.covered(&n.text))
+                        // The checked adjacent user excerpt supplies the slot;
+                        // the first excerpt retains the subject for the group.
+                        && names(&n.text).iter().all(|name| {
+                            plan.anchor.as_ref().is_none_or(|anchor| mentions(anchor, name))
+                        })
                         && plan.qualifies_history_time(n)
                 });
                 if let Some(n) = useful.filter(|_| plan.slot.is_some()) {
@@ -754,7 +934,7 @@ pub(crate) fn recall(
             history.items.truncate(LIMIT - memory.items.len());
         }
         let insufficient = memory.items.is_empty() && history.items.is_empty();
-        if insufficient && (plan.historical || plan.slot.is_some()) {
+        if insufficient && (plan.historical || plan.slot.is_some() || plan.anchor.is_some()) {
             note = Some(INSUFFICIENT);
         }
         if insufficient
@@ -875,5 +1055,40 @@ mod tests {
         let query = QueryPlan::build(&store, &scope, "Hino 上次为什么停更？", &[]).unwrap();
         let mut result = recall(&store, &scope, &query, &Default::default()).unwrap();
         assert!(!result.budget.claim("Hino 上次后来为什么停止了"));
+    }
+
+    #[test]
+    fn shared_words_and_semantic_candidates_cannot_supply_a_different_entity() {
+        let db = Db::memory().unwrap();
+        let store = db.memory_store();
+        let scope = store.scope("hino").unwrap();
+        let mut draft = MemoryDraft::fact("蓝汀潮标站上次中止，因为缺少值班员。", vec![]);
+        draft.topic_key = Some("蓝汀潮标站".into());
+        let wrong = store
+            .apply_user_mutation(
+                &scope,
+                UserMutation::Add {
+                    operation_id: id(),
+                    draft,
+                },
+            )
+            .unwrap()
+            .affected_ids
+            .remove(0);
+
+        let plan =
+            QueryPlan::build(&store, &scope, "记得赤灯潮标站上次为什么中止吗？", &[]).unwrap();
+        assert_eq!(plan.anchor.as_deref(), Some("赤灯潮标站"));
+        assert!(plan.rewrite.is_some());
+        let mut literal = plan.clone();
+        literal.rewrite = None;
+        for plan in [&literal, &plan] {
+            let semantic = crate::memory::embedding::DenseHits::for_test(wrong.clone());
+            for dense in [&Default::default(), &semantic] {
+                let recalled = recall(&store, &scope, plan, dense).unwrap();
+                assert!(recalled.memory.items.is_empty());
+                assert!(recalled.history.items.is_empty());
+            }
+        }
     }
 }

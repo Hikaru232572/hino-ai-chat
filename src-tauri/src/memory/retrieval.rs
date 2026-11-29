@@ -66,7 +66,7 @@ impl MemoryRetriever {
             .collect();
         let mut ids = vec![];
         if let Some(expr) = index::expression(scope, &query) {
-            ids=store.conn.prepare("SELECT m.id FROM memory_fts JOIN search_documents d ON d.doc_rowid=memory_fts.rowid JOIN memory_items m ON m.id=d.source_id AND m.bot_id=d.bot_id WHERE memory_fts MATCH ? AND d.bot_id=? AND d.kind='memory' AND d.generation=1 AND d.dirty=0 AND d.source_revision=m.revision AND (m.status='active' OR (? AND m.status='superseded')) ORDER BY bm25(memory_fts),m.row_id DESC LIMIT 200")?
+            ids=store.conn.prepare("SELECT m.id FROM memory_fts CROSS JOIN search_documents d ON d.doc_rowid=memory_fts.rowid CROSS JOIN memory_items m ON m.id=d.source_id AND m.bot_id=d.bot_id WHERE memory_fts MATCH ? AND d.bot_id=? AND d.kind='memory' AND d.generation=1 AND d.dirty=0 AND d.source_revision=m.revision AND (m.status='active' OR (? AND m.status='superseded')) ORDER BY bm25(memory_fts),m.row_id DESC LIMIT 200")?
                 .query_map(params![expr,scope.id(),historical],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<_>>()?;
         }
         // Single-character search is literal and scoped, never an unbounded global scan.
