@@ -10,7 +10,7 @@ use std::{
 const LIMIT: usize = 6;
 const FOCUS_TURNS: usize = 4;
 const READ_BUDGET: Duration = Duration::from_millis(250);
-const AMBIGUOUS: &str = "近轮有多个可能的对象。请先确认用户指的是哪一个。";
+pub(crate) const AMBIGUOUS: &str = "有多个可能的对象。请先确认用户指的是哪一个。";
 const INSUFFICIENT: &str = "未找到足以支持回答的原文。请说明缺失信息，避免推测。";
 
 pub(crate) fn guidance(reason: &str) -> Option<&'static str> {
@@ -415,6 +415,9 @@ pub(crate) struct QueryPlan {
     original: String,
     pub(super) rewrite: Option<String>,
     pub(super) anchor: Option<String>,
+    focus_qualifier: Option<String>,
+    #[cfg(test)]
+    pub(super) entity_candidates: Vec<String>,
     ambiguous: bool,
     unresolved: bool,
     pub(crate) historical: bool,
@@ -515,7 +518,8 @@ impl QueryPlan {
             .then(|| leading_reference(&original))
             .flatten();
         let explicit = reference.as_ref().filter(|(_, explicit)| *explicit);
-        if follow && anchors.is_empty() && explicit.is_none() && date.is_none() && !restricted {
+        let resolve_followup = follow && anchors.is_empty() && date.is_none() && !restricted;
+        if resolve_followup {
             // Most recent explicit user subject wins across turns. Multiple
             // subjects in that turn stay ambiguous. Never use assistant text.
             let mut remaining = 1200;
@@ -537,8 +541,17 @@ impl QueryPlan {
                 }
             }
         }
-        let ambiguous = explicit.is_none() && follow && anchors.len() > 1;
-        let anchor = if let Some((name, _)) = explicit {
+        // A leading noun after a time cue may name the requested field. When
+        // only the recent turn identifies the entity, the original noun can
+        // narrow the evidence for that entity but cannot replace the entity.
+        let uses_recent = resolve_followup && !anchors.is_empty();
+        let ambiguous = follow && anchors.len() > 1;
+        let focus_qualifier = uses_recent
+            .then(|| explicit.map(|(name, _)| name.clone()))
+            .flatten();
+        #[cfg(test)]
+        let entity_candidates = anchors.clone();
+        let anchor = if let Some((name, _)) = explicit.filter(|_| !uses_recent) {
             Some(name.clone())
         } else if anchors.len() == 1 {
             anchors.pop()
@@ -600,6 +613,9 @@ impl QueryPlan {
             original,
             rewrite,
             anchor,
+            focus_qualifier,
+            #[cfg(test)]
+            entity_candidates,
             ambiguous,
             unresolved,
             historical,
@@ -629,8 +645,23 @@ impl QueryPlan {
     }
 
     fn evidence_text(&self, text: &str) -> bool {
-        self.anchor.as_ref().is_none_or(|a| mentions(text, a))
-            && self.slot.is_none_or(|slot| slot.covered(text))
+        self.qualifies_subject(text) && self.slot.is_none_or(|slot| slot.covered(text))
+    }
+
+    fn qualifies_subject(&self, text: &str) -> bool {
+        matches_subject(
+            text,
+            self.anchor.as_deref(),
+            self.focus_qualifier.as_deref(),
+        )
+    }
+
+    fn qualifies_memory(&self, item: &MemoryItem) -> bool {
+        self.qualifies_subject(&item.content)
+            || item
+                .topic_key
+                .as_ref()
+                .is_some_and(|topic| self.qualifies_subject(topic))
     }
 
     fn qualifies_history_time(&self, item: &HistoryExcerpt) -> bool {
@@ -695,6 +726,7 @@ pub(crate) struct RecallBudget {
     remaining: u8,
     elapsed: Duration,
     anchor: Option<String>,
+    focus_qualifier: Option<String>,
     slot: Option<Slot>,
     historical: bool,
     visited: HashSet<String>,
@@ -705,6 +737,7 @@ impl Default for RecallBudget {
             remaining: 0,
             elapsed: Duration::ZERO,
             anchor: None,
+            focus_qualifier: None,
             slot: None,
             historical: false,
             visited: HashSet::new(),
@@ -719,6 +752,7 @@ impl RecallBudget {
             remaining: supplementary_limit().min(1),
             elapsed: Duration::ZERO,
             anchor: None,
+            focus_qualifier: None,
             slot: None,
             historical: true,
             visited: HashSet::new(),
@@ -729,6 +763,10 @@ impl RecallBudget {
         if self.remaining == 0
             || self.elapsed >= READ_BUDGET
             || self.anchor.as_ref().is_some_and(|a| !mentions(query, a))
+            || self
+                .focus_qualifier
+                .as_ref()
+                .is_some_and(|f| !mentions(query, f))
             || self
                 .slot
                 .zip(Slot::requested(query))
@@ -743,14 +781,34 @@ impl RecallBudget {
         true
     }
     pub(crate) fn matching_memory(&self, item: &MemoryItem) -> bool {
+        if self.focus_qualifier.is_some() {
+            return (matches_subject(
+                &item.content,
+                self.anchor.as_deref(),
+                self.focus_qualifier.as_deref(),
+            ) || item.topic_key.as_ref().is_some_and(|topic| {
+                matches_subject(
+                    topic,
+                    self.anchor.as_deref(),
+                    self.focus_qualifier.as_deref(),
+                )
+            })) && self.slot.is_none_or(|s| s.covered(&item.content));
+        }
         self.anchor.as_ref().is_none_or(|a| {
             mentions(&item.content, a)
-                || item.topic_key.as_ref().is_some_and(|t| normalize(t) == *a)
+                || item
+                    .topic_key
+                    .as_ref()
+                    .is_some_and(|topic| normalize(topic) == *a)
         }) && self.slot.is_none_or(|s| s.covered(&item.content))
     }
     pub(crate) fn matching_history(&self, item: &HistoryExcerpt) -> bool {
         item.role == "user"
-            && self.anchor.as_ref().is_none_or(|a| mentions(&item.text, a))
+            && matches_subject(
+                &item.text,
+                self.anchor.as_deref(),
+                self.focus_qualifier.as_deref(),
+            )
             && self.slot.is_none_or(|s| s.covered(&item.text))
     }
     pub(crate) fn finish(&mut self, spent: Duration) {
@@ -766,6 +824,16 @@ fn supplementary_limit() -> u8 {
         .and_then(|s| s.parse::<u8>().ok())
         .filter(|n| *n <= 3)
         .unwrap_or(1)
+}
+
+fn matches_subject(text: &str, anchor: Option<&str>, field: Option<&str>) -> bool {
+    let Some((anchor, field)) = anchor.zip(field) else {
+        return anchor.or(field).is_none_or(|name| mentions(text, name));
+    };
+    // Require both in the same clause. A separate reference to another entity
+    // cannot supply the field for the selected subject.
+    text.split(['，', '。', '；', '！', '？', ',', '.', ';', '!', '?', '\n'])
+        .any(|clause| mentions(clause, anchor) && mentions(clause, field))
 }
 
 pub(crate) fn recall(
@@ -832,29 +900,18 @@ pub(crate) fn recall(
             }
         }
         memory.items = fuse(memory_runs, |item| &item.memory.id);
-        let anchored_candidate = plan.anchor.as_ref().is_some_and(|anchor| {
-            memory.items.iter().any(|i| {
-                mentions(&i.memory.content, anchor)
-                    || i.memory
-                        .topic_key
-                        .as_ref()
-                        .is_some_and(|topic| mentions(topic, anchor))
-            })
-        });
+        let anchored_candidate = plan.anchor.is_some()
+            && memory
+                .items
+                .iter()
+                .any(|i| plan.qualifies_memory(&i.memory));
         memory.items.retain(|item| {
             plan.explicit_event(&item.memory)
                 && plan.slot.is_none_or(|s| {
                     s.covered(&item.memory.content)
                         && (s != Slot::Reason || item.memory.epistemic == Epistemic::Asserted)
                 })
-                && plan.anchor.as_ref().is_none_or(|a| {
-                    mentions(&item.memory.content, a)
-                        || item
-                            .memory
-                            .topic_key
-                            .as_ref()
-                            .is_some_and(|topic| mentions(topic, a))
-                })
+                && plan.qualifies_memory(&item.memory)
         });
         if dense.has_history() && plan.read_history && (plan.historical || memory.items.is_empty())
         {
@@ -863,16 +920,16 @@ pub(crate) fn recall(
         }
         let raw = fuse(history_runs, |item| &item.message_id);
         let anchored_candidate = anchored_candidate
-            || plan.anchor.as_ref().is_some_and(|anchor| {
-                raw.iter()
-                    .any(|h| h.role == "user" && mentions(&h.text, anchor))
-            });
+            || plan.anchor.is_some()
+                && raw
+                    .iter()
+                    .any(|h| h.role == "user" && plan.qualifies_subject(&h.text));
         let mut pending = None;
         for h in raw {
             if !plan.qualifies_history_time(&h) {
                 continue;
             }
-            if plan.anchor.as_ref().is_some_and(|a| !mentions(&h.text, a)) {
+            if !plan.qualifies_subject(&h.text) {
                 continue;
             }
             if h.role != "user" && plan.recorded.is_none() {
@@ -947,6 +1004,7 @@ pub(crate) fn recall(
                 remaining,
                 elapsed: start.elapsed(),
                 anchor: plan.anchor.clone(),
+                focus_qualifier: plan.focus_qualifier.clone(),
                 slot: plan.slot,
                 historical: plan.historical,
                 visited: std::iter::once(&plan.original)

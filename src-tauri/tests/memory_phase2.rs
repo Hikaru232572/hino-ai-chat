@@ -416,6 +416,51 @@ fn phase2_development_shared_prefix_does_not_justify_another_location() {
 }
 
 #[test]
+fn phase2_development_qualifies_elliptical_fields_against_recent_user_entities() {
+    let db = Db::memory().unwrap();
+    let conv = db.new_conversation(None).unwrap();
+    add(
+        &db,
+        "hino",
+        "榆霞钟坊检修间",
+        "榆霞钟坊的检修间设在北侧石屋；檀谷绢铺尚未公布地点。",
+    );
+    add(
+        &db,
+        "hino",
+        "墨杉棉仓检修间",
+        "墨杉棉仓的检修间设在南门小楼。",
+    );
+    turn(&db, &conv.id, "我们接着说榆霞钟坊。", "墨杉棉仓？");
+    let get = |question| db.context_input(&conv.id, "claude-code", question).unwrap();
+    let follow = get("还记得上次检修间在哪吗？");
+    assert_eq!(follow.memories.len(), 1, "{:?}", follow.memories);
+    assert!(follow.memories[0].message.content.contains("北侧石屋"));
+
+    let direct = get("还记得上次墨杉棉仓的检修间在哪吗？");
+    assert_eq!(direct.memories.len(), 1, "{:?}", direct.memories);
+    assert!(direct.memories[0].message.content.contains("南门小楼"));
+
+    let unknown = get("还记得上次檀谷绢铺的检修间在哪吗？");
+    assert!(unknown.memories.is_empty() && unknown.excerpts.is_empty());
+
+    turn(&db, &conv.id, "前面说了榆霞钟坊和墨杉棉仓。", "收到。");
+    let ambiguous = get("上次检修间的位置是什么？");
+    assert!(ambiguous.memories.is_empty() && ambiguous.excerpts.is_empty());
+    assert!(ambiguous
+        .recall_notes
+        .iter()
+        .any(|note| note.contains("先确认")));
+
+    let ambiguous_direct = get("上次榆霞钟坊或墨杉棉仓的检修间在哪？");
+    assert!(ambiguous_direct.memories.is_empty() && ambiguous_direct.excerpts.is_empty());
+    assert!(ambiguous_direct
+        .recall_notes
+        .iter()
+        .any(|note| note.contains("先确认")));
+}
+
+#[test]
 fn phase2_development_assistant_guess_is_not_fact_evidence() {
     let db = Db::memory().unwrap();
     let old = db.new_conversation(None).unwrap();

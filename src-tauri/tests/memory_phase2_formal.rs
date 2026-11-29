@@ -11,7 +11,7 @@ fn phase2_formal_lexical_replay() {
     let rows: Vec<_> = fixtures::cases()
         .iter()
         .map(|case| {
-            let replay = fixtures::seed(case);
+            let replay = fixtures::seed(case, "http://127.0.0.1:9/v1");
             let start = Instant::now();
             let input = replay
                 .db

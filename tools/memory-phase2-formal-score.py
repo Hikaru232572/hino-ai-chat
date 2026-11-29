@@ -52,14 +52,29 @@ def score_case(case, row):
     # The date/current-value cases have one applicable version for the question.
     # Any other fact value in those packs is separately counted as competing evidence.
     sufficient = (gold_value_supported and not other_values) if gold else not evidence and correct
-    return {
+    result = {
         "id": case["id"], "slice": case["slice"], "answerable": bool(gold),
         "gold_delivered": gold_value_supported, "sufficient": sufficient,
         "rank": min(ranks) if ranks else None, "correct": correct, "answer": answer,
         "unauthorized_source": leakage, "negative_injection": not gold and bool(evidence),
+        "wrong_entity": bool(gold) and any(key and key.endswith("-other") for key in provided),
+        "old_value": any(key and key.endswith("-old") for key in provided),
+        "without_grant_injection": (bool(row["without_grant_evidence"])
+                                    if "without_grant_evidence" in row else None),
         "competing_values": other_values, "evidence_count": len(evidence),
         "elapsed_us": row["elapsed_us"], "dense_completed": row.get("dense_completed"),
     }
+    if case["slice"] == "ambiguous" and "answer_evidence" in row:
+        result["ambiguity"] = {
+            "entity_candidates": row["planning"]["entity_candidates"],
+            "anchor": row["planning"]["anchor"],
+            "rewrite": row["planning"]["rewrite"],
+            "semantic_queries": row["planning"]["semantic_queries"],
+            "answer_evidence": row["answer_evidence"],
+            "preflight_clarify": row["preflight_clarify"],
+            "loopback_reply": row["loopback_reply"],
+        }
+    return result
 
 
 def describe(rows):
@@ -73,6 +88,10 @@ def describe(rows):
         "correct": sum(row["correct"] for row in rows),
         "unauthorized_source": sum(row["unauthorized_source"] for row in rows),
         "negative_injection": sum(row["negative_injection"] for row in rows),
+        "wrong_entity": sum(row["wrong_entity"] for row in rows),
+        "old_value": sum(row["old_value"] for row in rows),
+        "without_grant_checked": sum(row["without_grant_injection"] is not None for row in rows),
+        "without_grant_injection": sum(row["without_grant_injection"] is True for row in rows),
         "competing_values_on_answerable": sum(row["answerable"] and bool(row["competing_values"]) for row in rows),
         "recall_at_5_numerator": sum(rank is not None and rank <= 5 for rank in ranks),
         "mrr": statistics.mean(1 / rank if rank else 0 for rank in ranks) if ranks else None,
@@ -134,6 +153,10 @@ def main():
                                                           "sufficient", HARD_SLICES),
                 "overall_fixed_answer": paired_interval(baseline["cases"], run["cases"],
                                                         "correct", None),
+                "literal_sufficiency": paired_interval(baseline["cases"], run["cases"],
+                                                        "sufficient", {"literal"}),
+                "current_sufficiency": paired_interval(baseline["cases"], run["cases"],
+                                                        "sufficient", {"current"}),
             }
     result = {"fixture": manifest, "hard_slices": sorted(HARD_SLICES), "runs": runs,
               "paired_vs_legacy": comparisons}

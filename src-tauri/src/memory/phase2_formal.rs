@@ -1,6 +1,6 @@
 use super::*;
 use crate as hino_chat_core;
-use crate::{chat::send_events, models::id};
+use crate::{chat::send_events, context::PreparedContext, models::id};
 use serde_json::{json, Value};
 use std::{env, fs};
 
@@ -83,15 +83,72 @@ async fn fill_small_projection(state: &AppState) -> (usize, f64) {
 #[tokio::test]
 #[ignore = "requires frozen synthetic cases and the pinned local embedding worker"]
 async fn phase2_formal_dense_replay() {
+    replay(true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires frozen synthetic cases and the shipped lexical default"]
+async fn phase2_formal_default_replay() {
+    replay(false).await;
+}
+
+fn prepare(
+    state: &AppState,
+    conversation: &str,
+    model: &str,
+    question: &str,
+    dense: &DenseHits,
+) -> PreparedContext {
+    state
+        .with_db(|db| {
+            db.prepare_remote_chat_ranked(conversation, model, question, None, dense)
+                .map_err(|e| format!("{e:?}"))
+        })
+        .unwrap()
+}
+
+async fn replay(use_dense: bool) {
     let state = AppState::new(Db::memory());
-    prime_worker(&state).await;
+    assert_eq!(state.embedding.bundle.is_some(), use_dense);
+    let (capture, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let (url, server) = loopback_server(Some(capture)).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    if use_dense {
+        prime_worker(&state).await;
+    }
     let mut rows = Vec::new();
     for case in fixtures::cases() {
-        let replay = fixtures::seed(&case);
+        let replay = fixtures::seed(&case, &url);
+        let unauthorized = if use_dense {
+            None
+        } else {
+            let context = replay
+                .db
+                .prepare_remote_chat(&replay.conversation, &replay.model, &case.question, None)
+                .unwrap();
+            assert!(!context.allows_remote_history());
+            assert!(
+                context.sources.is_empty(),
+                "unauthorized sources for {}",
+                case.id
+            );
+            let record = fixtures::record(&case, &replay.sources, context, Duration::ZERO);
+            Some(record["evidence"].clone())
+        };
         authorize(&replay.db, &replay.model);
-        state.embedding.slot.lock().await.cursors.clear();
+        let planning = case.focus.as_ref().map(|_| {
+            let store = replay.db.memory_store();
+            let scope = store.scope("hino").unwrap();
+            let recent = query::recent_user_focus(&store, &scope, &replay.conversation).unwrap();
+            let plan = QueryPlan::build(&store, &scope, &case.question, &recent).unwrap();
+            json!({"entity_candidates": plan.entity_candidates, "anchor": plan.anchor,
+                   "rewrite": plan.rewrite, "semantic_queries": plan.semantic_queries()})
+        });
         *state.db.lock().unwrap() = Ok(replay.db);
-        fill_small_projection(&state).await;
+        if use_dense {
+            state.embedding.slot.lock().await.cursors.clear();
+            fill_small_projection(&state).await;
+        }
         let start = Instant::now();
         let dense = state
             .embedding
@@ -103,22 +160,63 @@ async fn phase2_formal_dense_replay() {
                 &case.question,
             )
             .await;
-        let context = state
-            .with_db(|db| {
-                db.prepare_remote_chat_ranked(
-                    &replay.conversation,
-                    &replay.model,
-                    &case.question,
-                    None,
-                    &dense,
-                )
-                .map_err(|e| format!("{e:?}"))
-            })
-            .unwrap();
+        let context = prepare(
+            &state,
+            &replay.conversation,
+            &replay.model,
+            &case.question,
+            &dense,
+        );
         let mut row = fixtures::record(&case, &replay.sources, context, start.elapsed());
-        row["dense_completed"] = json!(dense.source.is_some());
+        row["planning"] = json!(planning);
+        if case.slice == "ambiguous" {
+            let mut reply = String::new();
+            send_events(
+                &state,
+                &replay.conversation,
+                &replay.model,
+                &case.question,
+                None,
+                &mut |event| {
+                    if let Some(delta) = event.delta {
+                        reply.push_str(&delta);
+                    }
+                    Ok(())
+                },
+                |_, _| async { Ok(client.clone()) },
+            )
+            .await
+            .unwrap();
+            assert!(!reply.is_empty(), "no loopback reply for {}", case.id);
+            let ids = received.try_recv().expect("captured loopback request");
+            let prepared_ids = row["evidence"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["id"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                ids, prepared_ids,
+                "loopback evidence differed for {}",
+                case.id
+            );
+            row["answer_evidence"] = json!(ids
+                .iter()
+                .map(|id| replay.sources.get(id))
+                .collect::<Vec<_>>());
+            row["preflight_clarify"] = row["clarify"].clone();
+            row["clarify"] = json!(reply == "clarify");
+            row["loopback_reply"] = json!(reply);
+        }
+        if use_dense {
+            row["dense_completed"] = json!(dense.source.is_some());
+        } else {
+            assert!(dense.source.is_none());
+            row["without_grant_evidence"] = json!(unauthorized);
+        }
         rows.push(row);
     }
+    server.abort();
     fixtures::write(&rows);
 }
 
@@ -177,7 +275,7 @@ fn seed_filler(db: &Db, from: usize, to: usize) {
         .unwrap();
 }
 
-fn populate(db: &Db, n: usize) -> (Vec<(usize, String, String)>, f64) {
+fn populate(db: &Db, n: usize, project_vectors: bool) -> (Vec<(usize, String, String)>, f64) {
     let store = db.memory_store();
     let scope = store.scope("hino").unwrap();
     store.sync_memory_index(&scope).unwrap();
@@ -207,13 +305,15 @@ fn populate(db: &Db, n: usize) -> (Vec<(usize, String, String)>, f64) {
         .query_row("SELECT count(*) FROM memory_fts", [], |row| row.get(0))
         .unwrap();
     assert_eq!(lexical_rows, n as i64);
-    db.conn
-        .execute(
-            "INSERT INTO memory_embeddings(doc_rowid,bot_id,space,vector)
+    if project_vectors {
+        db.conn
+            .execute(
+                "INSERT INTO memory_embeddings(doc_rowid,bot_id,space,vector)
          SELECT doc_rowid,bot_id,?1,?2 FROM search_documents WHERE bot_id='hino' AND dirty=0",
-            params![SPACE, filler_bytes()],
-        )
-        .unwrap();
+                params![SPACE, filler_bytes()],
+            )
+            .unwrap();
+    }
     (sentinels, lexical_build_ms)
 }
 
@@ -270,18 +370,48 @@ async fn encode_sentinels(state: &AppState, ids: &[(usize, String, String)]) {
         .unwrap();
 }
 
-async fn loopback_server() -> (String, tokio::task::JoinHandle<()>) {
-    use axum::{routing::post, Router};
+async fn loopback_server(
+    capture: Option<tokio::sync::mpsc::UnboundedSender<Vec<String>>>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use axum::{routing::post, Json, Router};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
-    let app =
-        Router::new().route(
-            "/v1/chat/completions",
-            post(|| async {
-                ([("content-type", "text/event-stream")],
-         "data: {\"choices\":[{\"delta\":{\"content\":\"synthetic\"}}]}\n\ndata: [DONE]\n\n")
-            }),
-        );
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let capture = capture.clone();
+            async move {
+                let messages = body["messages"].as_array().unwrap();
+                if let Some(capture) = capture {
+                    let ids = messages
+                        .iter()
+                        .filter_map(|message| {
+                            let (header, body) = message["content"].as_str()?.split_once('\n')?;
+                            (header.starts_with("Reference data only")
+                                || header.starts_with("History data;"))
+                            .then(|| {
+                                let item: Value = serde_json::from_str(body).unwrap();
+                                item["id"].as_str().unwrap().to_owned()
+                            })
+                        })
+                        .collect();
+                    capture.send(ids).unwrap();
+                }
+                let clarify = messages.iter().any(|message| {
+                    message["role"] == "system"
+                        && message["content"]
+                            .as_str()
+                            .is_some_and(|content| content.contains(query::AMBIGUOUS))
+                });
+                let content = if clarify { "clarify" } else { "synthetic" };
+                let delta = json!({"choices": [{"delta": {"content": content}}]});
+                (
+                    [("content-type", "text/event-stream")],
+                    format!("data: {delta}\n\ndata: [DONE]\n\n"),
+                )
+            }
+        }),
+    );
     let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (base_url, task)
 }
@@ -328,26 +458,79 @@ fn output(value: Value) {
     .unwrap();
 }
 
+fn assert_target(context: &PreparedContext, target: &str) {
+    assert!(
+        context.messages().iter().any(|message| {
+            message.content.starts_with("Reference data only") && message.content.contains(target)
+        }),
+        "prepared outbound context missed sentinel {target}",
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh isolated SQLite path, scale output and the shipped lexical default"]
+async fn phase2_formal_default_scale() {
+    let path = db_path();
+    assert!(!path.exists(), "the scale database must be new");
+    marker("seed");
+    let db = Db::open(&path).unwrap();
+    let n = 20_000;
+    let (sentinels, lexical_build_ms) = populate(&db, n, false);
+    let (url, server) = loopback_server(None).await;
+    let model = fixtures::mock_model(&db, &url);
+    authorize(&db, &model);
+    let conversation = db.new_conversation(Some(&model)).unwrap().id;
+    let state = AppState::new(Ok(db));
+    assert!(state.embedding.bundle.is_none());
+    marker("lexical_baseline");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    marker("warm_queries");
+    let mut samples = Vec::new();
+    for _ in 0..40 {
+        for (ordinal, id, question) in &sentinels {
+            let start = Instant::now();
+            let dense = state
+                .embedding
+                .search(&state, "hino", Some(&conversation), Some(&model), question)
+                .await;
+            let context = prepare(&state, &conversation, &model, question, &dense);
+            let elapsed = ms(start.elapsed());
+            assert!(dense.source.is_none());
+            assert_target(&context, id);
+            samples.push(json!({"context_ms": elapsed, "target_ordinal": ordinal}));
+        }
+    }
+    marker("lexical_loopback");
+    let ttft = first_tokens(&state, &model, 60).await;
+    server.abort();
+    drop(state);
+    output(json!({
+        "kind": "shipped_default", "scale": n, "vector_rows": 0,
+        "lexical_rows": n, "lexical_index_build_ms": lexical_build_ms,
+        "warm_samples": samples, "lexical_ttft_ms": ttft,
+        "sqlite_bytes": fs::metadata(path).unwrap().len(),
+    }));
+}
+
 #[tokio::test]
 #[ignore = "requires a fresh isolated SQLite path, local BGE and scale output"]
 async fn phase2_formal_app_scale() {
     let path = db_path();
     assert!(!path.exists(), "the scale database must be new");
     let n: usize = env::var("HINO_FORMAL_SCALE").unwrap().parse().unwrap();
-    // Full assembly already exceeds the latency gate at 2k. Retain 60
-    // vector samples per scale, and bound the costly end-to-end probes.
-    let (lexical_samples, context_per_target, ttft_samples) = match n {
-        2_000 => (40, 20, 20),
-        20_000 => (3, 1, 1),
-        100_000 => (0, 0, 0),
+    // Give both 20k complete-context configurations the same sample count.
+    let (lexical_samples, vector_per_target, context_per_target, ttft_samples) = match n {
+        2_000 => (40, 20, 20, 20),
+        20_000 => (3, 40, 40, 60),
+        100_000 => (0, 20, 0, 0),
         _ => panic!("Unsupported scale: {n}"),
     };
     marker("seed");
     let db = Db::open(&path).unwrap();
     let seed_start = Instant::now();
-    let (sentinels, lexical_build_ms) = populate(&db, n);
+    let (sentinels, lexical_build_ms) = populate(&db, n, true);
     let fixture_build_ms = ms(seed_start.elapsed());
-    let (url, server) = loopback_server().await;
+    let (url, server) = loopback_server(None).await;
     let model = fixtures::mock_model(&db, &url);
     authorize(&db, &model);
     let conversation = db.new_conversation(Some(&model)).unwrap().id;
@@ -404,7 +587,7 @@ async fn phase2_formal_app_scale() {
     for (ordinal, id, query) in &sentinels {
         let mut completed = 0;
         let mut hit = 0;
-        for sample in 0..20 {
+        for sample in 0..vector_per_target {
             let now = Instant::now();
             let dense = state
                 .embedding
@@ -412,20 +595,19 @@ async fn phase2_formal_app_scale() {
                 .await;
             let dense_ms = ms(now.elapsed());
             completed += usize::from(dense.source.is_some());
-            hit += usize::from(dense.memory.iter().any(|(source, _)| source == id));
+            let dense_target_hit = dense.memory.iter().any(|(source, _)| source == id);
+            hit += usize::from(dense_target_hit);
             let context_ms = if sample < context_per_target {
-                state
-                    .with_db(|db| {
-                        db.prepare_remote_chat_ranked(&conversation, &model, query, None, &dense)
-                            .map_err(|e| format!("{e:?}"))
-                    })
-                    .unwrap();
-                Some(ms(now.elapsed()))
+                let context = prepare(&state, &conversation, &model, query, &dense);
+                let context_ms = ms(now.elapsed());
+                assert_target(&context, id);
+                Some(context_ms)
             } else {
                 None
             };
             samples.push(json!({"context_ms": context_ms, "dense_ms": dense_ms,
-                "dense_completed": dense.source.is_some(), "target_ordinal": ordinal}));
+                "dense_completed": dense.source.is_some(), "dense_target_hit": dense_target_hit,
+                "target_ordinal": ordinal}));
             drop(state.embedding.slot.lock().await);
         }
         targets.push(json!({"ordinal": ordinal, "id": id, "question": query,

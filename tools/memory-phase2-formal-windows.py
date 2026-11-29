@@ -22,7 +22,12 @@ def run(psutil, binary, output, test, variables):
     seen = {}
     start = time.perf_counter()
     cmd = [str(binary), f"{TEST_PREFIX}{test}", "--exact", "--ignored", "--nocapture", "--test-threads=1"]
-    env = {**os.environ, **variables}
+    env = os.environ.copy()
+    for key, value in variables.items():
+        if value is None:
+            env.pop(key, None)
+        else:
+            env[key] = value
     result = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               text=True, encoding="utf-8", errors="replace",
                               creationflags=subprocess.CREATE_NO_WINDOW)
@@ -109,6 +114,7 @@ def main():
     parser.add_argument("db_root", type=Path)
     parser.add_argument("--sizes", nargs="*", type=int, choices=SCALES, default=SCALES)
     parser.add_argument("--backfill", action="store_true")
+    parser.add_argument("--default20k", action="store_true")
     args = parser.parse_args()
     sys.path.insert(0, str((args.model_dir / "runtime").resolve()))
     import psutil
@@ -117,6 +123,13 @@ def main():
     args.db_root.mkdir(parents=True, exist_ok=True)
     model_variables = {"HINO_MEMORY_EMBEDDING_DIR": str(args.model_dir.resolve()),
                        "HINO_MEMORY_EMBEDDING_PYTHON": sys.executable}
+    if args.default20k:
+        output = args.output / "default-20000.json"
+        run(psutil, args.binary.resolve(), output, "default_scale", {
+            "HINO_FORMAL_DB": str((args.db_root / "default-20000.sqlite").resolve()),
+            "HINO_FORMAL_SCALE_OUT": str(output.resolve()),
+            **dict.fromkeys(model_variables),
+        })
     for size in args.sizes:
         db_path = args.db_root / f"scale-{size}.sqlite"
         for mode, test in (("app", "app_scale"), ("scan", "full_scan")):

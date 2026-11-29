@@ -273,7 +273,7 @@ impl ContextAssembler {
             config,
             versions,
             profile,
-            persona,
+            mut persona,
             current,
             mut turns,
             references,
@@ -284,6 +284,18 @@ impl ContextAssembler {
         } = input;
         if current.trim().is_empty() {
             return Err(ContextError::Invalid);
+        }
+        let clarification = crate::memory::query::AMBIGUOUS;
+        if model != crate::claude::MODEL && recall_notes.iter().any(|note| note == clarification) {
+            if let Some(message) = &mut persona {
+                message.content.push_str("\n\n");
+                message.content.push_str(clarification);
+            } else {
+                persona = Some(WireMessage {
+                    role: "system".into(),
+                    content: clarification.into(),
+                });
+            }
         }
         let user = WireMessage {
             role: "user".into(),

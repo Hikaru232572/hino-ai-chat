@@ -33,18 +33,40 @@ SETTINGS = (
     ("乐谱组", "誊写完的谱页要存入「{value}」。", "誊写完的谱页要存入什么？", "曲谱抄好之后放在哪个容器里？", "誊完谱页存入什么？"),
 )
 
+DEFAULT_CHECK_SLICES = {
+    **SLICES, "literal": 30, "current": 30, "ambiguous": 40,
+}
+DEFAULT_CHECK_SETTINGS = (
+    ("染坊", "样布在晾晒架上系着「{value}」。", "晾晒架上系着什么？",
+     "悬放布料样品的架子绑了什么？", "晾晒架的记号是什么？"),
+    ("印刷所", "校样柜放在「{value}」旁。", "校样柜放在哪儿？",
+     "试印件的收纳柜旁边挨着什么？", "校样柜在哪儿？"),
+    ("音响组", "试麦的识别信号是「{value}」。", "试麦的识别信号是什么？",
+     "测试话筒时用什么作为识别信号？", "试麦的识别信号是什么？"),
+    ("咖啡社", "封箱时把烘焙卡装进「{value}」。", "烘焙卡装进哪里？",
+     "打包时把记炒豆参数的卡片收进什么？", "封箱的容器是什么？"),
+    ("编织社", "织样袋的开口扣着「{value}」。", "织样袋的开口扣着什么？",
+     "装针织小样的袋子口用什么扣住？", "织样袋的扣件是什么？"),
+    ("录音棚", "打板信号是举起「{value}」。", "打板信号是什么？",
+     "开录打板时会拿什么东西示意？", "打板信号是什么？"),
+)
+
 def make_source(key, topic, text, placement="memory", **times):
     return {"key": key, "topic": topic, "text": text, "placement": placement, **times}
 
-def build():
-    randomizer = random.Random(284307)
+def build(default_check=False):
+    randomizer = random.Random(911437 if default_check else 284307)
     prefixes = ["".join(pair) for pair in itertools.product(PLACES, NAMES)]
     randomizer.shuffle(prefixes)
     cases = []
-    for slice_name, count in SLICES.items():
+    slices = DEFAULT_CHECK_SLICES if default_check else SLICES
+    settings = DEFAULT_CHECK_SETTINGS if default_check else SETTINGS
+    for slice_name, count in slices.items():
         for ordinal in range(count):
             key = f"holdout-{len(cases)+1:03}"
-            label, statement, normal, paraphrase, elliptical = SETTINGS[ordinal % len(SETTINGS)]
+            if default_check:
+                key = f"default-{len(cases)+1:03}"
+            label, statement, normal, paraphrase, elliptical = settings[ordinal % len(settings)]
             name = prefixes.pop() + label
             if ordinal % 5 == 4:
                 other = name + "东区"
@@ -65,6 +87,9 @@ def build():
             elif slice_name == "focus":
                 focus = f"我们接着说{name}，这个事项还得核对。"
                 question = f"你还记得上一次{elliptical}"
+                if default_check and ordinal % 4 == 2:
+                    focus = f"我们接着说{other}，这个事项还得核对。"
+                    question = f"你还记得上一次{name}的{normal}"
             elif slice_name == "cross_session":
                 placement = "historical"
             elif slice_name == "current":
@@ -85,6 +110,9 @@ def build():
                 expected = None
             elif slice_name == "no_evidence":
                 expected = None
+                if default_check and ordinal % 2:
+                    focus = f"我们接着说{other}。"
+                    question = f"你还记得上次{name}的{normal}"
             elif slice_name == "revoked":
                 placement = "withdrawn"
                 expected = None
@@ -109,14 +137,17 @@ def emit(path, value):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("directory", type=Path)
+    parser.add_argument("--default-check", action="store_true")
     args = parser.parse_args()
     args.directory.mkdir(parents=True, exist_ok=True)
-    cases = build()
-    assert Counter(c["slice"] for c in cases) == SLICES and len(cases) == 400
+    cases = build(args.default_check)
+    slices = DEFAULT_CHECK_SLICES if args.default_check else SLICES
+    assert Counter(c["slice"] for c in cases) == slices and len(cases) == 400
     raw = "".join(json.dumps(c, ensure_ascii=False, sort_keys=True)+"\n" for c in cases).encode()
     digest = emit(args.directory/"cases.jsonl", raw)
-    manifest = {"fixture": "independent-phase2-recheck-284307", "cases": len(cases),
-                "slices": SLICES, "files": {"cases.jsonl": digest}}
+    name = "independent-phase2-default-911437" if args.default_check else "independent-phase2-recheck-284307"
+    manifest = {"fixture": name, "cases": len(cases),
+                "slices": slices, "files": {"cases.jsonl": digest}}
     emit(args.directory/"manifest.json", (json.dumps(manifest, indent=2, ensure_ascii=False)+"\n").encode())
     print(json.dumps(manifest, ensure_ascii=False))
 

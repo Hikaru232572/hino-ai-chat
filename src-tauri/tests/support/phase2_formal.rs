@@ -6,8 +6,9 @@ use std::{collections::BTreeMap, env, fs, time::Duration};
 #[derive(Deserialize)]
 pub struct Case {
     pub id: String,
+    pub slice: String,
     pub question: String,
-    focus: Option<String>,
+    pub focus: Option<String>,
     sources: Vec<Source>,
 }
 
@@ -68,9 +69,9 @@ pub fn turn(db: &Db, conversation: &str, model: &str, text: &str, reply: &str) -
         .id
 }
 
-pub fn seed(case: &Case) -> Replay {
+pub fn seed(case: &Case, base_url: &str) -> Replay {
     let db = Db::memory().unwrap();
-    let model = mock_model(&db, "http://127.0.0.1:9/v1");
+    let model = mock_model(&db, base_url);
     let store = db.memory_store();
     let scope = store.scope("hino").unwrap();
     let mut sources = BTreeMap::new();
@@ -179,7 +180,7 @@ pub fn record(
         .iter()
         .any(|reason| reason.contains("先确认"));
     json!({
-        "id": case.id, "evidence": evidence, "clarify": clarify,
+        "id": case.id, "slice": case.slice, "evidence": evidence, "clarify": clarify,
         "elapsed_us": elapsed.as_micros(),
     })
 }
