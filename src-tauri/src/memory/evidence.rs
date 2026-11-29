@@ -85,6 +85,44 @@ impl MemoryStore<'_> {
         Ok(changed)
     }
 
+    // A validated repair may link the same fact to a new version of its own
+    // edited source. Drop whole old cohorts first so a new pin cannot silently
+    // revive a previously proposed combination of partial supports.
+    pub(crate) fn remove_edited_support(
+        &self,
+        scope: &BotScope,
+        memory: &str,
+        root: &str,
+        sources: &[SourceInput],
+    ) -> Result<()> {
+        for SourceInput::Message { message_id, .. } in sources {
+            let message = self.evidence_message(scope, message_id)?;
+            let stale: bool = self.conn.query_row(
+                "SELECT EXISTS(
+                   SELECT 1 FROM memory_jobs j JOIN json_each(j.source_manifest) pin
+                   JOIN memory_sources s ON s.bot_id=j.bot_id AND s.live_message_id=json_extract(pin.value,'$.id')
+                   JOIN memory_items m ON m.bot_id=s.bot_id AND m.id=s.memory_id
+                   WHERE j.job_id=?1 AND j.bot_id=?2 AND j.needs_rebuild=1
+                     AND s.memory_id=?3 AND s.source_ref=?4 AND m.origin='automatic' AND m.manual_lock=0
+                     AND coalesce(s.source_revision,json_extract(pin.value,'$.revision'))<?5)",
+                params![root,scope.id(),memory,message_id,message.revision], |r| r.get(0),
+            )?;
+            if !stale {
+                continue;
+            }
+            self.conn.execute(
+                "DELETE FROM memory_support_groups WHERE bot_id=?1 AND memory_id=?2 AND group_id IN (
+                   SELECT group_id FROM memory_support_members WHERE bot_id=?1 AND memory_id=?2 AND source_ref=?3)",
+                params![scope.id(),memory,message_id],
+            )?;
+            self.conn.execute(
+                "DELETE FROM memory_sources WHERE bot_id=?1 AND memory_id=?2 AND source_ref=?3",
+                params![scope.id(),memory,message_id],
+            )?;
+        }
+        Ok(())
+    }
+
     /// Add one cohort from a validated draft. Whole supports are alternatives;
     /// partial supports are jointly required within this cohort.
     pub(crate) fn attach_message_sources(

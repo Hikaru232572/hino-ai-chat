@@ -1,5 +1,5 @@
 //! Local structural/safety validation. Semantic fidelity still requires model evaluation.
-use super::{store::fingerprint, *};
+use super::{store::{episode_evidence_ids, fingerprint}, *};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
@@ -167,7 +167,9 @@ impl UpdatePolicy {
             diagnostics.time_fields_cleared += adjusted.cleared;
             diagnostics.time_fields_normalized += adjusted.normalized;
             let d = &c.draft;
-            if !seen.insert(fingerprint(d)?) {
+            let episode_sources = episode_evidence_ids(d)
+                .map(|ids| ids.into_iter().map(str::to_owned).collect::<Vec<_>>());
+            if !seen.insert((fingerprint(d)?, episode_sources)) {
                 *diagnostics
                     .filtered
                     .entry(PolicyFilterReason::DuplicateInProposal)

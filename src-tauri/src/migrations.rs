@@ -4,7 +4,7 @@ use rusqlite::{types::ValueRef, Connection, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-pub(crate) const CURRENT_SCHEMA: i64 = 21;
+pub(crate) const CURRENT_SCHEMA: i64 = 22;
 fn db_error(_: rusqlite::Error) -> String {
     "数据库升级失败；已回滚，请保留原数据和备份。".into()
 }
@@ -103,6 +103,9 @@ impl Snapshot {
         }
         if version >= 19 {
             names.extend(["memory_remote_grants", "memory_remote_audit_key", "memory_remote_deliveries", "memory_remote_delivery_sources", "memory_native_cleanup"]);
+        }
+        if version >= 22 {
+            names.extend(["memory_formation_service", "memory_organizer_backoff"]);
         }
         for name in names {
             if name == "bots" && version < 2 {
@@ -298,6 +301,10 @@ fn migrate(c: &Connection, version: i64, path: Option<&Path>) -> Result<(), Stri
             .map_err(db_error)?;
         crate::memory::embedding::compact_v20_vectors(&tx).map_err(db_error)?;
     }
+    if version < 22 {
+        tx.execute_batch(include_str!("../migrations/022_memory_formation.sql"))
+            .map_err(db_error)?;
+    }
     before.verify(&tx)?;
     integrity(&tx)?;
     if version == 1 {
@@ -375,6 +382,24 @@ mod tests {
         let conn = &database.conn;
         conn.execute_batch("DROP TRIGGER memory_embedding_privacy; DROP TRIGGER memory_embedding_projection; DROP TABLE memory_embeddings;").unwrap();
         conn.execute_batch(include_str!("../migrations/020_memory_embeddings.sql")).unwrap();
+        // The fixture is seeded with the latest schema. Remove the additive v22
+        // objects as well as the v21 vector layout before replaying the upgrade.
+        conn.execute_batch(
+            "DROP TRIGGER memory_formation_source_edited;
+             DROP TABLE memory_formation_service;
+             DROP TABLE memory_organizer_backoff;
+             DROP INDEX one_unfinished_memory_range;
+             DROP INDEX one_unfinished_memory_repair;
+             DROP INDEX memory_formation_work_key;
+             DROP INDEX memory_formation_window;
+             DROP INDEX memory_formation_dirty;
+             ALTER TABLE memory_jobs DROP COLUMN batch_through;
+             ALTER TABLE memory_jobs DROP COLUMN needs_rebuild;
+             ALTER TABLE memory_jobs DROP COLUMN repair_of;
+             ALTER TABLE memory_jobs DROP COLUMN work_key;
+             CREATE UNIQUE INDEX one_unfinished_memory_range ON memory_jobs(bot_id,conversation_id,lane)
+                WHERE status IN ('pending','running','retry_wait','paused');",
+        ).unwrap();
         conn.pragma_update(None, "user_version", 20).unwrap();
         let mut old_vector = vec![0_u8; 4096];
         old_vector[..4].copy_from_slice(&1.0f32.to_le_bytes());

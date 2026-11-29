@@ -1689,20 +1689,13 @@ fn j_err_retry_is_limited_and_hard_errors_pause_without_advancing() {
         f.turn(1, "喜欢无糖咖啡", "complete");
         let mut input = f.claim();
         let start = chrono::Utc::now().timestamp();
-        for (i, min_delay) in [(0, 60), (1, 300)] {
-            f.db.fail_memory_job(&input, error, start).unwrap();
-            let status = f.db.memory_settings("a").unwrap().jobs.remove(0);
-            assert_eq!(status.status, "retry_wait");
-            assert_eq!(status.retry_count, i + 1);
-            assert!(
-                status.next_run >= start + min_delay && status.next_run < start + min_delay + 15
-            );
-            assert!(f.db.claim_memory_job("session", start).unwrap().is_none());
-            input =
-                f.db.claim_memory_job("session", status.next_run)
-                    .unwrap()
-                    .unwrap();
-        }
+        f.db.fail_memory_job(&input, error, start).unwrap();
+        let waiting = f.db.memory_settings("a").unwrap().jobs.remove(0);
+        assert_eq!(waiting.status, "retry_wait");
+        assert_eq!(waiting.retry_count, 1);
+        assert!((start + 60..start + 75).contains(&waiting.next_run));
+        assert!(f.db.claim_memory_job("session", start).unwrap().is_none());
+        input = f.db.claim_memory_job("session", waiting.next_run).unwrap().unwrap();
         f.db.fail_memory_job(&input, error, start).unwrap();
         assert_eq!(f.db.memory_settings("a").unwrap().jobs[0].status, "paused");
         assert_eq!(count(&f.sql, "memory_progress"), 0);
@@ -1711,7 +1704,6 @@ fn j_err_retry_is_limited_and_hard_errors_pause_without_advancing() {
         ExecutionError::Auth,
         ExecutionError::Model,
         ExecutionError::Quota,
-        ExecutionError::RateLimitUnknown,
         ExecutionError::InvalidProposal,
         ExecutionError::Truncated,
     ] {
@@ -2098,7 +2090,7 @@ fn j_live_trigger_needs_three_complete_turns_and_tail_age_is_bot_scoped() {
     g.sql
         .execute(
             "UPDATE messages SET created_at=?",
-            [chrono::DateTime::from_timestamp(unix - 86399, 0)
+            [chrono::DateTime::from_timestamp(unix - (23 * 3600 + 45 * 60 - 1), 0)
                 .unwrap()
                 .to_rfc3339()],
         )
@@ -2877,7 +2869,7 @@ fn j_consent_ranges_are_paged_and_never_cross_bot() {
 }
 
 #[tokio::test]
-async fn j_network_disconnect_consumes_three_attempts_then_pauses() {
+async fn j_network_disconnect_consumes_two_attempts_then_pauses() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
@@ -2892,7 +2884,7 @@ async fn j_network_disconnect_consumes_three_attempts_then_pauses() {
     f.turn(1, "喜欢无糖咖啡", "complete");
     let mut input = f.claim();
     let state = hino_chat_core::chat::AppState::new(Ok(f.db));
-    for n in 1..=3 {
+    for n in 1..=2 {
         let endpoint = state
             .with_db(|db| db.chat_endpoint(&input.model_entry_id))
             .unwrap();
@@ -2908,7 +2900,7 @@ async fn j_network_disconnect_consumes_three_attempts_then_pauses() {
             .with_db(|db| db.fail_memory_job(&input, e, chrono::Utc::now().timestamp()))
             .unwrap();
         assert_eq!(count(&f.sql, "memory_attempts"), n);
-        if n < 3 {
+        if n < 2 {
             let next = f
                 .sql
                 .query_row("SELECT next_run FROM memory_jobs", [], |r| r.get(0))
@@ -2952,4 +2944,438 @@ fn j_capabilities_unknown_output_never_enables_and_known_window_does_not_bypass(
         .is_none());
     assert_eq!(count(&f.sql, "memory_attempts"), 0);
     assert_eq!(count(&f.sql, "memory_progress"), 0);
+}
+
+fn phase3_commit_empty(db: &Db, input: &ExecutionInput) -> JobCommitReceipt {
+    let p = MemoryProposal {
+        protocol_version: MEMORY_PROTOCOL_VERSION,
+        job_id: input.job_id.clone(),
+        changes: vec![],
+    };
+    db.commit_memory_job(input, UpdatePolicy::validate(input, p).unwrap())
+        .unwrap()
+}
+
+#[test]
+fn phase3_batches_never_exceed_eight_new_turns_and_keep_the_tail() {
+    let f = Fixture::new();
+    f.enable();
+    for n in 1..=11 {
+        f.turn(n, "a distinct durable fact", "complete");
+    }
+    let first = f.claim();
+    assert_eq!((first.from_seq, first.to_seq), (0, 16));
+    phase3_commit_empty(&f.db, &first);
+    let second = f.claim();
+    assert_eq!((second.from_seq, second.to_seq), (16, 22));
+}
+
+#[test]
+fn phase3_edit_reopens_only_the_completed_window_containing_the_source() {
+    let f = Fixture::new();
+    f.enable();
+    f.turn(1, "喜欢无糖咖啡", "complete");
+    let first = f.claim();
+    let plan = UpdatePolicy::validate(&first, proposal(&first, "喜欢无糖咖啡")).unwrap();
+    let old = f.db.commit_memory_job(&first, plan).unwrap();
+    f.turn(2, "另一会话内容", "complete");
+    let second = f.claim();
+    phase3_commit_empty(&f.db, &second);
+    f.sql
+        .execute("UPDATE messages SET content='喜欢燕麦茶' WHERE id='u1'", [])
+        .unwrap();
+    let store = f.db.memory_store();
+    let scope = store.scope("a").unwrap();
+    assert!(MemoryRetriever::search(&store, &scope, "喜欢无糖咖啡", 5)
+        .unwrap()
+        .items
+        .is_empty());
+    let repair = f.claim();
+    assert_ne!(repair.job_id, first.job_id);
+    assert_eq!((repair.from_seq, repair.to_seq), (0, 2));
+    assert_eq!(repair.sources[0].revision, first.sources[0].revision + 1);
+    let mut p = proposal(&repair, "喜欢燕麦茶");
+    p.changes[0].evidence_quote = Some("喜欢燕麦茶".into());
+    let plan = UpdatePolicy::validate(&repair, p).unwrap();
+    let saved = f.db.commit_memory_job(&repair, plan).unwrap();
+    assert_ne!(old.memory_ids, saved.memory_ids);
+    assert_eq!(
+        f.sql
+            .query_row("SELECT consumed_seq FROM memory_progress", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        4
+    );
+    f.db.enqueue_memory_jobs(1_793_000_000).unwrap();
+    assert_eq!(f.count("memory_jobs"), 3);
+    assert_eq!(
+        f.db.commit_memory_job(
+            &first,
+            UpdatePolicy::validate(&first, proposal(&first, "喜欢无糖咖啡")).unwrap()
+        )
+        .unwrap()
+        .memory_ids,
+        old.memory_ids
+    );
+}
+
+#[test]
+fn phase3_round_robin_survives_reopen_and_serves_a_second_bot() {
+    let f = Fixture::new();
+    f.enable();
+    f.db.configure_memory("b", Some(&f.model), true).unwrap();
+    let mut convs = vec!["c".to_string()];
+    for n in 1..=4 {
+        let conv = format!("extra-{n}");
+        f.sql
+            .execute(
+                "INSERT INTO conversations(id,title,bot_id,updated_at) VALUES(?,'Extra','a','now')",
+                [&conv],
+            )
+            .unwrap();
+        convs.push(conv);
+    }
+    convs.push("b-c".into());
+    for (n, conv) in convs.iter().enumerate() {
+        f.turn(n as i64, "Synthetic fact", "complete");
+        f.sql
+            .execute(
+                "UPDATE messages SET conversation_id=? WHERE turn_id=?",
+                params![conv, format!("t{n}")],
+            )
+            .unwrap();
+    }
+    let first = f.claim();
+    assert_eq!(first.bot_id, "a");
+    phase3_commit_empty(&f.db, &first);
+    let reopened = Db::open(&f.path).unwrap();
+    let second = reopened
+        .claim_memory_job("new-session", chrono::Utc::now().timestamp())
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.bot_id, "b");
+}
+
+#[test]
+fn phase3_daily_budget_keeps_the_window_pending_without_a_paid_attempt() {
+    let f = Fixture::new();
+    f.enable();
+    f.turn(1, "Synthetic fact", "complete");
+    let day = memory_budget_day();
+    f.sql
+        .execute(
+            "INSERT INTO memory_daily_budget(budget_day,attempts) VALUES(?,20)",
+            [&day],
+        )
+        .unwrap();
+
+    let unix = chrono::Utc::now().timestamp();
+    f.db.enqueue_memory_jobs(unix).unwrap();
+    assert!(f
+        .db
+        .claim_memory_job("before-reset", unix)
+        .unwrap()
+        .is_none());
+    let jobs = f.db.memory_settings("a").unwrap().jobs;
+    let waiting = &jobs[0];
+    assert_eq!(waiting.status, "retry_wait");
+    assert_eq!(waiting.error_code.as_deref(), Some("daily_budget"));
+    assert_eq!(waiting.retry_count, 0);
+    assert!(waiting.next_run > unix);
+    assert_eq!(f.count("memory_attempts"), 0);
+    assert_eq!(f.count("memory_progress"), 0);
+
+    let reopened = Db::open(&f.path).unwrap();
+    assert!(reopened
+        .claim_memory_job("after-restart", waiting.next_run - 1)
+        .unwrap()
+        .is_none());
+    let input = reopened
+        .claim_memory_job("after-reset", waiting.next_run)
+        .unwrap()
+        .unwrap();
+    assert_eq!(input.job_id, waiting.job_id);
+    assert_eq!(reopened.memory_budget(&day).unwrap().attempts, 20);
+}
+
+#[tokio::test]
+async fn phase3_unknown_429_defers_other_bots_on_the_route_until_the_next_day() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let f = Fixture::new();
+    f.sql
+        .execute(
+            "UPDATE providers SET base_url=?",
+            [format!("http://{}/v1", listener.local_addr().unwrap())],
+        )
+        .unwrap();
+    f.enable();
+    f.db.configure_memory("b", Some(&f.model), true).unwrap();
+    f.turn(1, "Synthetic first fact", "complete");
+    f.turn(2, "Synthetic second fact", "complete");
+    f.sql
+        .execute(
+            "UPDATE messages SET conversation_id='b-c' WHERE turn_id='t2'",
+            [],
+        )
+        .unwrap();
+    let input = f.claim();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let mut request = [0; 8192];
+        assert!(socket.read(&mut request).unwrap() > 0);
+        write!(
+            socket,
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        )
+        .unwrap();
+    });
+    let state = hino_chat_core::chat::AppState::new(Ok(f.db));
+    state
+        .run_memory_work(input.clone(), tokio_util::sync::CancellationToken::new())
+        .await;
+    server.join().unwrap();
+    let first = state
+        .with_db(|db| db.memory_settings("a"))
+        .unwrap()
+        .jobs
+        .remove(0);
+    assert_eq!(first.status, "retry_wait");
+    assert_eq!(first.error_code.as_deref(), Some("rate_limit_unknown"));
+    assert_eq!(first.retry_count, 1);
+    assert!(first.next_run > chrono::Utc::now().timestamp());
+
+    let reopened = Db::open(&f.path).unwrap();
+    assert!(reopened
+        .claim_memory_job("same-day", first.next_run - 1)
+        .unwrap()
+        .is_none());
+    let other = reopened.memory_settings("b").unwrap().jobs.remove(0);
+    assert_eq!(other.error_code.as_deref(), Some("route_backoff"));
+    assert_eq!(other.next_run, first.next_run);
+    assert_eq!(count(&f.sql, "memory_attempts"), 1);
+    assert_eq!(count(&f.sql, "memory_remote_deliveries"), 1);
+    assert_eq!(count(&f.sql, "memory_progress"), 0);
+    let ready = reopened
+        .claim_memory_job("next-day", first.next_run)
+        .unwrap()
+        .unwrap();
+    assert_eq!(ready.bot_id, "b");
+}
+
+#[test]
+fn phase3_same_fact_from_edited_text_regains_current_evidence_without_a_duplicate() {
+    let f = Fixture::new();
+    f.enable();
+    f.turn(1, "喜欢无糖咖啡", "complete");
+    let old = f.claim();
+    let draft = proposal(&old, "喜欢无糖咖啡");
+    let original =
+        f.db.commit_memory_job(&old, UpdatePolicy::validate(&old, draft).unwrap())
+            .unwrap();
+
+    f.sql
+        .execute(
+            "UPDATE messages SET content='我一直喜欢无糖咖啡' WHERE id='u1'",
+            [],
+        )
+        .unwrap();
+    let repair = f.claim();
+    let mut draft = proposal(&repair, "喜欢无糖咖啡");
+    draft.changes[0].evidence_quote = Some("我一直喜欢无糖咖啡".into());
+    let receipt =
+        f.db.commit_memory_job(&repair, UpdatePolicy::validate(&repair, draft).unwrap())
+            .unwrap();
+    assert_eq!(original.memory_ids, receipt.memory_ids);
+    assert_eq!(
+        receipt.diagnostics.unwrap().saved_or_linked_memories,
+        Some(1)
+    );
+    let store = f.db.memory_store();
+    let scope = store.scope("a").unwrap();
+    let hits = MemoryRetriever::search(&store, &scope, "喜欢无糖咖啡", 5)
+        .unwrap()
+        .items;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].memory.id, original.memory_ids[0]);
+    assert_eq!(f.count("memory_items"), 1);
+}
+
+#[test]
+fn phase3_restart_only_replays_the_uncommitted_window_and_keeps_its_unknown_charge() {
+    let f = Fixture::new();
+    f.enable();
+    f.turn(1, "喜欢无糖咖啡", "complete");
+    let first = f.claim();
+    let completed =
+        f.db.commit_memory_job(
+            &first,
+            UpdatePolicy::validate(&first, proposal(&first, "喜欢无糖咖啡")).unwrap(),
+        )
+        .unwrap();
+    f.turn(2, "你好", "complete");
+
+    let unix = chrono::Utc::now().timestamp();
+    let pending = f.claim();
+    let error = MemoryProposal {
+        protocol_version: MEMORY_PROTOCOL_VERSION,
+        job_id: "other".into(),
+        changes: vec![],
+    };
+    assert!(UpdatePolicy::validate(&pending, error).is_err());
+    f.db.fail_memory_job(&pending, ExecutionError::Network, unix)
+        .unwrap();
+    let next = f.db.memory_settings("a").unwrap().jobs[0].next_run;
+    assert!(f
+        .db
+        .claim_memory_job("too-early", next - 1)
+        .unwrap()
+        .is_none());
+    let interrupted = f.db.claim_memory_job("crashing", next).unwrap().unwrap();
+    let day = memory_budget_day();
+    f.db.reserve_memory_attempt(&interrupted, &day).unwrap();
+    let reserved = f.db.memory_budget(&day).unwrap();
+    drop(f.db);
+
+    let reopened = Db::open(&f.path).unwrap();
+    reopened.recover_memory_jobs("reopened").unwrap();
+    let resumed = reopened
+        .claim_memory_job("reopened", next)
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed.job_id, pending.job_id);
+    assert_eq!((resumed.from_seq, resumed.to_seq), (2, 4));
+    assert_ne!(resumed.lease_owner, interrupted.lease_owner);
+    assert!(reopened.validate_memory_job(&interrupted).is_err());
+    assert_eq!(
+        reopened.memory_budget(&day).unwrap().input_reserved,
+        reserved.input_reserved
+    );
+    let empty = phase3_commit_empty(&reopened, &resumed);
+    assert_eq!(empty.diagnostics.unwrap().parsed_proposals, 0);
+    let jobs = reopened.memory_settings("a").unwrap().jobs;
+    assert_eq!(jobs.len(), 2);
+    assert!(jobs.iter().all(|job| job.status == "succeeded"));
+    assert_eq!(
+        count(&f.sql, "memory_items"),
+        completed.memory_ids.len() as i64
+    );
+}
+
+#[test]
+fn phase3_concurrent_live_enqueue_and_claim_share_one_window() {
+    let f = Fixture::new();
+    f.enable();
+    f.turn(1, "合成事实", "complete");
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let results = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|n| {
+                let barrier = barrier.clone();
+                let path = &f.path;
+                scope.spawn(move || {
+                    let db = Db::open(path).unwrap();
+                    let unix = chrono::Utc::now().timestamp();
+                    barrier.wait();
+                    db.enqueue_memory_jobs(unix).unwrap();
+                    db.claim_memory_job(&format!("worker-{n}"), unix).unwrap()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(results.len(), 1);
+    assert_eq!(f.count("memory_jobs"), 1);
+    phase3_commit_empty(&f.db, &results[0]);
+    f.db.enqueue_memory_jobs(chrono::Utc::now().timestamp())
+        .unwrap();
+    assert_eq!(f.count("memory_jobs"), 1);
+}
+
+#[test]
+fn phase3_identical_episode_text_keeps_independent_occurrences() {
+    let f = Fixture::new();
+    f.enable();
+    let text = "我们一起完成了布景彩排";
+    f.turn(1, text, "complete");
+    f.turn(2, text, "complete");
+    let first = f.claim();
+    let episode = |input: &ExecutionInput, key: &str| {
+        let mut change = proposal(input, text).changes.remove(0);
+        change.draft.kind = MemoryKind::Episode;
+        change.draft.sources = vec![SourceInput::Message {
+            message_id: key.into(),
+            support: SupportKind::Full,
+        }];
+        change.evidence_quote = Some(text.into());
+        change.reason = ChangeReason::MeaningfulEpisode;
+        change
+    };
+    let receipt = f.db.commit_memory_job(&first, UpdatePolicy::validate(&first, MemoryProposal {
+        protocol_version: MEMORY_PROTOCOL_VERSION, job_id: first.job_id.clone(),
+        changes: vec![episode(&first, "u1"), episode(&first, "u2")],
+    }).unwrap()).unwrap();
+    assert_eq!(receipt.memory_ids.len(), 2);
+    assert_ne!(receipt.memory_ids[0], receipt.memory_ids[1]);
+
+    f.turn(3, text, "complete");
+    let next = f.claim();
+    let next_receipt = f.db.commit_memory_job(&next, UpdatePolicy::validate(&next, MemoryProposal {
+        protocol_version: MEMORY_PROTOCOL_VERSION, job_id: next.job_id.clone(),
+        changes: vec![episode(&next, "u3")],
+    }).unwrap()).unwrap();
+    assert!(!receipt.memory_ids.contains(&next_receipt.memory_ids[0]));
+    assert_eq!(f.count("memory_items"), 3);
+    let store = f.db.memory_store();
+    let scope = store.scope("a").unwrap();
+    assert_eq!(MemoryRetriever::search(&store, &scope, text, 5).unwrap().items.len(), 3);
+}
+
+#[test]
+fn phase3_backfill_reserves_capacity_for_live_until_evening() {
+    use chrono::{Local, TimeZone};
+    let f = Fixture::new();
+    f.turn(0, "合成旧史", "complete");
+    f.enable();
+    f.db.authorize_memory_backfill("a", "c", 0, 2).unwrap();
+    f.turn(1, "合成新来源", "complete");
+
+    let day = Local::now().date_naive().succ_opt().unwrap();
+    let unix = Local.from_local_datetime(&day.and_hms_opt(10, 0, 0).unwrap()).earliest().unwrap().timestamp();
+    f.sql.execute("INSERT INTO memory_daily_budget(budget_day,attempts) VALUES(?,10)", [day.to_string()]).unwrap();
+    f.db.enqueue_memory_jobs(unix).unwrap();
+    let live = f.db.claim_memory_job("morning", unix).unwrap().unwrap();
+    assert_eq!((live.from_seq, live.to_seq), (2, 4));
+    phase3_commit_empty(&f.db, &live);
+    assert!(f.db.claim_memory_job("morning", unix).unwrap().is_none());
+    let backfill = f.db.memory_settings("a").unwrap().jobs.into_iter().find(|j| j.lane == "backfill").unwrap();
+    assert_eq!(backfill.error_code.as_deref(), Some("backfill_reserve"));
+    let evening = Local.from_local_datetime(&day.and_hms_opt(20, 0, 0).unwrap()).earliest().unwrap().timestamp();
+    assert_eq!(backfill.next_run, evening);
+    let resumed = f.db.claim_memory_job("evening", evening).unwrap().unwrap();
+    assert_eq!(resumed.job_id, backfill.job_id);
+}
+
+#[test]
+fn phase3_eligible_backfill_of_an_unserved_bot_is_not_starved_by_live_work() {
+    let f = Fixture::new();
+    f.enable();
+    f.turn(0, "合成旧史", "complete");
+    f.sql.execute("UPDATE messages SET conversation_id='b-c' WHERE turn_id='t0'", []).unwrap();
+    f.db.configure_memory("b", Some(&f.model), true).unwrap();
+    f.db.authorize_memory_backfill("b", "b-c", 0, 2).unwrap();
+    f.turn(1, "合成新来源", "complete");
+    let first = f.claim();
+    assert_eq!(first.bot_id, "a");
+    phase3_commit_empty(&f.db, &first);
+    f.turn(2, "持续进入的新来源", "complete");
+    let second = f.claim();
+    assert_eq!(second.bot_id, "b");
+    assert_eq!(second.conversation_id, "b-c");
 }

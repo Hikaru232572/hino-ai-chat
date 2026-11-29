@@ -202,6 +202,10 @@ impl MemoryRetriever {
                 text.split_whitespace().collect::<String>(),
                 item.occurred_start.clone(),
                 item.occurred_end.clone(),
+                (item.kind == MemoryKind::Episode).then(|| {
+                    sources.iter().filter(|source| source.support != SupportKind::Context)
+                        .map(|source| source.source_ref.as_str()).collect::<Vec<_>>()
+                }),
             );
             if !seen.insert(format!("{duplicate:?}")) {
                 continue;

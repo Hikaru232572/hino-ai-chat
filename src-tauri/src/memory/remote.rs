@@ -111,6 +111,7 @@ pub struct RemoteChatAuthorization {
 }
 
 pub(crate) struct OrganizerPermit {
+    pub(crate) route_digest: String,
     pub(crate) grant: MemoryRemoteGrant,
     pub(crate) authorized_from: i64,
 }
@@ -444,6 +445,7 @@ impl Db {
             return Err(CONSENT_REQUIRED.into());
         }
         Ok(OrganizerPermit {
+            route_digest: route.digest,
             grant,
             authorized_from: from,
         })

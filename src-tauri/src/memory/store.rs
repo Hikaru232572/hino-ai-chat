@@ -31,6 +31,18 @@ pub(crate) fn fingerprint(d: &MemoryDraft) -> Result<String> {
         &d.valid_to,
     ))?))
 }
+pub(super) fn episode_evidence_ids(draft: &MemoryDraft) -> Option<Vec<&str>> {
+    (draft.kind == MemoryKind::Episode).then(|| {
+        let mut ids = draft.sources.iter().filter_map(|source| {
+            let SourceInput::Message { message_id, support } = source;
+            (*support != SupportKind::Context).then_some(message_id.as_str())
+        }).collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    })
+}
+
 pub(crate) fn valid_id(v: &str) -> Result<()> {
     if v.is_empty() || v.len() > 1024 || v.chars().any(char::is_control) {
         Err(MemoryError::InvalidInput)
@@ -351,6 +363,24 @@ impl<'a> MemoryStore<'a> {
     ) -> Result<String> {
         self.insert_with_restore(scope, d, manual, operation, false, recorded_at)
     }
+    pub(super) fn automatic_duplicate(
+        &self,
+        scope: &BotScope,
+        draft: &MemoryDraft,
+        include_pending: bool,
+    ) -> Result<Option<String>> {
+        let episode = episode_evidence_ids(draft).map(|ids| encode(&ids)).transpose()?;
+        Ok(self.conn.query_row(
+            "SELECT m.id FROM memory_items m WHERE m.bot_id=?1 AND m.content_fingerprint=?2
+             AND (m.status='active' OR (?3 AND m.status='pending'))
+             AND (?4 IS NULL OR EXISTS(
+                SELECT 1 FROM memory_sources s JOIN json_each(?4) ids ON ids.value=s.source_ref
+                WHERE s.bot_id=m.bot_id AND s.memory_id=m.id AND s.support_kind<>'context'))
+             ORDER BY m.row_id LIMIT 1",
+            params![scope.id(), fingerprint(draft)?, include_pending, episode], |r| r.get(0),
+        ).optional()?)
+    }
+
     pub(crate) fn insert_with_restore(
         &self,
         scope: &BotScope,
@@ -362,7 +392,17 @@ impl<'a> MemoryStore<'a> {
     ) -> Result<String> {
         self.check_draft_with_restore(scope, d, manual, restored)?;
         let fp = fingerprint(d)?;
-        if self.conn.query_row("SELECT EXISTS(SELECT 1 FROM memory_items WHERE bot_id=? AND content_fingerprint=? AND status='active')",params![scope.id(),fp],|r|r.get::<_,bool>(0))? {return Err(MemoryError::Conflict);}
+        let duplicate = if manual {
+            self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM memory_items WHERE bot_id=? AND content_fingerprint=? AND status='active')",
+                params![scope.id(),fp], |r| r.get::<_,bool>(0),
+            )?
+        } else {
+            self.automatic_duplicate(scope, d, false)?.is_some()
+        };
+        if duplicate {
+            return Err(MemoryError::Conflict);
+        }
         self.conn.execute(
             "UPDATE bot_memory_state SET data_revision=data_revision+1 WHERE bot_id=?",
             [scope.id()],

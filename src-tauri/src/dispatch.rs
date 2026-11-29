@@ -152,17 +152,27 @@ impl RequestDispatcher {
         F: FnOnce(String, CancellationToken) -> Fut,
         Fut: Future<Output = Result<reqwest::Client, String>>,
     {
-        use crate::memory::{memory_budget_day, remote::{CONSENT_REQUIRED, PROTECTED_PAYLOAD}, ExecutionError as E};
+        use crate::memory::{
+            memory_budget_day, next_memory_budget_day,
+            remote::{CONSENT_REQUIRED, PROTECTED_PAYLOAD}, ExecutionError as E,
+        };
+        let admission_error = |reason: &str| match reason {
+            CONSENT_REQUIRED => E::ConsentRequired,
+            PROTECTED_PAYLOAD => E::ProtectedPayload,
+            "daily_budget" => E::DailyBudget,
+            "backfill_reserve" => E::BackfillReserve,
+            "route_backoff" => E::RouteBackoff,
+            _ => E::Stale,
+        };
         let (permit, disclosed) = state.with_db(|db| {
             db.validate_memory_job(input)?;
             let permit = db.organizer_permit(input, endpoint)?;
             let disclosed = db.organizer_disclosure(input, &permit)?;
+            if let Some((reason, _)) = db.memory_attempt_wait(&permit, &disclosed, chrono::Utc::now().timestamp())? {
+                return Err(reason.code().into());
+            }
             Ok((permit, disclosed))
-        }).map_err(|e| match e.as_str() {
-            CONSENT_REQUIRED => E::ConsentRequired,
-            PROTECTED_PAYLOAD => E::ProtectedPayload,
-            _ => E::Stale,
-        })?;
+        }).map_err(|e| admission_error(&e))?;
         let verify = |db: &crate::db::Db| {
             db.validate_memory_job(input)?;
             if db.organizer_permit(input, endpoint)?.grant != permit.grant {
@@ -231,11 +241,27 @@ impl RequestDispatcher {
             let mut response=match response {
                 Ok(Ok(r))=>r,
                 _ if cancel.is_cancelled()=>return Err(E::Cancelled),
-                Ok(Err(ref s)) if s=="daily_budget"=>return Err(E::Quota),
-                Ok(Err(ref s)) if s==CONSENT_REQUIRED=>return Err(E::ConsentRequired),
+                Ok(Err(ref s)) if matches!(s.as_str(), CONSENT_REQUIRED | PROTECTED_PAYLOAD
+                    | "daily_budget" | "backfill_reserve" | "route_backoff") => return Err(admission_error(s)),
                 _=>return Err(E::Network),
             };
             let status=response.status().as_u16();
+            let mut rate_limit = E::RateLimitUnknown;
+            if status == 429 {
+                let unix = chrono::Utc::now().timestamp();
+                let until = response.headers().get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| {
+                        v.parse::<u32>().ok().map(|delay| unix.saturating_add(i64::from(delay)))
+                            .or_else(|| chrono::DateTime::parse_from_rfc2822(v).ok().map(|t| t.timestamp()))
+                    }).map(|until| until.max(unix.saturating_add(60)));
+                let resume = until.unwrap_or_else(|| next_memory_budget_day(unix));
+                state.with_db(|db| db.record_memory_rate_limit(&permit.route_digest, resume))
+                    .map_err(|_| E::Stale)?;
+                if let Some(until) = until {
+                    rate_limit = E::RateLimitedUntil(until);
+                }
+            }
             if let Some(a)=&attempt {
                 let ack = response.headers().get("x-request-id").map(|value| value.as_bytes());
                 state.with_db(|db| {
@@ -255,7 +281,7 @@ impl RequestDispatcher {
                 return Err(match (status,code.as_deref()) {
                     (_,Some("insufficient_quota"|"quota_exceeded"))| (402,_)=>E::Quota,
                     (401|403,_)=>E::Auth,(404,_)|(_,Some("model_not_found"|"invalid_model"))=>E::Model,
-                    (429,_)=>E::RateLimitUnknown,(500..=599,_)=>E::Server,_=>E::Capability,
+                    (429,_)=>rate_limit,(500..=599,_)=>E::Server,_=>E::Capability,
                 })
             }
             let value:serde_json::Value=serde_json::from_slice(&bytes).map_err(|_|E::InvalidProposal)?;
@@ -269,12 +295,15 @@ impl RequestDispatcher {
             // Usage is collected before the stop check so a rejected but billable
             // response still records whatever the provider reported.
             let partial=(value.pointer("/usage/prompt_tokens").and_then(|v|v.as_i64()),value.pointer("/usage/completion_tokens").and_then(|v|v.as_i64()));
-            let usage=if partial.0.is_some()||partial.1.is_some(){Some(partial)}else{None};
+            if let Some(a) = &attempt {
+                state.with_db(|db| db.finish_memory_attempt(a, "response_received", Some(partial), Some(status)))
+                    .map_err(|_| E::Stale)?;
+            }
             if finish_reason!=Some("stop") {
                 if let Some(a)=&attempt {
                     // Only closed metadata is stored; the body and message content are dropped.
                     let _=state.with_db(|db|db.record_memory_response_diagnostics(input,a,finish_reason,finish_reason_state));
-                    state.with_db(|db|db.finish_memory_attempt(a,"truncated",usage,Some(status))).map_err(|_|E::Stale)?;
+                    state.with_db(|db|db.finish_memory_attempt(a,"truncated",None,Some(status))).map_err(|_|E::Stale)?;
                 }
                 return Err(E::Truncated)
             }
@@ -290,7 +319,7 @@ impl RequestDispatcher {
             }) {
                 return Err(E::InvalidProposal);
             }
-            if let Some(a)=&attempt {state.with_db(|db|db.finish_memory_attempt(a,"success",usage,Some(status))).map_err(|_|E::Stale)?;}
+            if let Some(a)=&attempt {state.with_db(|db|db.finish_memory_attempt(a,"success",None,Some(status))).map_err(|_|E::Stale)?;}
             state.with_db(verify).map_err(|e| if e == CONSENT_REQUIRED { E::ConsentRequired } else { E::Stale })?;
             Ok(proposal)
         }.await;
