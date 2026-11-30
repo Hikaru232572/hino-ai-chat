@@ -29,12 +29,19 @@ CREATE INDEX memory_support_by_source ON memory_support_members(bot_id,memory_id
 INSERT INTO memory_support_groups(bot_id,memory_id,group_id,required_count)
  SELECT bot_id,memory_id,'full:'||source_ref,1 FROM memory_sources WHERE support_kind='full'
  UNION ALL
- SELECT bot_id,memory_id,'partial:legacy',count(*) FROM memory_sources
-   WHERE support_kind='partial' GROUP BY bot_id,memory_id;
+ -- A legacy full source qualifies by itself when usable, and blocks the
+ -- partial fallback when withdrawn. Only all-partial support needs a cohort.
+ SELECT partial.bot_id,partial.memory_id,'partial:legacy',count(*) FROM memory_sources partial
+   WHERE partial.support_kind='partial' AND NOT EXISTS (
+     SELECT 1 FROM memory_sources whole
+     WHERE whole.bot_id=partial.bot_id AND whole.memory_id=partial.memory_id AND whole.support_kind='full'
+   ) GROUP BY partial.bot_id,partial.memory_id;
 INSERT INTO memory_support_members(bot_id,memory_id,group_id,source_ref)
- SELECT bot_id,memory_id,
-   CASE support_kind WHEN 'full' THEN 'full:'||source_ref ELSE 'partial:legacy' END,
-   source_ref FROM memory_sources WHERE support_kind IN ('full','partial');
+ SELECT bot_id,memory_id,'full:'||source_ref,source_ref FROM memory_sources WHERE support_kind='full'
+ UNION ALL
+ SELECT s.bot_id,s.memory_id,g.group_id,s.source_ref FROM memory_sources s
+   JOIN memory_support_groups g USING(bot_id,memory_id)
+   WHERE s.support_kind='partial' AND g.group_id='partial:legacy';
 
 CREATE TRIGGER memory_support_full_insert AFTER INSERT ON memory_sources
  WHEN NEW.support_kind='full'

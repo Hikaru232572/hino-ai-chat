@@ -1,4 +1,5 @@
 use hino_chat_core::db::Db;
+use hino_chat_core::memory::{MemoryRetriever, UserMutation};
 use rusqlite::{Connection, OpenFlags};
 use std::path::{Path, PathBuf};
 
@@ -138,10 +139,8 @@ fn failed_migration_rolls_back_and_future_version_is_untouched() {
     );
 }
 
-#[test]
-fn v18_upgrade_preserves_legacy_jobs_and_ranges_without_creating_remote_grants() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = legacy(dir.path());
+fn legacy_v16(root: &Path) -> PathBuf {
+    let path = legacy(root);
     let old = Connection::open(&path).unwrap();
     old.pragma_update(None, "foreign_keys", true).unwrap();
     for migration in [
@@ -160,6 +159,56 @@ fn v18_upgrade_preserves_legacy_jobs_and_ranges_without_creating_remote_grants()
         include_str!("../migrations/014_agent_config_root.sql"),
         include_str!("../migrations/015_agent_models.sql"),
         include_str!("../migrations/016_magpie_gateway.sql"),
+    ] {
+        old.execute_batch(migration).unwrap();
+    }
+    old.pragma_update(None, "user_version", 16).unwrap();
+    path
+}
+
+#[test]
+fn v16_upgrade_does_not_turn_legacy_partial_support_into_a_fallback_after_withdrawal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = legacy_v16(dir.path());
+    let old = Connection::open(&path).unwrap();
+    old.execute_batch(
+        "UPDATE messages SET content='银杉茶选用大叶',created_at='2025-02-18T08:00:00Z' WHERE id='u';
+         INSERT INTO messages(id,conversation_id,turn_id,role,content,status,model_label,created_at)
+         VALUES('partial','c','t2','user','银杉茶的茶叶','complete','旧模型','2025-02-18T08:01:00Z');
+         INSERT INTO memory_items(id,bot_id,kind,content,epistemic,content_fingerprint,created_at,updated_at,created_revision,origin,algorithm_version)
+         VALUES('mixed','hino','fact','银杉茶选用大叶','asserted','mixed-fingerprint','now','now',1,'automatic','legacy'),
+               ('partial-only','hino','fact','银杉茶有茶叶','asserted','partial-fingerprint','now','now',1,'automatic','legacy');
+         INSERT INTO memory_sources(bot_id,memory_id,source_kind,source_ref,live_message_id,conversation_ref,source_time,support_kind)
+         VALUES('hino','mixed','message','u','u','c','2025-02-18T08:00:00Z','full'),
+               ('hino','mixed','message','partial','partial','c','2025-02-18T08:01:00Z','partial'),
+               ('hino','partial-only','message','partial','partial','c','2025-02-18T08:01:00Z','partial');",
+    ).unwrap();
+    drop(old);
+
+    let db = Db::open(&path).unwrap();
+    let store = db.memory_store();
+    let scope = store.scope("hino").unwrap();
+    let recall = || MemoryRetriever::search(&store, &scope, "银杉茶", 10).unwrap();
+    let before = recall();
+    assert!(before.items.iter().any(|hit| hit.memory.id == "mixed"));
+    assert!(before.items.iter().any(|hit| hit.memory.id == "partial-only"));
+
+    store.apply_user_mutation(&scope, UserMutation::RemoveSource {
+        operation_id: "withdraw-full-source".into(),
+        message_id: "u".into(),
+    }).unwrap();
+    let after = recall();
+    assert!(!after.items.iter().any(|hit| hit.memory.id == "mixed"));
+    assert!(after.items.iter().any(|hit| hit.memory.id == "partial-only"));
+}
+
+#[test]
+fn v18_upgrade_preserves_legacy_jobs_and_ranges_without_creating_remote_grants() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = legacy_v16(dir.path());
+    let old = Connection::open(&path).unwrap();
+    old.pragma_update(None, "foreign_keys", true).unwrap();
+    for migration in [
         include_str!("../migrations/017_memory_evidence.sql"),
         include_str!("../migrations/018_memory_revisions.sql"),
     ] {
