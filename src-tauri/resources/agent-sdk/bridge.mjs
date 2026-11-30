@@ -216,6 +216,8 @@ async function runTurn() {
       model: config.model,
       ...reasoningOptions(),
       resume: config.resume ?? undefined,
+      sessionId: config.sessionId ?? undefined,
+      persistSession: config.persistSession ?? true,
       permissionMode: config.permissionMode,
       includePartialMessages: true,
       systemPrompt: {

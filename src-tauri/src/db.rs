@@ -22,7 +22,7 @@ impl Db {
         conn.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(err)?;
         crate::migrations::upgrade(&conn, path)?;
-        conn.execute_batch("PRAGMA journal_mode=WAL;")
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA secure_delete=ON;")
             .map_err(err)?;
         conn.execute("UPDATE messages SET status='interrupted',error='上次生成意外中断' WHERE status='streaming'",[]).map_err(err)?;
         Ok(Self { conn })

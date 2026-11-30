@@ -2,6 +2,7 @@ use super::{
     store::MemoryStore,
     store::{decode, digest, encode, fingerprint, label, valid_id},
     types::*,
+    RevisionReason,
 };
 use crate::models::now;
 use rusqlite::{params, OptionalExtension};
@@ -12,8 +13,31 @@ pub(crate) struct Restrictions {
     pub memories: HashSet<String>,
     pub direct_memories: HashSet<String>,
     pub messages: HashSet<String>,
+    pub cognition_echoes: HashSet<String>,
     pub fingerprints: HashSet<String>,
     pub holds: Vec<String>,
+}
+impl Restrictions {
+    pub(crate) fn contains_protected_text(&self, text: &str) -> Result<bool> {
+        for value in self.fingerprints.iter().filter_map(|fp| fp.strip_prefix("text-bytes:")) {
+            let (length, hash) = value.split_once(':').ok_or(MemoryError::Database)?;
+            let length = length.parse::<usize>().map_err(|_| MemoryError::Database)?;
+            if text.char_indices().any(|(start, _)| {
+                text.get(start..start.saturating_add(length))
+                    .is_some_and(|span| digest(span) == hash)
+            }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn protects_topic(&self, item: &MemoryItem) -> Result<bool> {
+        match &item.topic_key {
+            Some(topic) => self.contains_protected_text(topic),
+            None => Ok(false),
+        }
+    }
 }
 struct RuleInput<'a> {
     kind: &'a str,
@@ -25,19 +49,7 @@ struct RuleInput<'a> {
 impl MemoryStore<'_> {
     /// Exact known text only; this is not a semantic topic detector.
     pub fn matches_restricted_text(&self, scope: &BotScope, text: &str) -> Result<bool> {
-        for fp in self.restrictions(scope)?.fingerprints {
-            if let Some(v) = fp.strip_prefix("text-bytes:") {
-                let (length, hash) = v.split_once(':').ok_or(MemoryError::Database)?;
-                let length = length.parse::<usize>().map_err(|_| MemoryError::Database)?;
-                if text.char_indices().any(|(start, _)| {
-                    text.get(start..start.saturating_add(length))
-                        .is_some_and(|s| digest(s) == hash)
-                }) {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
+        self.restrictions(scope)?.contains_protected_text(text)
     }
     /// Automatic correction retires known false evidence without erasing raw text
     /// or claiming a user-confirmed mutation. Called only inside job transaction.
@@ -70,7 +82,7 @@ impl MemoryStore<'_> {
         Ok(())
     }
     pub(crate) fn sanitize_unusable_sources(&self, scope: &BotScope) -> Result<usize> {
-        let blocked=self.conn.execute("UPDATE memory_sources SET state='blocked' WHERE bot_id=? AND state<>'blocked' AND live_message_id IN (SELECT message_id FROM message_ai_state WHERE bot_id=? AND (ai_allowed=0 OR evidence_allowed=0 OR privacy_cancelled=1))",params![scope.id(),scope.id()])?;
+        let blocked = self.block_unusable_message_sources(scope)?;
         Ok(blocked + self.sanitize(scope)?.len())
     }
     /// Old assistant turns have no provenance. Block only an affected conversation
@@ -130,6 +142,21 @@ impl MemoryStore<'_> {
     pub(crate) fn restrictions(&self, scope: &BotScope) -> Result<Restrictions> {
         self.collect_restrictions(scope, false)
     }
+    pub(crate) fn prune_committed_version_history(&self, scope: &BotScope) -> Result<()> {
+        let restrictions = self.collect_restrictions(scope, true)?;
+        self.prune_version_history(scope, &restrictions)?;
+        self.prune_remote_delivery_sources(scope, &restrictions)
+    }
+
+    fn prune_remote_delivery_sources(&self, scope: &BotScope, restrictions: &Restrictions) -> Result<()> {
+        let mut delete = self.conn.prepare("DELETE FROM memory_remote_delivery_sources WHERE bot_id=?1 AND source_kind=?2 AND source_ref=?3")?;
+        for (kind, refs) in [("message", &restrictions.messages), ("memory", &restrictions.memories)] {
+            for source in refs {
+                delete.execute(params![scope.id(), kind, source])?;
+            }
+        }
+        Ok(())
+    }
     fn collect_restrictions(&self, scope: &BotScope, committed_only: bool) -> Result<Restrictions> {
         self.versions(scope)?;
         let mut out = Restrictions::default();
@@ -183,6 +210,7 @@ impl MemoryStore<'_> {
                 }
             }
         }
+        self.restrict_cognition_dependencies(scope, &mut out, !committed_only)?;
         loop {
             let previous = (out.messages.len(), out.memories.len());
             for mid in out.messages.clone() {
@@ -194,7 +222,7 @@ impl MemoryStore<'_> {
                 for id in st.query_map(params![scope.id(), mid], |r| r.get::<_, String>(0))? {
                     let id = id?;
                     let item = self.inspect(scope, &id)?;
-                    if !self.memory_allowed(scope, &item, &out)? {
+                    if self.qualified_evidence(scope, &item, &out)?.groups.is_empty() {
                         out.memories.insert(id);
                     }
                 }
@@ -361,6 +389,9 @@ impl MemoryStore<'_> {
         Ok(())
     }
     fn sanitize(&self, scope: &BotScope) -> Result<Vec<String>> {
+        self.sanitize_at(scope, self.next_memory_time()?)
+    }
+    fn sanitize_at(&self, scope: &BotScope, recorded_at: i64) -> Result<Vec<String>> {
         // A permanent mutation must never materialize another operation's provisional hold.
         let committed = self.collect_restrictions(scope, true)?;
         let r = &committed;
@@ -398,15 +429,26 @@ impl MemoryStore<'_> {
                     } else {
                         MemoryStatus::Pending
                     };
-            if is_affected && !already_cleared && !self.memory_allowed(scope, &item, r)? {
+            if is_affected && !already_cleared && self.qualified_evidence(scope, &item, r)?.groups.is_empty() {
                 self.conn.execute("UPDATE memory_items SET content='',topic_key=NULL,status=?,revision=revision+1,updated_at=? WHERE bot_id=? AND id=?",params![if r.direct_memories.contains(&id){"forgotten"}else{"pending"},now(),scope.id(),id])?;
+                self.advance_version(scope, &id, recorded_at, RevisionReason::Revoked, None)?;
                 self.conn.execute(
                     "DELETE FROM search_documents WHERE bot_id=? AND kind='memory' AND source_id=?",
                     params![scope.id(), id],
                 )?;
                 affected.push(id);
+            } else if r.protects_topic(&item)? {
+                self.conn.execute(
+                    "UPDATE memory_items SET topic_key=NULL,revision=revision+1,updated_at=? WHERE bot_id=? AND id=?",
+                    params![now(),scope.id(),id],
+                )?;
+                self.advance_version(scope, &id, recorded_at, RevisionReason::Revoked, None)?;
+                affected.push(id);
             }
         }
+        self.prune_version_history(scope, r)?;
+        self.prune_remote_delivery_sources(scope, r)?;
+        self.reconsider_cognition(scope, r, recorded_at)?;
         Ok(affected)
     }
     pub fn apply_user_mutation(
@@ -433,10 +475,11 @@ impl MemoryStore<'_> {
             tx.commit()?;
             return Ok(receipt);
         }
+        let recorded_at = self.next_memory_time()?;
         let receipt = match command {
             UserMutation::Restore { mut draft, .. } => {
                 draft.sources.clear();
-                let mid = self.insert_with_restore(scope, &draft, true, Some(&op), true)?;
+                let mid = self.insert_with_restore(scope, &draft, true, Some(&op), true, recorded_at)?;
                 self.conn.execute("INSERT INTO memory_restore_grants(bot_id,memory_id,operation_id) SELECT ?,?,operation_id FROM memory_controls WHERE bot_id=? AND operation_id=? AND intent='remember'",params![scope.id(),mid,scope.id(),op])?;
                 if self.conn.changes() != 1 {
                     return Err(MemoryError::InvalidInput);
@@ -483,8 +526,9 @@ impl MemoryStore<'_> {
                     },
                 )?;
                 self.invalidate(scope)?;
-                let mut affected = self.sanitize(scope)?;
-                let mid = self.insert(scope, &draft, true, Some(&op))?;
+                let mut affected = self.sanitize_at(scope, recorded_at)?;
+                let mid = self.insert(scope, &draft, true, Some(&op), recorded_at)?;
+                self.advance_version(scope, &mid, recorded_at, RevisionReason::Corrected, None)?;
                 affected.insert(0, mid);
                 self.receipt(scope, &op, PrivacyStatus::Applied, affected)?
             }
@@ -499,11 +543,13 @@ impl MemoryStore<'_> {
                     return Err(MemoryError::InvalidInput);
                 }
                 draft.sources.clear();
-                draft.topic_key = old.topic_key.clone().or_else(|| Some(old.content.clone()));
+                draft.topic_key = old.topic_key.clone().or(draft.topic_key);
                 if state_change {
+                    let prior = self.checkpoint_version(scope, &target.id)?;
                     let at = now();
                     draft.valid_from = Some(at.clone());
                     self.conn.execute("UPDATE memory_items SET status='superseded',valid_to=?,revision=revision+1,updated_at=? WHERE bot_id=? AND id=?",params![at,at,scope.id(),target.id])?;
+                    self.advance_version(scope, &target.id, recorded_at, RevisionReason::StateChange, Some(prior))?;
                     self.invalidate(scope)?;
                 } else {
                     let (targets, fps) = self.expand_targets(scope, &[target.clone().into()])?;
@@ -520,11 +566,13 @@ impl MemoryStore<'_> {
                         },
                     )?;
                     self.invalidate(scope)?;
-                    self.sanitize(scope)?;
+                    self.sanitize_at(scope, recorded_at)?;
                     self.conn.execute("UPDATE memory_items SET status='invalid',revision=revision+1,updated_at=? WHERE bot_id=? AND id=?",params![now(),scope.id(),target.id])?;
+                    self.advance_version(scope, &target.id, recorded_at, RevisionReason::Corrected, None)?;
                 }
-                let mid = self.insert(scope, &draft, true, Some(&op))?;
+                let mid = self.insert(scope, &draft, true, Some(&op), recorded_at)?;
                 self.conn.execute("UPDATE memory_items SET origin='confirmed',supersedes_id=? WHERE bot_id=? AND id=?",params![target.id,scope.id(),mid])?;
+                self.advance_version(scope, &mid, recorded_at, if state_change { RevisionReason::StateChange } else { RevisionReason::Corrected }, None)?;
                 if state_change {
                     self.write_rule(
                         scope,
@@ -545,7 +593,9 @@ impl MemoryStore<'_> {
                 self.check_draft(scope, &draft, true)?;
                 let prior:Option<String>=self.conn.query_row("SELECT id FROM memory_items WHERE bot_id=? AND content_fingerprint=? AND status='active'",params![scope.id(),fingerprint(&draft)?],|r|r.get(0)).optional()?;
                 let mid = if let Some(mid) = prior.filter(|_| confirm_existing) {
+                    let before = self.checkpoint_version(scope, &mid)?;
                     self.conn.execute("UPDATE memory_items SET manual_lock=1,origin='confirmed',revision=revision+1,updated_at=? WHERE bot_id=? AND id=?",params![now(),scope.id(),mid])?;
+                    self.advance_version(scope, &mid, recorded_at, RevisionReason::Confirmed, Some(before))?;
                     self.conn.execute(
                         "UPDATE bot_memory_state SET data_revision=data_revision+1 WHERE bot_id=?",
                         [scope.id()],
@@ -553,7 +603,7 @@ impl MemoryStore<'_> {
                     self.conn.execute("INSERT INTO memory_sources(bot_id,memory_id,source_kind,source_ref,source_time,support_kind) VALUES(?,?,'manual',?,?,'full')",params![scope.id(),mid,op,now()])?;
                     mid
                 } else {
-                    self.insert(scope, &draft, true, Some(&op))?
+                    self.insert(scope, &draft, true, Some(&op), recorded_at)?
                 };
                 self.write_rule(
                     scope,
@@ -611,8 +661,9 @@ impl MemoryStore<'_> {
                     },
                 )?;
                 self.invalidate(scope)?;
-                let mut affected = self.sanitize(scope)?;
+                let mut affected = self.sanitize_at(scope, recorded_at)?;
                 self.conn.execute("UPDATE memory_items SET content=?,content_fingerprint=?,topic_key=?,status='active',origin='manual',manual_lock=1,revision=revision+1,updated_at=? WHERE bot_id=? AND id=?",params![content.trim(),fingerprint(&d)?,item.topic_key,now(),scope.id(),target.id])?;
+                self.advance_version(scope, &target.id, recorded_at, RevisionReason::Corrected, None)?;
                 self.conn.execute(
                     "DELETE FROM memory_sources WHERE bot_id=? AND memory_id=?",
                     params![scope.id(), target.id],
@@ -637,7 +688,7 @@ impl MemoryStore<'_> {
                     },
                 )?;
                 self.invalidate(scope)?;
-                let mut ids = self.sanitize(scope)?;
+                let mut ids = self.sanitize_at(scope, recorded_at)?;
                 ids.retain(|v| v != &target.id);
                 ids.insert(0, target.id);
                 self.receipt(scope, &op, PrivacyStatus::Applied, ids)?
@@ -661,7 +712,7 @@ impl MemoryStore<'_> {
                     },
                 )?;
                 self.invalidate(scope)?;
-                let ids = self.sanitize(scope)?;
+                let ids = self.sanitize_at(scope, recorded_at)?;
                 self.receipt(scope, &op, PrivacyStatus::Applied, ids)?
             }
         };

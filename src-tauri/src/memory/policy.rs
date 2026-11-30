@@ -1,5 +1,5 @@
 //! Local structural/safety validation. Semantic fidelity still requires model evaluation.
-use super::{store::fingerprint, *};
+use super::{store::{episode_evidence_ids, fingerprint}, *};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
@@ -98,6 +98,7 @@ impl UpdatePolicy {
             d.algorithm_version = "update-v2".into();
             let mut user_evidence = false;
             let mut uncertain_source = false;
+            let mut unverified_scene_summary = false;
             for SourceInput::Message {
                 message_id,
                 support,
@@ -141,6 +142,15 @@ impl UpdatePolicy {
                         return Err(MemoryError::InvalidInput);
                     }
                     uncertain_source |= indicators.iter().any(|p| s.content.contains(p));
+                    if let Some(signal) = super::cognition_rules::parse(&s.content) {
+                        if signal.facet == super::cognition_rules::Facet::Goal {
+                            uncertain_source = true;
+                        } else {
+                            // The literal report remains eligible. An organizer
+                            // paraphrase cannot turn it into a personality trait.
+                            unverified_scene_summary |= d.content.trim() != s.content.trim();
+                        }
+                    }
                 }
             }
             if !user_evidence {
@@ -167,7 +177,9 @@ impl UpdatePolicy {
             diagnostics.time_fields_cleared += adjusted.cleared;
             diagnostics.time_fields_normalized += adjusted.normalized;
             let d = &c.draft;
-            if !seen.insert(fingerprint(d)?) {
+            let episode_sources = episode_evidence_ids(d)
+                .map(|ids| ids.into_iter().map(str::to_owned).collect::<Vec<_>>());
+            if !seen.insert((fingerprint(d)?, episode_sources)) {
                 *diagnostics
                     .filtered
                     .entry(PolicyFilterReason::DuplicateInProposal)
@@ -231,6 +243,7 @@ impl UpdatePolicy {
                 || (proposal.protocol_version == 1 && adjusted.cleared > 0)
                 || c.action == ChangeAction::Pending
                 || c.reason == ChangeReason::Uncertain
+                || unverified_scene_summary
                 || (uncertain_source && d.epistemic == Epistemic::Asserted)
                 || matches!(
                     d.epistemic,

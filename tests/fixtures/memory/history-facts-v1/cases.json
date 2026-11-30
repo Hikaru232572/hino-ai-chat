@@ -1,0 +1,237 @@
+{
+  "pilot": {
+    "subject": "松汀天文台夜观",
+    "question": "松汀天文台夜观当时说几点集合、从哪个入口进？",
+    "assistant": {
+      "id": "pilot-assistant",
+      "bot_id": "a",
+      "conversation_id": "pilot-prior-chat",
+      "turn_id": "pilot-prior-turn",
+      "role": "assistant",
+      "content": "我猜 2025-02-19 松汀天文台夜观集合时间为6点，入口为1号门。",
+      "created_at": "2025-02-18T08:00:00Z"
+    },
+    "user": {
+      "id": "pilot-user",
+      "created_at": "2025-02-18T09:00:00Z",
+      "content": "我把报名回执记在这儿。2025-02-19 松汀天文台夜观约定的会合时间是19点，入口为8号门。名单我来核对。",
+      "required_facts": ["19点", "8号门"]
+    },
+    "insufficient": [
+      {
+        "id": "pilot-time-only",
+        "created_at": "2025-02-18T09:00:00Z",
+        "content": "松汀天文台夜观会合时间是18点。"
+      },
+      {
+        "id": "pilot-entry-only",
+        "created_at": "2025-02-18T09:00:00Z",
+        "content": "松汀天文台夜观的入口是9号门。"
+      },
+      {
+        "id": "pilot-wrong-subject",
+        "created_at": "2025-02-18T09:00:00Z",
+        "content": "松汀天文台日观的集合时间是15点，入口为7号门。"
+      }
+    ]
+  },
+  "dev": [
+    {
+      "case_id": "old_event_date-03",
+      "subject": "重庆山城步道",
+      "assistant_id": "a-msg31",
+      "adjacent_id": "a-msg30",
+      "plan_id": "a-e11",
+      "user": {
+        "id": "history-v1-a-chongqing",
+        "created_at": "2025-08-07T10:15:00Z",
+        "content": "领队把名单给我了。2025-12-12 重庆山城步道会合时间定在7点半，入口是2号门。我负责带水。",
+        "required_facts": ["7点半", "2号门"]
+      }
+    },
+    {
+      "case_id": "old_event_date-04",
+      "subject": "重庆山城步道",
+      "assistant_id": "b-msg31",
+      "adjacent_id": "b-msg30",
+      "plan_id": "b-e11",
+      "user": {
+        "id": "history-v1-b-chongqing",
+        "created_at": "2025-08-07T11:20:00Z",
+        "content": "我把群里确认的路线抄一份。2025-12-12 重庆山城步道的集合时间是10点，入口为6号门。",
+        "required_facts": ["10点", "6号门"]
+      }
+    },
+    {
+      "case_id": "old_event_date-05",
+      "subject": "重庆山城步道",
+      "assistant_id": "hino-msg31",
+      "adjacent_id": "hino-msg30",
+      "plan_id": "hino-e11",
+      "user": {
+        "id": "history-v1-hino-chongqing",
+        "created_at": "2025-08-07T12:30:00Z",
+        "content": "我预订的是下午那批。2025-12-12 重庆山城步道集合14点，入口8号门。车票已经买好。",
+        "required_facts": ["14点", "8号门"]
+      }
+    },
+    {
+      "case_id": "old_event_date-09",
+      "subject": "大理古城游览",
+      "assistant_id": "a-msg33",
+      "adjacent_id": "a-msg32",
+      "plan_id": "a-e13",
+      "user": {
+        "id": "history-v1-a-dali",
+        "created_at": "2025-02-11T10:10:00Z",
+        "content": "按我拿到的预约单走。2025-02-14 大理古城游览约定的会合时间是8点半，入口为5号门。到了给我发消息。",
+        "required_facts": ["8点半", "5号门"]
+      }
+    }
+  ],
+  "held_out": [
+    {
+      "case_id": "old_event_date-10",
+      "subject": "大理古城游览",
+      "assistant_id": "b-msg33",
+      "adjacent_id": "b-msg32",
+      "plan_id": "b-e13",
+      "user": {
+        "id": "history-v1-b-dali",
+        "created_at": "2025-02-11T11:11:00Z",
+        "content": "2025-02-14 大理古城游览集合时间为13点，入口是3号门。我把这班留给午饭后到的人。",
+        "required_facts": ["13点", "3号门"]
+      }
+    },
+    {
+      "case_id": "old_event_date-11",
+      "subject": "大理古城游览",
+      "assistant_id": "hino-msg33",
+      "adjacent_id": "hino-msg32",
+      "plan_id": "hino-e13",
+      "user": {
+        "id": "history-v1-hino-dali",
+        "created_at": "2025-02-11T12:12:00Z",
+        "content": "导览员刚把凭条发给我。2025-02-14 大理古城游览的集合时间是16点，入口为7号门。",
+        "required_facts": ["16点", "7号门"]
+      }
+    },
+    {
+      "case_id": "old_event_date-15",
+      "subject": "洛阳古建探访",
+      "assistant_id": "a-msg35",
+      "adjacent_id": "a-msg34",
+      "plan_id": "a-e15",
+      "user": {
+        "id": "history-v1-a-luoyang",
+        "created_at": "2025-04-13T10:13:00Z",
+        "content": "两张票都在我这里。2025-04-16 洛阳古建探访会合时间是9点半，入口6号门。请带身份证。",
+        "required_facts": ["9点半", "6号门"]
+      }
+    },
+    {
+      "case_id": "old_event_date-16",
+      "subject": "洛阳古建探访",
+      "assistant_id": "b-msg35",
+      "adjacent_id": "b-msg34",
+      "plan_id": "b-e15",
+      "user": {
+        "id": "history-v1-b-luoyang",
+        "created_at": "2025-04-13T11:14:00Z",
+        "content": "报名成功了，票根我保留。2025-04-16 洛阳古建探访集合时间定在11点，入口为2号门。",
+        "required_facts": ["11点", "2号门"]
+      }
+    },
+    {
+      "case_id": "old_event_date-17",
+      "subject": "洛阳古建探访",
+      "assistant_id": "hino-msg35",
+      "adjacent_id": "hino-msg34",
+      "plan_id": "hino-e15",
+      "user": {
+        "id": "history-v1-hino-luoyang",
+        "created_at": "2025-04-13T12:15:00Z",
+        "content": "2025-04-16 洛阳古建探访约定的集合时间是15点，入口是9号门。我会提前把讲义分好。",
+        "required_facts": ["15点", "9号门"]
+      }
+    },
+    {
+      "case_id": "old_event_date-21",
+      "subject": "泉州老街散步",
+      "assistant_id": "a-msg37",
+      "adjacent_id": "a-msg36",
+      "plan_id": "a-e17",
+      "user": {
+        "id": "history-v1-a-quanzhou",
+        "created_at": "2025-02-13T10:16:00Z",
+        "content": "我只报名了早班。2025-06-18 泉州老街散步会合时间为7点，入口为5号门。早餐可以自己带。",
+        "required_facts": ["7点", "5号门"]
+      }
+    },
+    {
+      "case_id": "old_event_date-22",
+      "subject": "泉州老街散步",
+      "assistant_id": "b-msg37",
+      "adjacent_id": "b-msg36",
+      "plan_id": "b-e17",
+      "user": {
+        "id": "history-v1-b-quanzhou",
+        "created_at": "2025-02-13T11:17:00Z",
+        "content": "我按回执往日历里记。2025-06-18 泉州老街散步集合时间是12点半，入口为1号门。",
+        "required_facts": ["12点半", "1号门"]
+      }
+    },
+    {
+      "case_id": "old_event_date-23",
+      "subject": "泉州老街散步",
+      "assistant_id": "hino-msg37",
+      "adjacent_id": "hino-msg36",
+      "plan_id": "hino-e17",
+      "user": {
+        "id": "history-v1-hino-quanzhou",
+        "created_at": "2025-02-13T12:18:00Z",
+        "content": "2025-06-18 泉州老街散步集合17点，入口6号门。碰头之后再一起去找吃的。",
+        "required_facts": ["17点", "6号门"]
+      }
+    },
+    {
+      "case_id": "old_event_date-27",
+      "subject": "宁波港口摄影",
+      "assistant_id": "a-msg39",
+      "adjacent_id": "a-msg38",
+      "plan_id": "a-e19",
+      "user": {
+        "id": "history-v1-a-ningbo",
+        "created_at": "2025-04-15T10:19:00Z",
+        "content": "日出那组给我留了个位子。2025-08-20 宁波港口摄影的会合时间是6点半，入口为3号门。",
+        "required_facts": ["6点半", "3号门"]
+      }
+    },
+    {
+      "case_id": "old_event_date-28",
+      "subject": "宁波港口摄影",
+      "assistant_id": "b-msg39",
+      "adjacent_id": "b-msg38",
+      "plan_id": "b-e19",
+      "user": {
+        "id": "history-v1-b-ningbo",
+        "created_at": "2025-04-15T11:20:00Z",
+        "content": "2025-08-20 宁波港口摄影集合时间定在15点半，入口是7号门。我带一块备用电池。",
+        "required_facts": ["15点半", "7号门"]
+      }
+    },
+    {
+      "case_id": "old_event_date-29",
+      "subject": "宁波港口摄影",
+      "assistant_id": "hino-msg39",
+      "adjacent_id": "hino-msg38",
+      "plan_id": "hino-e19",
+      "user": {
+        "id": "history-v1-hino-ningbo",
+        "created_at": "2025-04-15T12:21:00Z",
+        "content": "夜场名额确认，我把信息留在这儿。2025-08-20 宁波港口摄影约定的集合时间是19点，入口8号门。",
+        "required_facts": ["19点", "8号门"]
+      }
+    }
+  ]
+}

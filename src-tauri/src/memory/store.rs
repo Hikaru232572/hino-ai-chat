@@ -1,4 +1,4 @@
-use super::{privacy::Restrictions, types::*};
+use super::types::*;
 use crate::models::{id, now};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
@@ -31,6 +31,18 @@ pub(crate) fn fingerprint(d: &MemoryDraft) -> Result<String> {
         &d.valid_to,
     ))?))
 }
+pub(super) fn episode_evidence_ids(draft: &MemoryDraft) -> Option<Vec<&str>> {
+    (draft.kind == MemoryKind::Episode).then(|| {
+        let mut ids = draft.sources.iter().filter_map(|source| {
+            let SourceInput::Message { message_id, support } = source;
+            (*support != SupportKind::Context).then_some(message_id.as_str())
+        }).collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    })
+}
+
 pub(crate) fn valid_id(v: &str) -> Result<()> {
     if v.is_empty() || v.len() > 1024 || v.chars().any(char::is_control) {
         Err(MemoryError::InvalidInput)
@@ -221,67 +233,12 @@ impl<'a> MemoryStore<'a> {
             messages,
         })
     }
-    pub(crate) fn memory_allowed(
-        &self,
-        scope: &BotScope,
-        item: &MemoryItem,
-        r: &Restrictions,
-    ) -> Result<bool> {
-        if !matches!(item.status, MemoryStatus::Active | MemoryStatus::Superseded)
-            || r.memories.contains(&item.id)
-        {
-            return Ok(false);
-        }
-        let fp: String = self.conn.query_row(
-            "SELECT content_fingerprint FROM memory_items WHERE bot_id=? AND id=?",
-            params![scope.id(), item.id],
-            |row| row.get(0),
-        )?;
-        if r.fingerprints.contains(&fp) {
-            let grant:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM memory_restore_grants g JOIN memory_sources s ON s.bot_id=g.bot_id AND s.memory_id=g.memory_id AND s.source_kind='manual' AND s.source_ref=g.operation_id AND s.state='live' WHERE g.bot_id=? AND g.memory_id=?)",params![scope.id(),item.id],|r|r.get(0))?;
-            if !item.manual_lock || !grant {
-                return Ok(false);
-            }
-        }
-        let mut st=self.conn.prepare("SELECT source_ref,support_kind,state,live_message_id,source_kind FROM memory_sources WHERE bot_id=? AND memory_id=?")?;
-        let mut rows = st.query(params![scope.id(), item.id])?;
-        let mut full = false;
-        let mut support = false;
-        let mut tainted = false;
-        while let Some(row) = rows.next()? {
-            let reference: String = row.get(0)?;
-            let kind: String = row.get(1)?;
-            let state: String = row.get(2)?;
-            let live: Option<String> = row.get(3)?;
-            let source_kind: String = row.get(4)?;
-            let live_allowed = if source_kind == "message" {
-                match live.as_ref().map(|m| self.raw_message(scope, m)) {
-                    Some(Ok(_)) => true,
-                    None | Some(Err(MemoryError::Restricted)) => false,
-                    Some(Err(error)) => return Err(error),
-                }
-            } else {
-                true
-            };
-            let allowed = state != "blocked"
-                && (source_kind == "manual" || !r.messages.contains(&reference))
-                && live_allowed;
-            if allowed && kind != "context" {
-                support = true;
-                full |= kind == "full";
-            }
-            if !allowed && kind != "context" {
-                tainted = true;
-            }
-        }
-        Ok(full || (support && !tainted))
-    }
     pub(crate) fn check_draft(
         &self,
         scope: &BotScope,
         d: &MemoryDraft,
         manual: bool,
-    ) -> Result<Vec<(String, String)>> {
+    ) -> Result<Vec<(String, i64, String)>> {
         self.check_draft_with_restore(scope, d, manual, false)
     }
     fn check_draft_with_restore(
@@ -290,7 +247,7 @@ impl<'a> MemoryStore<'a> {
         d: &MemoryDraft,
         manual: bool,
         restored: bool,
-    ) -> Result<Vec<(String, String)>> {
+    ) -> Result<Vec<(String, i64, String)>> {
         if d.content.trim().is_empty()
             || d.content.len() > 32768
             || d.sources.len() > 64
@@ -357,17 +314,12 @@ impl<'a> MemoryStore<'a> {
             if !seen.insert(message_id) || restrictions.messages.contains(message_id) {
                 return Err(MemoryError::Restricted);
             }
-            let m = self.raw_message(scope, message_id)?;
-            let eligible:bool=self.conn.query_row("SELECT coalesce((SELECT evidence_allowed FROM message_ai_state WHERE message_id=?),1)",[message_id],|r|r.get(0))?;
-            if !eligible
-                || (d.kind == MemoryKind::Fact
-                    && m.role != "user"
-                    && *support != SupportKind::Context)
-            {
+            let m = self.evidence_message(scope, message_id)?;
+            if d.kind == MemoryKind::Fact && m.role != "user" && *support != SupportKind::Context {
                 return Err(MemoryError::Restricted);
             }
             evidence |= *support != SupportKind::Context;
-            digests.push((m.id, digest(&m.content)));
+            digests.push((m.id, m.revision, digest(&m.content)));
         }
         if !manual && !evidence {
             return Err(MemoryError::InvalidInput);
@@ -394,7 +346,8 @@ impl<'a> MemoryStore<'a> {
         if self.check_draft(&plan.scope, &plan.draft, false)? != plan.source_digests {
             return Err(MemoryError::Conflict);
         }
-        let mid = self.insert(&plan.scope, &plan.draft, false, None)?;
+        let recorded_at = self.next_memory_time()?;
+        let mid = self.insert(&plan.scope, &plan.draft, false, None, recorded_at)?;
         let memory = self.inspect(&plan.scope, &mid)?;
         let versions = self.versions(&plan.scope)?;
         tx.commit()?;
@@ -406,9 +359,28 @@ impl<'a> MemoryStore<'a> {
         d: &MemoryDraft,
         manual: bool,
         operation: Option<&str>,
+        recorded_at: i64,
     ) -> Result<String> {
-        self.insert_with_restore(scope, d, manual, operation, false)
+        self.insert_with_restore(scope, d, manual, operation, false, recorded_at)
     }
+    pub(super) fn automatic_duplicate(
+        &self,
+        scope: &BotScope,
+        draft: &MemoryDraft,
+        include_pending: bool,
+    ) -> Result<Option<String>> {
+        let episode = episode_evidence_ids(draft).map(|ids| encode(&ids)).transpose()?;
+        Ok(self.conn.query_row(
+            "SELECT m.id FROM memory_items m WHERE m.bot_id=?1 AND m.content_fingerprint=?2
+             AND (m.status='active' OR (?3 AND m.status='pending'))
+             AND (?4 IS NULL OR EXISTS(
+                SELECT 1 FROM memory_sources s JOIN json_each(?4) ids ON ids.value=s.source_ref
+                WHERE s.bot_id=m.bot_id AND s.memory_id=m.id AND s.support_kind<>'context'))
+             ORDER BY m.row_id LIMIT 1",
+            params![scope.id(), fingerprint(draft)?, include_pending, episode], |r| r.get(0),
+        ).optional()?)
+    }
+
     pub(crate) fn insert_with_restore(
         &self,
         scope: &BotScope,
@@ -416,10 +388,21 @@ impl<'a> MemoryStore<'a> {
         manual: bool,
         operation: Option<&str>,
         restored: bool,
+        recorded_at: i64,
     ) -> Result<String> {
         self.check_draft_with_restore(scope, d, manual, restored)?;
         let fp = fingerprint(d)?;
-        if self.conn.query_row("SELECT EXISTS(SELECT 1 FROM memory_items WHERE bot_id=? AND content_fingerprint=? AND status='active')",params![scope.id(),fp],|r|r.get::<_,bool>(0))? {return Err(MemoryError::Conflict);}
+        let duplicate = if manual {
+            self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM memory_items WHERE bot_id=? AND content_fingerprint=? AND status='active')",
+                params![scope.id(),fp], |r| r.get::<_,bool>(0),
+            )?
+        } else {
+            self.automatic_duplicate(scope, d, false)?.is_some()
+        };
+        if duplicate {
+            return Err(MemoryError::Conflict);
+        }
         self.conn.execute(
             "UPDATE bot_memory_state SET data_revision=data_revision+1 WHERE bot_id=?",
             [scope.id()],
@@ -432,15 +415,8 @@ impl<'a> MemoryStore<'a> {
         } else {
             "pending"
         };
-        self.conn.execute("INSERT INTO memory_items(id,bot_id,kind,content,status,epistemic,topic_key,content_fingerprint,occurred_start,occurred_end,time_precision,time_zone,valid_from,valid_to,created_at,updated_at,created_revision,origin,manual_lock,algorithm_version) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![mid,scope.id(),label(&d.kind)?,d.content.trim(),status,label(&d.epistemic)?,d.topic_key,fp,d.occurred_start,d.occurred_end,d.time_precision,d.time_zone,d.valid_from,d.valid_to,time,time,generation,if manual{"manual"}else{"automatic"},manual,d.algorithm_version])?;
-        for SourceInput::Message {
-            message_id,
-            support,
-        } in &d.sources
-        {
-            let m = self.raw_message(scope, message_id)?;
-            self.conn.execute("INSERT INTO memory_sources(bot_id,memory_id,source_kind,source_ref,live_message_id,conversation_ref,source_time,support_kind) SELECT ?,?,'message',id,id,conversation_id,created_at,? FROM messages WHERE id=?",params![scope.id(),mid,label(support)?,m.id])?;
-        }
+        self.conn.execute("INSERT INTO memory_items(id,bot_id,kind,content,status,epistemic,topic_key,content_fingerprint,occurred_start,occurred_end,time_precision,time_zone,valid_from,valid_to,created_at,updated_at,created_revision,origin,manual_lock,algorithm_version,known_from_us,revision_reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'created')",params![mid,scope.id(),label(&d.kind)?,d.content.trim(),status,label(&d.epistemic)?,d.topic_key,fp,d.occurred_start,d.occurred_end,d.time_precision,d.time_zone,d.valid_from,d.valid_to,time,time,generation,if manual{"manual"}else{"automatic"},manual,d.algorithm_version,recorded_at])?;
+        self.attach_message_sources(scope, &mid, &d.sources)?;
         if manual {
             self.conn.execute("INSERT INTO memory_sources(bot_id,memory_id,source_kind,source_ref,source_time,support_kind) VALUES(?,?,'manual',?,?,'full')",params![scope.id(),mid,operation.ok_or(MemoryError::InvalidInput)?,time])?;
         }

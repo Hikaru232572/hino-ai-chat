@@ -124,7 +124,7 @@ fn is_link_like(metadata: &fs::Metadata) -> bool {
 }
 
 /// 删除目标文件或目录；不存在视为成功。
-fn remove_if_exists(target: &Path, parent: &Path) -> Result<(), String> {
+pub(crate) fn remove_if_exists(target: &Path, parent: &Path) -> Result<(), String> {
     match fs::symlink_metadata(target) {
         Ok(metadata) => {
             if is_link_like(&metadata) {

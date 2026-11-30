@@ -363,6 +363,18 @@ impl MemoryStore<'_> {
 
 pub struct HistoryRetriever;
 impl HistoryRetriever {
+    pub(super) fn dense(
+        store: &MemoryStore<'_>, scope: &BotScope, hits: &[super::embedding::HistoryHit],
+    ) -> Result<Vec<HistoryExcerpt>> {
+        hits.iter().filter_map(|hit| {
+            match store.history_excerpt(scope, &hit.id, hit.offset, hit.length) {
+                Ok(h) if h.revision == hit.revision => Some(Ok(h)),
+                Ok(_) | Err(MemoryError::Restricted) => None,
+                Err(error) => Some(Err(error)),
+            }
+        }).collect()
+    }
+
     pub fn search(
         store: &MemoryStore<'_>,
         scope: &BotScope,
@@ -417,7 +429,7 @@ impl HistoryRetriever {
         }
         // Broad lexical candidates are filtered before final Top-K. No query-specific aliases.
         if let (Some(generation), Some(expr)) = (generation, expr) {
-            let rows=store.conn.prepare("SELECT m.id,d.char_offset,d.char_length FROM history_fts JOIN search_documents d ON d.doc_rowid=history_fts.rowid JOIN history_eligible m ON m.id=d.source_id AND m.bot_id=d.bot_id WHERE history_fts MATCH ?1 AND d.bot_id=?2 AND d.kind='message' AND d.generation=?3 AND d.dirty=0 AND d.source_revision=m.revision AND (?4 IS NULL OR julianday(m.created_at)>=julianday(?4)) AND (?5 IS NULL OR julianday(m.created_at)<julianday(?5)) ORDER BY bm25(history_fts),m.seq DESC,d.chunk_index LIMIT 200")?.query_map(params![expr,scope.id(),generation,q.from,q.to],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let rows=store.conn.prepare("SELECT m.id,d.char_offset,d.char_length FROM history_fts CROSS JOIN search_documents d ON d.doc_rowid=history_fts.rowid CROSS JOIN history_eligible m ON m.id=d.source_id AND m.bot_id=d.bot_id WHERE history_fts MATCH ?1 AND d.bot_id=?2 AND d.kind='message' AND d.generation=?3 AND d.dirty=0 AND d.source_revision=m.revision AND (?4 IS NULL OR julianday(m.created_at)>=julianday(?4)) AND (?5 IS NULL OR julianday(m.created_at)<julianday(?5)) ORDER BY bm25(history_fts),m.seq DESC,d.chunk_index LIMIT 200")?.query_map(params![expr,scope.id(),generation,q.from,q.to],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
             for (id, offset, len) in rows {
                 if seen.contains(&id) {
                     continue;

@@ -111,8 +111,14 @@ impl AppState {
             self.with_db(|db| db.record_memory_diagnostics(&input, &diagnostics))
                 .map_err(|_| ExecutionError::Stale)?;
             let plan = plan.map_err(|_| ExecutionError::InvalidProposal)?;
-            self.with_db(|db| db.commit_memory_job(&input, plan))
-                .map_err(|_| ExecutionError::Stale)?;
+            self.with_db(|db| {
+                db.organizer_permit(&input, &endpoint)?;
+                db.commit_memory_job(&input, plan)
+            }).map_err(|e| if e == remote::CONSENT_REQUIRED {
+                ExecutionError::ConsentRequired
+            } else {
+                ExecutionError::Stale
+            })?;
             Ok::<_, ExecutionError>(())
         }
         .await;

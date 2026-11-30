@@ -21,6 +21,13 @@ export interface MemorySettingsStatus {
     message_count: number;
   }[];
   paused_reason?: string | null;
+  live_expires_at?: number | null;
+}
+export interface MemoryRemoteAuthorization {
+  recipient: string;
+  model_label: string;
+  confirmation: string;
+  expires_at: number | null;
 }
 export interface MemoryJobStatus {
   job_id: string;
@@ -368,6 +375,7 @@ export interface MemoryEvidence {
   revision: number;
   kind: MemoryItem["kind"];
   epistemic: MemoryItem["epistemic"];
+  observation?: boolean;
   topic_key?: string | null;
   occurred_start: string | null;
   occurred_end?: string | null;

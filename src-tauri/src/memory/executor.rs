@@ -97,12 +97,18 @@ pub enum ExecutionError {
     Auth,
     Model,
     Quota,
+    DailyBudget,
+    BackfillReserve,
+    RouteBackoff,
     RateLimitUnknown,
+    RateLimitedUntil(i64),
     InvalidProposal,
     Truncated,
     Cancelled,
     Stale,
     Capability,
+    ConsentRequired,
+    ProtectedPayload,
 }
 impl ExecutionError {
     pub fn code(self) -> &'static str {
@@ -112,12 +118,18 @@ impl ExecutionError {
             Self::Auth => "auth",
             Self::Model => "model",
             Self::Quota => "quota",
+            Self::DailyBudget => "daily_budget",
+            Self::BackfillReserve => "backfill_reserve",
+            Self::RouteBackoff => "route_backoff",
             Self::RateLimitUnknown => "rate_limit_unknown",
+            Self::RateLimitedUntil(_) => "rate_limited",
             Self::InvalidProposal => "invalid_proposal",
             Self::Truncated => "truncated",
             Self::Cancelled => "cancelled",
             Self::Stale => "stale",
             Self::Capability => "capability",
+            Self::ConsentRequired => "authorization_required",
+            Self::ProtectedPayload => "protected_payload",
         }
     }
 }
@@ -139,8 +151,23 @@ impl ExecutionInput {
     pub fn wire_messages(
         &self,
     ) -> std::result::Result<Vec<crate::models::WireMessage>, ExecutionError> {
-        // Do not send lease/config/budget bookkeeping. IDs and versions suffice for proposals.
-        let payload = serde_json::json!({"protocol_version":MEMORY_PROTOCOL_VERSION,"job_id":self.job_id,"bot_id":self.bot_id,"messages":self.messages,"candidates":self.candidates});
+        let messages: Vec<_> = self.messages.iter().map(|message| serde_json::json!({
+            "source": {
+                "id": message.source.id, "role": message.source.role, "recorded_at": message.source.recorded_at,
+            },
+            "content": message.content,
+        })).collect();
+        let candidates: Vec<_> = self.candidates.iter().map(|item| serde_json::json!({
+            "id": item.id, "revision": item.revision, "kind": item.kind, "content": item.content,
+            "status": item.status, "epistemic": item.epistemic, "topic_key": item.topic_key,
+            "occurred_start": item.occurred_start, "occurred_end": item.occurred_end,
+            "time_precision": item.time_precision, "time_zone": item.time_zone,
+            "valid_from": item.valid_from, "valid_to": item.valid_to, "manual_lock": item.manual_lock,
+        })).collect();
+        let payload = serde_json::json!({
+            "protocol_version": MEMORY_PROTOCOL_VERSION, "job_id": self.job_id,
+            "messages": messages, "candidates": candidates,
+        });
         Ok(vec![
             crate::models::WireMessage {
                 role: "system".into(),

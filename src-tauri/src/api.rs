@@ -42,6 +42,7 @@ pub enum Chunk {
 pub struct StreamOutcome {
     pub status: String,
     pub usage: Option<(i64, i64)>,
+    pub(crate) provider_ack: Option<Vec<u8>>,
 }
 pub async fn stream_completion(
     endpoint: &crate::models::Endpoint,
@@ -52,8 +53,7 @@ pub async fn stream_completion(
 ) -> Result<String, String> {
     stream_checked_completion(
         endpoint,
-        messages,
-        None,
+        chat_payload(endpoint, messages, None)?,
         cancel,
         client,
         on_text,
@@ -66,6 +66,18 @@ pub type SendPoll = std::task::Poll<Result<reqwest::Response, reqwest::Error>>;
 pub type SendGate<'a> =
     dyn FnMut(&mut dyn FnMut() -> SendPoll) -> Result<SendPoll, String> + Send + 'a;
 
+pub(crate) fn chat_payload(
+    endpoint: &crate::models::Endpoint,
+    messages: &[crate::models::WireMessage],
+    output: Option<(&str, usize)>,
+) -> Result<Vec<u8>, String> {
+    let mut payload = serde_json::json!({"model":endpoint.model,"messages":messages,"stream":true});
+    if let Some((parameter, limit)) = output {
+        payload[parameter] = serde_json::json!(limit);
+    }
+    serde_json::to_vec(&payload).map_err(|_| "无法编码聊天请求。".into())
+}
+
 /// Both chat and memory use this checked-poll mechanism; a permit is never cached
 /// across Pending. Caller holds only a short local validation boundary per poll.
 pub async fn checked_send(
@@ -74,7 +86,9 @@ pub async fn checked_send(
     gate: &mut SendGate<'_>,
 ) -> Result<reqwest::Response, String> {
     use std::future::Future;
-    let sending = request.send();
+    // RequestBuilder::send enters the HTTP client synchronously. Construct its
+    // transport future inside the first checked poll as well.
+    let sending = async move { request.send().await };
     tokio::pin!(sending);
     let checked = std::future::poll_fn(|cx| match gate(&mut || sending.as_mut().poll(cx)) {
         Ok(std::task::Poll::Ready(r)) => std::task::Poll::Ready(r.map_err(network_error)),
@@ -85,8 +99,7 @@ pub async fn checked_send(
 }
 pub async fn stream_checked_completion(
     endpoint: &crate::models::Endpoint,
-    messages: &[crate::models::WireMessage],
-    output: Option<(&str, usize)>,
+    payload: Vec<u8>,
     cancel: &tokio_util::sync::CancellationToken,
     client: reqwest::Client,
     on_text: &mut (dyn FnMut(&str) -> Result<(), String> + Send),
@@ -96,20 +109,21 @@ pub async fn stream_checked_completion(
     use futures_util::StreamExt;
     use std::time::Duration;
     let mut used = None;
-    let mut payload = serde_json::json!({"model":endpoint.model,"messages":messages,"stream":true});
-    if let Some((parameter, limit)) = output {
-        payload[parameter] = serde_json::json!(limit);
-    }
     let mut request = client
         .post(&endpoint.url)
         .header("Accept", "text/event-stream")
-        .json(&payload);
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(payload);
     if !endpoint.key.is_empty() {
         request = request.bearer_auth(&endpoint.key);
     }
     // Each poll is checked under the caller's short DB gate. The lock is released
     // before Pending; it never spans a network wait or a stored approval permit.
-    let response = tokio::select! {biased;_=cancel.cancelled()=>return Ok(StreamOutcome{status:"stopped".into(),usage:used}),r=checked_send(request,cancel,gate)=>r?};
+    let response = tokio::select! {biased;_=cancel.cancelled()=>return Ok(StreamOutcome{status:"stopped".into(),usage:used,provider_ack:None}),r=checked_send(request,cancel,gate)=>r?};
+    let provider_ack = response.headers().get("x-request-id")
+        .or_else(|| response.headers().get("request-id"))
+        .filter(|header| header.as_bytes().len() <= 256)
+        .map(|header| header.as_bytes().to_vec());
     if !response.status().is_success() {
         return Err(match response.status().as_u16() {
             401 | 403 => "鉴权失败，请检查 API Key 和模型访问权限。",
@@ -124,7 +138,7 @@ pub async fn stream_checked_completion(
     }
     let mut stream = response.bytes_stream().eventsource();
     loop {
-        let event = tokio::select! {biased;_=cancel.cancelled()=>return Ok(StreamOutcome{status:"stopped".into(),usage:used}),v=tokio::time::timeout(Duration::from_secs(180),stream.next())=>v.map_err(|_|"服务长时间没有输出，请检查网络或稍后重试。")?};
+        let event = tokio::select! {biased;_=cancel.cancelled()=>return Ok(StreamOutcome{status:"stopped".into(),usage:used,provider_ack}),v=tokio::time::timeout(Duration::from_secs(180),stream.next())=>v.map_err(|_|"服务长时间没有输出，请检查网络或稍后重试。")?};
         match event {
             Some(Ok(event)) => {
                 for part in parse_chunk(&event.data)? {
@@ -134,6 +148,7 @@ pub async fn stream_checked_completion(
                                 return Ok(StreamOutcome {
                                     status: "stopped".into(),
                                     usage: used,
+                                    provider_ack,
                                 });
                             }
                             on_text(&text)?;
@@ -144,10 +159,12 @@ pub async fn stream_checked_completion(
                                 "stop" => Ok(StreamOutcome {
                                     status: "complete".into(),
                                     usage: used,
+                                    provider_ack,
                                 }),
                                 "length" => Ok(StreamOutcome {
                                     status: "truncated".into(),
                                     usage: used,
+                                    provider_ack,
                                 }),
                                 "content_filter" => {
                                     Err("服务对本次内容进行了筛选，回复未完成。".into())

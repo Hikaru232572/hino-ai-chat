@@ -1,4 +1,4 @@
-//! Local IPC and bounded indexing coordination. No network or model executor.
+//! Local history IPC and bounded indexing.
 use super::*;
 use crate::chat::AppState;
 use tauri::State;
@@ -28,15 +28,23 @@ impl AppState {
     }
 }
 #[tauri::command]
-pub fn search_history(
-    state: State<AppState>,
+pub async fn search_history(
+    state: State<'_, AppState>,
     bot_id: String,
     query: HistoryQuery,
 ) -> std::result::Result<HistoryRecall, String> {
+    let dense = if query.from.is_none() && query.to.is_none() {
+        state.embedding.search(&state, &bot_id, None, None, &query.text).await
+    } else {
+        embedding::DenseHits::default()
+    };
     state.with_db(|db| {
         let s = db.memory_store();
         let scope = s.scope(&bot_id).map_err(|e| e.to_string())?;
-        HistoryRetriever::search(&s, &scope, &query, 10).map_err(|e| e.to_string())
+        let versions = s.versions(&scope).map_err(|e| e.to_string())?;
+        let empty = embedding::DenseHits::default();
+        super::query::history_lookup(&s, &scope, &query, dense.checked(&scope, versions, &empty))
+            .map_err(|e| e.to_string())
     })
 }
 #[tauri::command]

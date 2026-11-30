@@ -99,9 +99,12 @@ export default function ContextNotice({
               {notice.memory_details.map((m) => (
                 <div key={m.id}>
                   <p>
-                    {m.kind === "fact" ? "长期信息" : "共同经历"} ·{" "}
-                    {m.epistemic === "plan" ? "计划" : "用户表述"} · 修订{" "}
-                    {m.revision}
+                    {m.observation
+                      ? m.epistemic === "plan"
+                        ? "限域观察（目标意向）"
+                        : "限域观察（多来源归纳）"
+                      : `${m.kind === "fact" ? "长期信息" : "共同经历"} · ${m.epistemic === "plan" ? "计划" : "用户表述"}`}
+                    {" · 修订 "}{m.revision}
                   </p>
                   <SourceList sources={m.sources} />
                 </div>

@@ -65,7 +65,10 @@ impl MemoryStore<'_> {
     /// At most 128 documents per foreground call. Pending metadata remains durable.
     pub fn sync_memory_index(&self, scope: &BotScope) -> Result<bool> {
         self.versions(scope)?;
-        let tx = self.conn.unchecked_transaction()?;
+        // Formation already owns the write transaction when it refreshes candidates.
+        let tx = self.conn.is_autocommit()
+            .then(|| self.conn.unchecked_transaction())
+            .transpose()?;
         let old_version: Option<String> = self
             .conn
             .query_row(
@@ -105,7 +108,9 @@ impl MemoryStore<'_> {
             |r| r.get(0),
         )?;
         self.conn.execute("INSERT INTO search_index_state(bot_id,kind,algorithm_version,active_generation,dirty_count,status,coverage_revision) VALUES(?,'memory',?,1,?,?,?) ON CONFLICT(bot_id,kind) DO UPDATE SET algorithm_version=excluded.algorithm_version,dirty_count=excluded.dirty_count,status=excluded.status,coverage_revision=search_index_state.coverage_revision+excluded.coverage_revision",params![scope.id(),SEARCH_VERSION,dirty,if dirty>0{"building"}else{"ready"},changed])?;
-        tx.commit()?;
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
         Ok(dirty > 0)
     }
     /// Memory-only repair: invalidate derived tokens, requeue authoritative rows.

@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { bridge, desktop } from "../bridge";
 import { useChat } from "../state/chat";
 import { useMemorySettings } from "../state/memory-settings";
-import type { MemorySettingsStatus } from "../types";
+import type { MemoryRemoteAuthorization, MemorySettingsStatus } from "../types";
 
 const states: Record<string, string> = {
   pending: "等待空闲",
@@ -15,8 +15,14 @@ const states: Record<string, string> = {
 const reasons: Record<string, string> = {
   auth: "鉴权失败，请检查服务配置",
   model: "模型不可用",
-  quota: "额度或本地预算不足",
-  rate_limit_unknown: "无法区分限流与额度不足",
+  quota: "提供方额度不足",
+  daily_budget: "本地日预算不足，额度重置后继续",
+  backfill_reserve: "预留新聊天整理额度，晚间重新检查",
+  route_backoff: "接收端限流，等待退避结束",
+  rate_limit_unknown: "接收端返回 429，额度状态未知",
+  rate_limited: "接收端限流",
+  source_changed: "来源已编辑",
+  repair_window_too_large: "编辑后的窗口超出整理限制",
   network: "网络连接失败",
   server: "服务暂时不可用",
   capability: "需验证模型输出上限",
@@ -27,11 +33,81 @@ const reasons: Record<string, string> = {
   stale_or_private: "来源、配置或隐私状态需重新检查",
   privacy: "隐私操作尚未解决",
   user_paused: "用户暂停",
+  authorization_required: "此用途的发送授权缺失、已撤销或已到期",
+  protected_payload: "发现可识别的凭证格式，本批留在本地",
   cancelled: "已让出前台，等待空闲",
   configuration_changed: "配置已变化",
   restart_recheck: "重启后重新检查",
   exit_recheck: "退出后重新检查",
 };
+
+function useRecipient(botId: string, model: string, organizer: boolean, refresh: number) {
+  const [result, setResult] = useState<{ model: string; route: MemoryRemoteAuthorization }>();
+  useEffect(() => {
+    let current = true;
+    setResult(undefined);
+    if (desktop && model) {
+      void bridge.memoryRemoteAuthorization(botId, model, organizer).then((route) => {
+        if (current) setResult({ model, route });
+      }).catch(() => undefined);
+    }
+    return () => { current = false; };
+  }, [botId, model, organizer, refresh]);
+  return result?.model === model ? result.route : undefined;
+}
+
+function expiryText(expires: number) {
+  return new Date(expires * 1000).toLocaleString("zh-CN");
+}
+
+function ChatHistoryAuthorization({ botId }: { botId: string }) {
+  const providers = useChat((state) => state.providers);
+  const [model, setModel] = useState("claude-code");
+  const [refresh, setRefresh] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const route = useRecipient(botId, model, false, refresh);
+  async function update(confirmation: string | null) {
+    setBusy(true);
+    setError("");
+    try {
+      await bridge.setMemoryChatAuthorization(botId, model, confirmation);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setRefresh((value) => value + 1);
+      setBusy(false);
+    }
+  }
+  return (
+    <details>
+      <summary>回答时使用历史与记忆</summary>
+      <p className="memory-help">
+        默认只发送本轮输入与配置的人格。授权后，回答模型可在 30 天内接收此人物相关的历史原文、
+        已形成的记忆和 Agent 会话上下文。接收方有自己的留存政策。撤回会停止后续发送。
+      </p>
+      <label>
+        回答模型
+        <select value={model} disabled={busy} onChange={(e) => setModel(e.target.value)}>
+          <option value="claude-code">当前 Agent 模型</option>
+          {providers.flatMap((provider) => provider.models.map((entry) => (
+            <option key={entry.id} value={entry.id}>{provider.name} · {entry.name}</option>
+          )))}
+        </select>
+      </label>
+      <p className="memory-help" role="status">
+        {route ? `${route.model_label} · ${route.recipient}${route.expires_at ? ` · 到期 ${expiryText(route.expires_at)}` : " · 待授权"}`
+          : "请确认所选模型已配置并可用。"}
+      </p>
+      <button className="secondary-button" disabled={busy || !route}
+        onClick={() => { if (route) void update(route.expires_at ? null : route.confirmation); }}>
+        {route?.expires_at ? "撤回历史授权" : "允许回答模型使用历史与记忆"}
+      </button>
+      {error && <p className="form-error" role="alert">{error}</p>}
+    </details>
+  );
+}
+
 export default function MemorySettings({ botId }: { botId: string }) {
   const s = useMemorySettings();
   const providers = useChat((v) => v.providers);
@@ -44,6 +120,7 @@ export default function MemorySettings({ botId }: { botId: string }) {
   const [consent, setConsent] = useState(false);
   const [sending, setSending] = useState(false);
   const [rangeNotice, setRangeNotice] = useState("");
+  const [routeRefresh, setRouteRefresh] = useState(0);
   const [rangeOptions, setRangeOptions] = useState<
     NonNullable<MemorySettingsStatus["ranges"]>
   >([]);
@@ -61,10 +138,23 @@ export default function MemorySettings({ botId }: { botId: string }) {
     };
   }, [botId]);
   const value = s.botId === botId ? s.value : null;
+  const recipient = useRecipient(botId, model, true, routeRefresh);
+  const backfillRecipient = useRecipient(botId, value?.model_entry_id ?? "", true, routeRefresh);
+  async function revoke(lane: "live" | "backfill") {
+    try {
+      await bridge.revokeMemoryOrganizerAuthorization(botId, lane);
+      if (lane === "live") setEnabled(false);
+      else setConsent(false);
+      setRouteRefresh((v) => v + 1);
+      await s.refresh();
+    } catch (error) {
+      setRangeNotice(String(error));
+    }
+  }
   useEffect(() => {
     if (value && !initialized) {
       setModel(value.model_entry_id ?? "");
-      setEnabled(value.enabled);
+      setEnabled(value.enabled && Boolean(value.live_expires_at));
       setInitialized(true);
       setRangeOptions(value.ranges ?? []);
       setMoreRanges(value.ranges?.length === 50);
@@ -77,7 +167,7 @@ export default function MemorySettings({ botId }: { botId: string }) {
         {value?.paused_reason
           ? "需要处理"
           : value?.enabled
-            ? "已启用"
+            ? value.live_expires_at ? "已启用" : "待确认授权"
             : value?.auto_from_seq != null
               ? "已暂停"
               : "默认关闭"}
@@ -101,14 +191,20 @@ export default function MemorySettings({ botId }: { botId: string }) {
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              void s.save(model || null, enabled);
+              if (enabled && !recipient) return;
+              void s.save(model || null, enabled, recipient?.confirmation)
+                .then(() => setRouteRefresh((v) => v + 1));
             }}
           >
             <label>
               整理模型
               <select
                 value={model}
-                onChange={(e) => setModel(e.target.value)}
+                onChange={(e) => {
+                  setModel(e.target.value);
+                  setEnabled(false);
+                  setConsent(false);
+                }}
                 disabled={s.busy}
                 required={enabled}
               >
@@ -131,14 +227,14 @@ export default function MemorySettings({ botId }: { botId: string }) {
                 onChange={(e) => setEnabled(e.target.checked)}
                 disabled={s.busy}
               />
-              允许此人物的新聊天进行云整理
+              允许此人物此后产生的新聊天及相关派生记忆进行云整理（30 天）
             </label>
             <p className="memory-help">
-              模型需在“设置与模型 → 模型预算”中验证输出上限。每批最多输入
-              8192、输出 1024；前台聊天优先。
+              {recipient ? `接收方 ${recipient.recipient}${recipient.expires_at ? ` · 到期 ${expiryText(recipient.expires_at)}` : ""}。` : "请选择整理接收方。"}
+              接收方有自己的留存政策。模型需在模型预算中验证输出上限，前台聊天优先。
             </p>
             <div className="organizer-actions">
-              <button className="primary-button" disabled={s.busy}>
+              <button className="primary-button" disabled={s.busy || (enabled && !recipient)}>
                 {s.busy ? "正在保存…" : "保存整理设置"}
               </button>
               {value.enabled && (
@@ -154,6 +250,10 @@ export default function MemorySettings({ botId }: { botId: string }) {
                   暂停整理
                 </button>
               )}
+              <button type="button" className="secondary-button"
+                disabled={s.busy || !value.model_entry_id} onClick={() => void revoke("live")}>
+                撤回新聊天整理授权
+              </button>
               <button
                 type="button"
                 className="secondary-button"
@@ -165,7 +265,7 @@ export default function MemorySettings({ botId }: { botId: string }) {
             </div>
           </form>
           <p className="memory-help" role="status">
-            当前：{value.enabled ? "已启用" : "已暂停"}。{value.budget_day}{" "}
+            {value.budget_day}{" "}
             全局预算：HTTP {value.budget.attempts}/20 次，输入{" "}
             {value.budget.input_reserved}/160000，输出{" "}
             {value.budget.output_reserved}/20000。
@@ -178,11 +278,14 @@ export default function MemorySettings({ botId }: { botId: string }) {
               {s.error}
             </p>
           )}
+          <ChatHistoryAuthorization botId={botId} />
+          {rangeNotice && <p className="memory-help" role="status">{rangeNotice}</p>}
           <details>
             <summary>上传整理指定旧聊天</summary>
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
+                if (!backfillRecipient) return;
                 setSending(true);
                 setRangeNotice("");
                 try {
@@ -191,10 +294,11 @@ export default function MemorySettings({ botId }: { botId: string }) {
                     range,
                     Number(from),
                     Number(to),
+                    backfillRecipient.confirmation,
                   );
                   setConsent(false);
                   setRangeNotice(
-                    "已保存此范围授权，启用整理后按预算等待空闲处理。",
+                    "已保存此范围授权，等待空闲及可用预算。",
                   );
                   await s.refresh();
                 } catch (e) {
@@ -289,21 +393,21 @@ export default function MemorySettings({ botId }: { botId: string }) {
                   checked={consent}
                   onChange={(e) => setConsent(e.target.checked)}
                 />
-                我选择将此人物、此聊天的指定完整轮次范围上传给整理模型
+                我允许将此人物、此聊天的指定完整轮次及相应派生记忆
+                {backfillRecipient ? `发给 ${backfillRecipient.recipient}（30 天）` : "发给已保存的整理接收方（请先配置）"}
               </label>
               <button
                 className="secondary-button"
                 disabled={
-                  !consent || !range || sending || Number(to) <= Number(from)
+                  !backfillRecipient || !consent || !range || sending || Number(to) <= Number(from)
                 }
               >
                 {sending ? "正在保存…" : "授权此范围"}
               </button>
-              {rangeNotice && (
-                <p className="memory-help" role="status">
-                  {rangeNotice}
-                </p>
-              )}
+              <button type="button" className="secondary-button" disabled={sending}
+                onClick={() => void revoke("backfill")}>
+                撤回此人物全部旧聊天整理授权
+              </button>
             </form>
           </details>
           <details>

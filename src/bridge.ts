@@ -32,6 +32,7 @@ import type {
   HistoryRecall,
   HistoryIndexStatus,
   MemorySettingsStatus,
+  MemoryRemoteAuthorization,
   ControlOperation,
   ControlResolution,
   CodexTask,
@@ -89,15 +90,23 @@ export const bridge = {
     ),
   memorySettings: (botId: string) =>
     invoke<MemorySettingsStatus>("memory_settings", { botId }),
+  memoryRemoteAuthorization: (botId: string, modelEntryId: string, organizer: boolean) =>
+    invoke<MemoryRemoteAuthorization>("memory_remote_authorization", { botId, modelEntryId, organizer }),
+  setMemoryChatAuthorization: (botId: string, modelEntryId: string, confirmation: string | null) =>
+    invoke<void>("set_memory_chat_authorization", { botId, modelEntryId, confirmation }),
+  revokeMemoryOrganizerAuthorization: (botId: string, lane: "live" | "backfill") =>
+    invoke<void>("revoke_memory_organizer_authorization", { botId, lane }),
   configureMemory: (
     botId: string,
     modelEntryId: string | null,
     enabled: boolean,
+    confirmation?: string,
   ) =>
     invoke<MemorySettingsStatus>("configure_memory", {
       botId,
       modelEntryId,
       enabled,
+      confirmation,
     }),
   retryMemoryJob: (botId: string, jobId: string) =>
     invoke<void>("retry_memory_job", { botId, jobId }),
@@ -106,12 +115,14 @@ export const bridge = {
     conversationId: string,
     fromSeq: number,
     toSeq: number,
+    confirmation: string,
   ) =>
     invoke<string>("authorize_memory_backfill", {
       botId,
       conversationId,
       fromSeq,
       toSeq,
+      confirmation,
     }),
   memoryInputActivity: () =>
     desktop ? invoke<void>("memory_input_activity") : Promise.resolve(),

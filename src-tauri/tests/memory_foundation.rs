@@ -70,7 +70,7 @@ fn migration_preserves_v2_rows_and_key_blobs_and_optional_profiles() {
     assert_eq!(
         c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        16
+        23
     );
     for (t, old) in tables.iter().zip(&before) {
         let mut current = rows(&c, t);
@@ -477,6 +477,13 @@ fn source_cleanup_keeps_independent_support_and_unrelated_pending_content() {
         store.inspect(&a, &full.id).unwrap().content,
         "多来源完整事实"
     );
+    let found = MemoryRetriever::search(&store, &a, "多来源完整事实", 5).unwrap();
+    let evidence = found.items.iter().find(|hit| hit.memory.id == full.id).unwrap();
+    assert_eq!(
+        evidence.sources.iter().map(|s| s.source_ref.as_str()).collect::<Vec<_>>(),
+        [raw.as_str()],
+        "a complete alternative must not disclose the removed source"
+    );
     assert_eq!(
         store.inspect(&a, &partial.id).unwrap().status,
         MemoryStatus::Pending
@@ -490,6 +497,39 @@ fn source_cleanup_keeps_independent_support_and_unrelated_pending_content() {
         store.inspect(&a, &pending.id).unwrap().status,
         MemoryStatus::Pending
     );
+}
+
+#[test]
+fn evidence_eligibility_and_pinned_revision_are_checked_on_memory_reads() {
+    let (dir, db) = fixture();
+    let sql = Connection::open(dir.path().join("chat.sqlite")).unwrap();
+    let store = db.memory_store();
+    let scope = store.scope("a").unwrap();
+    let plan = store
+        .validate_insert(&scope, draft("合成咖啡事项", vec![source("ua", SupportKind::Full)]))
+        .unwrap();
+    let memory = store.commit(plan.expected_versions(), plan).unwrap().memory;
+    let request = ReadRequest { memory_ids: vec![memory.id], ..Default::default() };
+    assert_eq!(store.read_view(&scope, &request).unwrap().memories.len(), 1);
+    let stale = store
+        .validate_insert(&scope, draft("未提交的合成事项", vec![source("ua", SupportKind::Full)]))
+        .unwrap();
+    sql.execute(
+        "INSERT INTO message_ai_state(message_id,bot_id,ai_allowed,evidence_allowed) VALUES('ua','a',1,0)",
+        [],
+    ).unwrap();
+    assert!(store.read_view(&scope, &request).unwrap().memories.is_empty());
+    sql.execute("UPDATE message_ai_state SET evidence_allowed=1, revision=2 WHERE message_id='ua'", []).unwrap();
+    let view = store.read_view(&scope, &ReadRequest { message_ids: vec!["ua".into()], ..Default::default() }).unwrap();
+    assert_eq!(view.messages[0].revision, 2);
+    assert!(store.read_view(&scope, &request).unwrap().memories.is_empty());
+    assert!(matches!(
+        store.commit(stale.expected_versions(), stale),
+        Err(MemoryError::Conflict)
+    ));
+    db.delete_conversation("ca").unwrap();
+    assert!(store.read_view(&scope, &request).unwrap().memories.is_empty());
+    assert_eq!(store.sources(&scope, &request.memory_ids[0]).unwrap()[0].state, "blocked");
 }
 
 #[test]

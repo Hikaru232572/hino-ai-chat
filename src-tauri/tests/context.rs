@@ -10,6 +10,12 @@ fn setup() -> (tempfile::TempDir, Db, String, String) {
     setup_at("http://127.0.0.1:9/v1")
 }
 fn setup_at(base: &str) -> (tempfile::TempDir, Db, String, String) {
+    let (dir, db, c, m) = setup_without_authorization(base);
+    let route = db.memory_chat_authorization("hino", &m).unwrap();
+    db.set_memory_chat_authorization("hino", &m, Some(&route.confirmation)).unwrap();
+    (dir, db, c, m)
+}
+fn setup_without_authorization(base: &str) -> (tempfile::TempDir, Db, String, String) {
     let dir = tempfile::tempdir().unwrap();
     let db = Db::open(&dir.path().join("synthetic.sqlite")).unwrap();
     let p = db
@@ -453,7 +459,7 @@ async fn mock_api(
                         }
                     }
                 }
-                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").await.unwrap();
+                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Request-Id: synthetic-chat-ack\r\nConnection: close\r\n\r\n").await.unwrap();
                 tokio::time::sleep(std::time::Duration::from_millis(35)).await;
                 if socket
                     .write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n")
@@ -472,6 +478,57 @@ async fn mock_api(
         }
     });
     (url, requests, task)
+}
+
+#[tokio::test]
+async fn chat_uses_only_current_input_until_history_is_separately_authorized() {
+    let (url, requests, server) = mock_api(false).await;
+    let (dir, db, c, m) = setup_without_authorization(&url);
+    let sql = rusqlite::Connection::open(dir.path().join("synthetic.sqlite")).unwrap();
+    let (assistant, _, _, _) = db.start_turn(&c, &m, "合成历史不应默认外传").unwrap();
+    db.finish(&assistant, "记下了测试码777", "complete", None).unwrap();
+    let state = AppState::new(Ok(db));
+    send_events(&state, &c, &m, "合成新输入", None, &mut |_| Ok(()), |_, _| async {
+        Ok(direct_client())
+    }).await.unwrap();
+    let first = {
+        let data = requests.lock().unwrap();
+        data[0]["messages"].as_array().unwrap().clone()
+    };
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0]["content"], "合成新输入");
+    assert_eq!(sql.query_row("SELECT count(*) FROM memory_remote_deliveries", [], |r| r.get::<_,i64>(0)).unwrap(), 0);
+
+    let route = state.with_db(|db| db.memory_chat_authorization("hino", &m)).unwrap();
+    assert!(route.expires_at.is_none());
+    assert!(state.with_db(|db| db.set_memory_chat_authorization("hino", &m, Some("wrong-recipient"))).is_err());
+    state.with_db(|db| db.set_memory_chat_authorization("hino", &m, Some(&route.confirmation))).unwrap();
+    send_events(&state, &c, &m, "请回忆合成历史", None, &mut |_| Ok(()), |_, _| async {
+        Ok(direct_client())
+    }).await.unwrap();
+    assert!(requests.lock().unwrap()[1].to_string().contains("测试码777"));
+    let delivery: (String, i64, String, i64) = sql.query_row(
+        "SELECT purpose,source_count,payload_mac,length(provider_ack_mac) FROM memory_remote_deliveries",
+        [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+    ).unwrap();
+    assert_eq!(delivery.0, "chat_context");
+    assert!(delivery.1 >= 2);
+    assert_eq!(delivery.2.len(), 64);
+    assert_eq!(delivery.3, 64);
+    assert_eq!(sql.query_row("SELECT count(*) FROM memory_daily_budget", [], |r| r.get::<_,i64>(0)).unwrap(), 0);
+
+    send_events(&state, &c, &m, "撤授权竞态", None, &mut |_| Ok(()), |_, _| async {
+        state.with_db(|db| db.set_memory_chat_authorization("hino", &m, None))?;
+        Ok(direct_client())
+    }).await.unwrap();
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    send_events(&state, &c, &m, "撤授权后仍可对话", None, &mut |_| Ok(()), |_, _| async {
+        Ok(direct_client())
+    }).await.unwrap();
+    assert_eq!(requests.lock().unwrap()[2]["messages"].as_array().unwrap().len(), 1);
+    assert!(state.with_db(|db| db.messages(&c, None)).unwrap().iter()
+        .any(|message| message.content == "合成历史不应默认外传"));
+    server.abort();
 }
 
 #[tokio::test]
@@ -850,6 +907,10 @@ async fn memory_recall_real_post_is_scoped_and_correction_deletion_change_payloa
             avatar: AvatarChange::Keep,
         })
         .unwrap();
+    for bot in [&a.id, &b.id] {
+        let route = db.memory_chat_authorization(bot, &m).unwrap();
+        db.set_memory_chat_authorization(bot, &m, Some(&route.confirmation)).unwrap();
+    }
     let c1 = db.new_bot_conversation(&a.id, Some(&m)).unwrap();
     let (assistant, _, _, _) = db
         .start_turn(&c1.id, &m, "会话一全文不应跨会话发送")
