@@ -25,42 +25,6 @@ fn project_dir(config_root: &Path, workspace: &Path) -> PathBuf {
     config_root.join("projects").join(project_key(workspace))
 }
 
-/// 枚举本 workspace 对应的 CLI 会话 UUID。
-/// 只读取该 projects 子目录下 UUID 命名的 `.jsonl` 文件名，不读取正文、不扫描其他项目。
-/// 目录不存在视为无会话；其他 IO 错误明确返回 Err。
-#[allow(dead_code)]
-pub(crate) fn session_ids(config_root: &Path, workspace: &Path) -> Result<Vec<String>, String> {
-    let dir = project_dir(config_root, workspace);
-    let entries = match fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(format!("无法读取 CLI 会话目录 {}：{err}", dir.display())),
-    };
-    let mut ids = Vec::new();
-    for entry in entries {
-        let entry =
-            entry.map_err(|err| format!("无法读取会话目录条目 {}：{err}", dir.display()))?;
-        let file_type = entry
-            .file_type()
-            .map_err(|err| format!("无法读取条目类型 {}：{err}", entry.path().display()))?;
-        if !file_type.is_file() {
-            continue;
-        }
-        let file_name = entry.file_name();
-        let Some(name) = file_name.to_str() else {
-            continue;
-        };
-        let Some(stem) = name.strip_suffix(".jsonl") else {
-            continue;
-        };
-        if Uuid::parse_str(stem).is_ok() {
-            ids.push(stem.to_string());
-        }
-    }
-    ids.sort();
-    Ok(ids)
-}
-
 /// 删除一个 CLI 会话的全部磁盘副本（本机短路径方案下的已知布局）。
 /// `session` 必须是合法 UUID（文件系统边界）；目标不存在视为已清理，
 /// 其他 IO 错误返回 Err。绝不递归删除 `.claude`、`projects`、workspace 或父目录本身。
@@ -193,11 +157,6 @@ mod tests {
         fs::write(config_root.join("sentinel.txt"), "keep").unwrap();
         fs::write(temp.path().join("outside-sentinel.txt"), "keep").unwrap();
 
-        let mut ids = session_ids(&config_root, &workspace).unwrap();
-        ids.sort();
-        assert_eq!(ids.len(), 2);
-        assert!(ids.contains(&keep) && ids.contains(&drop));
-
         remove_session(&config_root, &workspace, &drop).unwrap();
 
         // 目标 UUID 的磁盘副本全部清除。
@@ -220,14 +179,9 @@ mod tests {
         assert!(dir.join(format!("{keep}.jsonl")).exists());
         assert!(config_root.join("sentinel.txt").exists());
         assert!(temp.path().join("outside-sentinel.txt").exists());
-        assert_eq!(
-            session_ids(&config_root, &workspace).unwrap(),
-            vec![keep.clone()]
-        );
-
-        // 目录不存在视为无会话。
+        // 目录不存在时清理可安全重试。
         let missing = temp.path().join("no-such-config");
-        assert!(session_ids(&missing, &workspace).unwrap().is_empty());
+        remove_session(&missing, &workspace, &drop).unwrap();
 
         // 恶意 session 路径必须报错，且不删除任何文件。
         assert!(remove_session(&config_root, &workspace, "../evil").is_err());
