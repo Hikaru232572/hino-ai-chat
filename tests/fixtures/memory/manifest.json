@@ -36,8 +36,8 @@
   "ranking_version": "lexical-topic-evidence-v3",
   "blind_policy": "Freeze before scoring; no blind-specific aliases/tuning. If used for tuning, replace blind split and bump version.",
   "retired_holdout": [
-    "archive/queries.v1.retired.jsonl: negative injection 3/20",
-    "archive/queries.v2.retired.jsonl: cross-session sufficient18/20, negative injection2/20; both retired after general ranking/filter regression fixes"
+    "v1 holdout: negative injection 3/20",
+    "v2 holdout: cross-session sufficient18/20, negative injection2/20; both retired after general ranking/filter regression fixes"
   ],
   "gold_erratum": "Fuzzy required-fact text normalized to the corpus assertion '尚未确认实际成行'; queries/IDs unchanged; no ranking tuning.",
   "files": {

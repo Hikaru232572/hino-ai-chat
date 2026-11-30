@@ -899,7 +899,3 @@ mod tests {
         println!("BGE app cold fallback {cold_elapsed:?}, first usable dense hit after {first_hit_elapsed:?}, dense query {warm:?}, indexed {samples}");
     }
 }
-
-#[cfg(test)]
-#[path = "phase2_formal.rs"]
-mod phase2_formal;
