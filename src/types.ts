@@ -198,6 +198,7 @@ export type AgentPermissionMode =
   | "fullAccess";
 export type AgentRuntime = "sdk" | "print";
 export interface Snapshot {
+  legacyMemoryEnabled?: boolean;
   bots: Bot[];
   lastBotId: string;
   lastConversations: Record<string, string>;
@@ -538,3 +539,10 @@ export type ControlResolution =
     }
   | { action: "relocate"; query: string }
   | { action: "cancel" };
+export interface BaiShouMemoryStatus {
+  enabled: boolean;
+  recall: boolean;
+  write: boolean;
+  status: "disabled" | "stopped" | "starting" | "ready" | "stale_lock" | "unavailable";
+  error: { code: string; message: string; pid?: number } | null;
+}

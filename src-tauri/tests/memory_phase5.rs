@@ -1,4 +1,5 @@
 //! Local acceptance using isolated synthetic databases and loopback HTTP.
+#![cfg(feature = "legacy-memory")]
 #[path = "support/phase5_recovery.rs"]
 mod recovery;
 

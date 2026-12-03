@@ -1,4 +1,5 @@
 //! Fixed synthetic evidence evaluation. No model calls; manual memories only.
+#![cfg(feature = "legacy-memory")]
 use hino_chat_core::{context::ContextAssembler, db::Db, memory::*, models::*};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};

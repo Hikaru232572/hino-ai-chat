@@ -1,6 +1,6 @@
 [package]
 name = "hino-ai-chat"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.85"
 description = "A quiet place for your conversations"
@@ -8,6 +8,9 @@ description = "A quiet place for your conversations"
 [lib]
 name = "hino_chat_core"
 crate-type = ["rlib"]
+
+[features]
+legacy-memory = []
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -21,6 +24,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
 sha2 = "0.10"
+dunce = "1"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "stream", "http2"] }
 rusqlite = { version = "0.38", features = ["bundled"] }
 futures-util = "0.3"

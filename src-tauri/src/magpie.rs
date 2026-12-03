@@ -391,7 +391,7 @@ mod tests {
                 get(|headers: HeaderMap, uri: axum::http::Uri| async move {
                     if headers.get("x-api-key").and_then(|h| h.to_str().ok()) != Some("magpie-hino")
                         || headers.get("user-agent").and_then(|h| h.to_str().ok())
-                            != Some("Hino/0.3.0")
+                            != Some(concat!("Hino/", env!("CARGO_PKG_VERSION")))
                         || uri.query() != Some("kind=chat")
                     {
                         return (StatusCode::BAD_REQUEST, Json(json!({})));

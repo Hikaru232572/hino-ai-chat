@@ -25,14 +25,19 @@ if (-not (Test-Path (Join-Path $AgentDir "bridge.mjs"))) {
 }
 
 $NodeExe = Join-Path $AgentDir "node.exe"
+$Pinned = if (Test-Path $LockFile) { Get-Content $LockFile -Raw | ConvertFrom-Json }
 $NodeOk = $false
 if (Test-Path $NodeExe) {
   $current = (& $NodeExe --version).Trim()
-  $NodeOk = ($current -eq "v$NodeVersion")
+  $NodeOk = ($current -eq "v$NodeVersion") -and (!$Pinned -or
+    ($Pinned.nodeVersion -eq $NodeVersion -and (Get-RuntimeAssetSha256 $NodeExe) -eq $Pinned.nodeSha256))
 }
 $NodeSha = $null
 if (-not $NodeOk) {
   $NodeSha = Get-NodeSha256
+  if ($Pinned -and $Pinned.nodeVersion -eq $NodeVersion -and $Pinned.nodeSha256 -ne $NodeSha) {
+    throw "Pinned Node SHA256 does not match the official checksum."
+  }
   $tmp = Join-Path $env:TEMP "hino-node-$NodeVersion.download"
   $downloaded = $false
   foreach ($url in @(
@@ -94,6 +99,14 @@ if ($SdkPackage.version -ne $SdkVersion) { throw "SDK 版本不是 $SdkVersion" 
 $Cli = Join-Path $AgentDir "node_modules\@anthropic-ai\claude-agent-sdk-win32-x64\claude.exe"
 if (-not (Test-Path $Cli)) { throw "缺少 Claude Code CLI：$Cli" }
 $CliVersion = (Get-Item $Cli).VersionInfo.FileVersion
+$PlatformPackage = Join-Path $AgentDir "node_modules\@anthropic-ai\claude-agent-sdk-win32-x64\package.json"
+if ($Pinned -and $Pinned.nodeVersion -eq $NodeVersion -and $Pinned.nodeSha256 -eq $NodeSha -and
+    $Pinned.sdkVersion -eq $SdkVersion -and $Pinned.platformVersion -eq $SdkVersion -and
+    $Pinned.cliVersion -eq $CliVersion -and (Test-Path $PlatformPackage) -and
+    ((Get-Content $PlatformPackage -Raw | ConvertFrom-Json).version -eq $SdkVersion)) {
+  Write-Host "Agent SDK ready: node v$NodeVersion, sdk $SdkVersion, cli $CliVersion"
+  return
+}
 
 $SdkIntegrity = (npm view "@anthropic-ai/claude-agent-sdk@$SdkVersion" dist.integrity).Trim()
 $PlatformIntegrity = (npm view "@anthropic-ai/claude-agent-sdk-win32-x64@$SdkVersion" dist.integrity).Trim()

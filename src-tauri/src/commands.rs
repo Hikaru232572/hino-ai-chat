@@ -110,6 +110,7 @@ pub async fn refresh_model_metadata(
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
+    legacy_memory_enabled: bool,
     agent_permission_mode: crate::tool_permission::AgentPermissionMode,
     agent_runtime: crate::claude_sdk::AgentRuntime,
     bots: Vec<Bot>,
@@ -124,6 +125,7 @@ pub struct Snapshot {
 pub fn bootstrap(state: State<AppState>) -> Result<Snapshot, String> {
     state.with_db(|db| {
         Ok(Snapshot {
+            legacy_memory_enabled: crate::memory::LEGACY_MEMORY_ENABLED,
             agent_permission_mode: crate::tool_permission::AgentPermissionMode::from_setting(db.setting("agent_permission_mode")?)?,
             agent_runtime: crate::claude_sdk::AgentRuntime::from_setting(db.setting("agent_runtime")?)?,
             bots: db.bots()?,
@@ -397,7 +399,7 @@ pub async fn send_message(
     retry_turn_id: Option<String>,
     on_response: Channel<ChatEvent>,
 ) -> Result<(), String> {
-    chat::send(
+    chat::send_with_attachments(
         state.inner(),
         conversation_id,
         model_entry_id,
@@ -420,6 +422,7 @@ pub fn stop_generation(state: State<AppState>, request_id: String) -> Result<(),
 }
 
 // Stage 1B recovery entry only: no memory CRUD, search, or automatic interpretation.
+#[cfg(feature = "legacy-memory")]
 #[tauri::command]
 pub fn chat_privacy_status(
     state: State<AppState>,
@@ -431,6 +434,7 @@ pub fn chat_privacy_status(
         store.pending_operations(&scope).map_err(|e| e.to_string())
     })
 }
+#[cfg(feature = "legacy-memory")]
 #[tauri::command]
 pub fn cancel_chat_privacy(
     state: State<AppState>,

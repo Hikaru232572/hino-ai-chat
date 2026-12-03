@@ -1,4 +1,5 @@
 //! Local stage-four acceptance. Only synthetic SQLite and loopback HTTP.
+#![cfg(feature = "legacy-memory")]
 use axum::{routing::post, Json, Router};
 use hino_chat_core::{
     chat::{send_events, AppState},

@@ -7,9 +7,11 @@ import MemoryOperations, { ControlReceipt } from "./MemoryOperations";
 export function PrivacyRequestStatus({
   reason,
   submitted,
+  legacyMemoryEnabled = true,
 }: {
   reason: string;
   submitted?: boolean | null;
+  legacyMemoryEnabled?: boolean;
 }) {
   return (
     <p>
@@ -17,7 +19,7 @@ export function PrivacyRequestStatus({
       {submitted
         ? "请求已启动并已取消；已上传内容无法撤回，部分回复不会用于后续上下文。"
         : "本次请求未发送，草稿保留。"}
-      未确认操作不表示已经遗忘。
+      {legacyMemoryEnabled && "未确认操作不表示已经遗忘。"}
     </p>
   );
 }
@@ -36,7 +38,8 @@ export default function ContextNotice({
   useEffect(() => {
     setShow(false);
   }, [s.currentBotId, s.current]);
-  const local = s.localControls[s.currentBotId];
+  const legacyMemoryEnabled = s.legacyMemoryEnabled;
+  const local = legacyMemoryEnabled ? s.localControls[s.currentBotId] : undefined;
   if (!notice && !entry && !local) return null;
   const choice =
     entry?.issue.kind === "compatibilityChoice" ? entry.issue : undefined;
@@ -52,7 +55,7 @@ export default function ContextNotice({
           <button onClick={() => setShow(!show)}>打开记忆操作与恢复</button>
         </>
       )}
-      {show && (
+      {legacyMemoryEnabled && show && (
         <MemoryOperations
           key={s.currentBotId}
           botId={s.currentBotId}
@@ -63,7 +66,9 @@ export default function ContextNotice({
         <details>
           <summary>
             {notice.mode === "claudeCode"
-              ? `自动参考记忆 ${notice.memoryCount} 条 · 原文 ${notice.excerptCount} 段`
+              ? legacyMemoryEnabled
+                ? `自动参考记忆 ${notice.memoryCount} 条 · 原文 ${notice.excerptCount} 段`
+                : "本轮对话上下文"
               : notice.mode === "unknown"
                 ? `窗口未识别 · 回退 ${notice.windowTokens} tokens，服务端仍可能超限`
                 : "已知窗口 · 本地预算"}{" "}
@@ -73,27 +78,28 @@ export default function ContextNotice({
                 {notice.mode === "unknown" ? "（估算包络）" : ""}
               </>
             )}
-            {notice.mode !== "claudeCode" &&
+            {legacyMemoryEnabled && notice.mode !== "claudeCode" &&
             notice.memoryCount > 0
               ? ` · 记忆 ${notice.memoryCount} 条`
               : ""}
-            {notice.mode !== "claudeCode" &&
+            {legacyMemoryEnabled && notice.mode !== "claudeCode" &&
             notice.excerptCount > 0
               ? ` · 原文 ${notice.excerptCount} 段`
               : ""}
           </summary>
           <p>
             近期 {notice.historyTurns} 轮，省略 {notice.omittedTurns}{" "}
-            轮，隐私过滤 {notice.filteredTurns} 轮；辅助记忆{" "}
-            {notice.memoryCount} 条，原文 {notice.excerptCount} 段。
+            轮，隐私过滤 {notice.filteredTurns} 轮。
+            {legacyMemoryEnabled &&
+              `辅助记忆 ${notice.memoryCount} 条，原文 ${notice.excerptCount} 段。`}
           </p>
-          {notice.mode === "claudeCode" && (
+          {legacyMemoryEnabled && notice.mode === "claudeCode" && (
             <p>以上为发送前选取的参考，人物可按需进一步检索长期记忆。</p>
           )}
           {notice.reasons.map((reason, index) => (
             <p key={index}>{reason}</p>
           ))}
-          {!!notice.memory_details?.length && (
+          {legacyMemoryEnabled && !!notice.memory_details?.length && (
             <details>
               <summary>本轮提供的记忆来源（不表示模型实际使用）</summary>
               {notice.memory_details.map((m) => (
@@ -111,7 +117,7 @@ export default function ContextNotice({
               ))}
             </details>
           )}
-          {!!notice.history_details?.length && (
+          {legacyMemoryEnabled && !!notice.history_details?.length && (
             <details>
               <summary>本轮提供的原文片段（不表示模型实际使用）</summary>
               {notice.history_details.map((h) => (
@@ -154,8 +160,11 @@ export default function ContextNotice({
           <PrivacyRequestStatus
             reason={entry.issue.reason}
             submitted={entry.submitted}
+            legacyMemoryEnabled={legacyMemoryEnabled}
           />
-          <button onClick={() => setShow(!show)}>打开本地隐私处理</button>
+          {legacyMemoryEnabled && (
+            <button onClick={() => setShow(!show)}>打开本地隐私处理</button>
+          )}
           {s.currentBotId !== "hino" && (
             <button onClick={onPersona}>编辑人物以处理人格冲突</button>
           )}

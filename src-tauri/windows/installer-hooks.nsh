@@ -4,6 +4,75 @@ Var HinoDeleteAppData
 Var HinoLocalDataRoot
 Var HinoRoamingDataRoot
 
+; Delete exact paths. NSIS RMDir /r follows directory junctions.
+; Argument and result use the stack (0 on success, 1 on error).
+Function un.HinoRemoveDataTree
+  Exch $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  Push $6
+  StrCpy $6 0
+  System::Call 'kernel32::GetFileAttributesW(w r0)i.r3 ?e'
+  Pop $4
+  ${If} $3 = -1
+    ${If} $4 <> 2
+    ${AndIf} $4 <> 3
+      StrCpy $6 1
+    ${EndIf}
+    Goto hino_tree_done
+  ${EndIf}
+  IntOp $4 $3 & 0x10 ; FILE_ATTRIBUTE_DIRECTORY
+  ClearErrors
+  ${If} $4 = 0
+    Delete "$0"
+    Goto hino_tree_check
+  ${EndIf}
+  IntOp $4 $3 & 0x400 ; FILE_ATTRIBUTE_REPARSE_POINT
+  ${If} $4 = 0
+    FindFirst $1 $2 "$0\*"
+    ${IfNot} ${Errors}
+      ${Do}
+        ${If} $2 != "."
+        ${AndIf} $2 != ".."
+          Push "$0\$2"
+          Call un.HinoRemoveDataTree
+          Pop $5
+          ${If} $5 <> 0
+            StrCpy $6 1
+            ${ExitDo}
+          ${EndIf}
+        ${EndIf}
+        ClearErrors
+        FindNext $1 $2
+        ${If} ${Errors}
+          ${ExitDo}
+        ${EndIf}
+      ${Loop}
+      FindClose $1
+    ${EndIf}
+  ${EndIf}
+  ${If} $6 = 0
+    ClearErrors
+    RMDir "$0"
+  ${EndIf}
+  hino_tree_check:
+  ${If} ${Errors}
+    StrCpy $6 1
+  ${EndIf}
+  hino_tree_done:
+  StrCpy $0 $6
+  Pop $6
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+
 !macro NSIS_HOOK_PREUNINSTALL
   StrCpy $HinoDeleteAppData 0
   ${If} $DeleteAppDataCheckboxState = 1
@@ -39,16 +108,21 @@ Var HinoRoamingDataRoot
 
 !macro NSIS_HOOK_POSTUNINSTALL
   ${If} $HinoDeleteAppData = 1
-    ClearErrors
-    IfFileExists "$HinoLocalDataRoot\hino-ai-chat\*.*" 0 +3
-      RMDir /r "$HinoLocalDataRoot\hino-ai-chat"
-      IfErrors hino_delete_data_failed
-    IfFileExists "$HinoLocalDataRoot\${BUNDLEID}\*.*" 0 +3
-      RMDir /r "$HinoLocalDataRoot\${BUNDLEID}"
-      IfErrors hino_delete_data_failed
-    IfFileExists "$HinoRoamingDataRoot\${BUNDLEID}\*.*" 0 +3
-      RMDir /r "$HinoRoamingDataRoot\${BUNDLEID}"
-      IfErrors hino_delete_data_failed
+    Push "$HinoLocalDataRoot\hino-ai-chat"
+    Call un.HinoRemoveDataTree
+    Pop $0
+    StrCmp $0 0 +2
+    Goto hino_delete_data_failed
+    Push "$HinoLocalDataRoot\${BUNDLEID}"
+    Call un.HinoRemoveDataTree
+    Pop $0
+    StrCmp $0 0 +2
+    Goto hino_delete_data_failed
+    Push "$HinoRoamingDataRoot\${BUNDLEID}"
+    Call un.HinoRemoveDataTree
+    Pop $0
+    StrCmp $0 0 +2
+    Goto hino_delete_data_failed
     DeleteRegKey SHCTX "${MANUPRODUCTKEY}"
     DeleteRegKey /ifempty SHCTX "${MANUKEY}"
     Goto hino_delete_data_done

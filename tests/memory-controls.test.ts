@@ -55,6 +55,7 @@ it("failed confirmation refreshes persisted state and keeps retry available", as
 });
 it("local instructions work without a model and preserve later typing/navigation", async () => {
   useChat.setState({
+    legacyMemoryEnabled: true,
     currentBotId: "a",
     current: null,
     active: null,
@@ -83,6 +84,7 @@ it("local instructions work without a model and preserve later typing/navigation
 
 it("a second click during local processing cannot enter the chat send path", async () => {
   useChat.setState({
+    legacyMemoryEnabled: true,
     currentBotId: "a",
     current: "c",
     active: null,
@@ -110,6 +112,28 @@ it("a second click during local processing cannot enter the chat send path", asy
   expect(ordinary).not.toHaveBeenCalled();
   done({ ...op(), intent: "remember", status: "applied" });
   await pending;
+});
+
+it("memory phrases use ordinary chat when legacy memory is off", async () => {
+  useChat.setState({
+    legacyMemoryEnabled: false,
+    controlBusy: true,
+    currentBotId: "a",
+    current: "c",
+    active: null,
+    drafts: { "conversation:c": "记住：喜欢咖啡" },
+    conversations: [
+      { id: "c", botId: "a", title: "", modelEntryId: null, updatedAt: "" },
+    ],
+  });
+  const control = vi.spyOn(bridge, "interpretMemoryControl").mockResolvedValue(null);
+  const ordinary = vi.spyOn(bridge, "send").mockResolvedValue();
+  vi.spyOn(bridge, "bootstrap").mockRejectedValue("isolated refresh");
+  await useChat.getState().send();
+  expect(control).not.toHaveBeenCalled();
+  expect(ordinary).toHaveBeenCalledWith(
+    "c", "claude-code", "记住：喜欢咖啡", expect.any(Function), undefined, "requestApproval", undefined,
+  );
 });
 
 it("temporary protection and committed receipts describe different scopes", () => {

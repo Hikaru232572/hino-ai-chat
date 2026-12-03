@@ -25,3 +25,4 @@ plugins/wallpaper-engine/media/bin/
 *.hino-plugin
 
 __pycache__/
+src-tauri/resources/baishou/

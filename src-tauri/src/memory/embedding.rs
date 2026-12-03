@@ -511,7 +511,7 @@ impl Runtime {
             let scope = store.scope(bot).map_err(|e| e.to_string())?;
             if let Some(model) = model {
                 if db
-                    .remote_chat_policy(bot, model)
+                    .remote_chat_policy(bot, model, None)
                     .map_err(|e| e.to_string())?
                     .grant
                     .is_none()

@@ -81,18 +81,56 @@ fn current_history_and_assistant_echo_filtered() {
 }
 
 #[test]
-fn pending_scope_blocks_affected_request_without_isolating_history() {
+fn unresolved_scope_keeps_old_history_private() {
     let (_dir, db, c, m) = setup();
+    let (assistant, _, _, _) = db.start_turn(&c, &m, "prior history").unwrap();
+    db.finish(&assistant, "prior reply", "complete", None).unwrap();
     let scope = db.memory_store().scope("hino").unwrap();
     db.memory_store()
         .begin_privacy(&scope, "unresolved", vec![], true)
         .unwrap();
-    assert!(db.start_turn(&c, &m, "draft").is_err());
-    assert!(db.messages(&c, None).unwrap().is_empty());
+    if cfg!(feature = "legacy-memory") {
+        assert!(db.start_turn(&c, &m, "draft").is_err());
+    } else {
+        let input = db.context_input(&c, &m, "draft").unwrap();
+        assert!(input.turns.is_empty());
+        assert_eq!(input.recall_notes.len(), 1);
+    }
+    assert_eq!(db.messages(&c, None).unwrap().len(), 2);
     db.memory_store()
         .cancel_privacy(&scope, "unresolved")
         .unwrap();
     assert!(db.start_turn(&c, &m, "draft").is_ok());
+}
+
+#[cfg(not(feature = "legacy-memory"))]
+#[test]
+fn paused_context_withholds_old_recall_and_later_echoes_but_preserves_their_history() {
+    let (dir, db, c, m) = setup();
+    let (recalled, _, _, _) = db.start_turn(&c, &m, "old recall request").unwrap();
+    db.finish(&recalled, "old injected reply", "complete", None).unwrap();
+    let (echo, _, _, _) = db.start_turn(&c, &m, "old follow-up").unwrap();
+    db.finish(&echo, "old echo", "complete", None).unwrap();
+    let store = db.memory_store();
+    let scope = store.scope("hino").unwrap();
+    let memory = store.apply_user_mutation(&scope, UserMutation::Add {
+        operation_id: id(),
+        draft: MemoryDraft::fact("old long-term evidence", vec![]),
+    }).unwrap().affected_ids.remove(0);
+    let sql = rusqlite::Connection::open(dir.path().join("synthetic.sqlite")).unwrap();
+    sql.execute(
+        "INSERT INTO message_context_links(bot_id,assistant_message_id,kind,source_ref,source_version)
+         VALUES('hino',?,'memory',?,1)",
+        [&recalled, &memory],
+    ).unwrap();
+    let (new, _, wire, _) = db.start_turn(&c, &m, "new request").unwrap();
+    assert_eq!(wire.len(), 1);
+    assert_eq!(wire[0].content, "new request");
+    db.finish(&new, "new reply", "complete", None).unwrap();
+    let (_, _, next, _) = db.start_turn(&c, &m, "new follow-up").unwrap();
+    assert_eq!(next.iter().map(|message| message.content.as_str()).collect::<Vec<_>>(),
+        ["new request", "new reply", "new follow-up"]);
+    assert_eq!(db.messages(&c, None).unwrap().len(), 8);
 }
 
 #[test]
@@ -191,6 +229,7 @@ fn raw_verification_evidence_has_priority_over_optional_summary_when_budget_comp
     assert_eq!(p.notice.memory_count, 0);
 }
 
+#[cfg(feature = "legacy-memory")]
 #[tokio::test]
 async fn raw_history_real_post_is_scoped_and_deleted_sources_are_absent_from_later_posts() {
     let (url, requests, server) = mock_api(false).await;
@@ -290,7 +329,13 @@ fn unknown_window_large_mandatory_choice_is_bound_to_payload_epoch_and_config() 
     db.memory_store()
         .begin_privacy(&scope, "hold", vec![], true)
         .unwrap();
-    assert!(db.context_input(&c, &m, &text).is_err());
+    if cfg!(feature = "legacy-memory") {
+        assert!(db.context_input(&c, &m, &text).is_err());
+    } else {
+        let isolated = db.context_input(&c, &m, &text).unwrap();
+        assert!(isolated.turns.is_empty());
+        assert!(ContextAssembler::assemble(isolated, Some(&binding)).is_err());
+    }
     db.memory_store().cancel_privacy(&scope, "hold").unwrap();
     assert!(
         ContextAssembler::assemble(db.context_input(&c, &m, &text).unwrap(), Some(&binding))
@@ -480,6 +525,7 @@ async fn mock_api(
     (url, requests, task)
 }
 
+#[cfg(feature = "legacy-memory")]
 #[tokio::test]
 async fn chat_uses_only_current_input_until_history_is_separately_authorized() {
     let (url, requests, server) = mock_api(false).await;
@@ -531,6 +577,7 @@ async fn chat_uses_only_current_input_until_history_is_separately_authorized() {
     server.abort();
 }
 
+#[cfg(feature = "legacy-memory")]
 #[tokio::test]
 async fn l_http_local_controls_pending_block_and_confirmed_forget_filter_wire() {
     let (url, requests, server) = mock_api(false).await;
@@ -721,6 +768,7 @@ fn l_forgetting_memory_also_tracks_its_distinct_raw_source_on_remention() {
         .any(|v| v.contains("重新提及")));
 }
 
+#[cfg(feature = "legacy-memory")]
 #[tokio::test]
 async fn l_http_natural_forget_during_stream_cancels_without_a_second_post() {
     let (url, requests, server) = mock_api(true).await;
@@ -887,6 +935,7 @@ fn hold_privacy(state: &AppState) {
         .unwrap();
 }
 
+#[cfg(feature = "legacy-memory")]
 #[tokio::test]
 async fn memory_recall_real_post_is_scoped_and_correction_deletion_change_payload() {
     let (url, requests, server) = mock_api(false).await;
@@ -1293,10 +1342,12 @@ fn sources_and_model_configuration_are_rechecked_and_legacy_echo_is_not_assumed_
             },
         )
         .unwrap();
-    assert!(matches!(
-        db.context_input(&c, &m, "next"),
-        Err(ContextError::PrivacyBlocked { .. })
-    ));
+    let next = db.context_input(&c, &m, "next");
+    if cfg!(feature = "legacy-memory") {
+        assert!(matches!(next, Err(ContextError::PrivacyBlocked { .. })));
+    } else {
+        assert!(next.unwrap().turns.is_empty());
+    }
     assert!(db
         .context_input(
             &db.new_conversation(Some(&m)).unwrap().id,

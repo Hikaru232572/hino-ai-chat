@@ -131,14 +131,25 @@ impl MemoryStore<'_> {
         let tx = self.conn.unchecked_transaction()?;
         let state = self.history_index_status(scope)?;
         // Repeated start resumes the existing generation, never strands a third one.
-        if state.building_generation.is_some() {
+        if state.building_generation.is_some()
+            && (super::LEGACY_MEMORY_ENABLED || !self.history_generation_has_vectors(scope, state.building_generation)?)
+        {
             return Ok(());
         }
-        let next = state.active_generation.unwrap_or(0) + 1;
+        let next = state.building_generation.or(state.active_generation).unwrap_or(0) + 1;
         let high:i64=self.conn.query_row("SELECT coalesce(max(seq),0) FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE c.bot_id=?",[scope.id()],|r|r.get(0))?;
         self.conn.execute("INSERT INTO search_index_state(bot_id,kind,algorithm_version,building_generation,scan_high_water,status) VALUES(?,'message',?,?,?,'building') ON CONFLICT(bot_id,kind) DO UPDATE SET algorithm_version=excluded.algorithm_version,building_generation=excluded.building_generation,scan_high_water=excluded.scan_high_water,scan_cursor=0,status='building',coverage_revision=search_index_state.coverage_revision+1",params![scope.id(),VERSION,next,high])?;
         tx.commit()?;
         Ok(())
+    }
+    fn history_generation_has_vectors(&self, scope: &BotScope, generation: Option<i64>) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM memory_embeddings e
+             JOIN search_documents d ON d.doc_rowid=e.doc_rowid
+             WHERE e.bot_id=? AND d.kind='message' AND d.generation=?)",
+            params![scope.id(), generation],
+            |row| row.get(0),
+        )?)
     }
     /// Reads at most 128 IDs and 32*80 Unicode characters, regardless of corpus size.
     pub fn prepare_history_batch(&self, scope: &BotScope) -> Result<HistoryBatch> {
@@ -146,14 +157,19 @@ impl MemoryStore<'_> {
         if algorithm.as_deref().is_some_and(|v| v != VERSION) {
             let tx = self.conn.unchecked_transaction()?;
             // Discard only the incompatible building generation; preserve active data.
-            self.conn.execute("DELETE FROM search_documents WHERE bot_id=? AND kind='message' AND generation=(SELECT building_generation FROM search_index_state WHERE bot_id=? AND kind='message') AND generation<>coalesce((SELECT active_generation FROM search_index_state WHERE bot_id=? AND kind='message'),0)",params![scope.id(),scope.id(),scope.id()])?;
+            self.conn.execute("DELETE FROM search_documents WHERE bot_id=?1 AND kind='message' AND generation=(SELECT building_generation FROM search_index_state WHERE bot_id=?1 AND kind='message') AND generation<>coalesce((SELECT active_generation FROM search_index_state WHERE bot_id=?1 AND kind='message'),0) AND (?2 OR doc_rowid NOT IN (SELECT doc_rowid FROM memory_embeddings))",params![scope.id(),super::LEGACY_MEMORY_ENABLED])?;
             self.conn.execute("DELETE FROM history_work WHERE bot_id=? AND generation=(SELECT building_generation FROM search_index_state WHERE bot_id=? AND kind='message')",params![scope.id(),scope.id()])?;
             self.conn.execute("UPDATE search_index_state SET building_generation=NULL,status='stale' WHERE bot_id=? AND kind='message'",[scope.id()])?;
             tx.commit()?;
             self.start_history_rebuild(scope)?;
         }
         let state = self.history_index_status(scope)?;
-        if state.active_generation.is_none() && state.building_generation.is_none() {
+        let generation = state.building_generation.or(state.active_generation);
+        // Reuse lexical work when possible. Replacing a document row would
+        // otherwise cascade into its archived vector.
+        if generation.is_none()
+            || (!super::LEGACY_MEMORY_ENABLED && !state.complete && self.history_generation_has_vectors(scope, generation)?)
+        {
             self.start_history_rebuild(scope)?;
         }
         let tx = self.conn.unchecked_transaction()?;
@@ -175,7 +191,8 @@ impl MemoryStore<'_> {
                 )?;
             }
         }
-        let work=self.conn.prepare("SELECT source_id,generation,next_offset FROM history_work WHERE bot_id=? ORDER BY generation,source_id LIMIT 32")?.query_map([scope.id()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let generation = state.building_generation.or(state.active_generation);
+        let work=self.conn.prepare("SELECT source_id,generation,next_offset FROM history_work WHERE bot_id=? AND (? OR generation=?) ORDER BY generation,source_id LIMIT 32")?.query_map(params![scope.id(),super::LEGACY_MEMORY_ENABLED,generation],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
         let mut pieces = vec![];
         for (id, generation, mut offset) in work {
             if offset == 0 {
@@ -276,7 +293,7 @@ impl MemoryStore<'_> {
     }
     fn finish_history_coverage(&self, scope: &BotScope) -> Result<()> {
         let state = self.history_index_status(scope)?;
-        if state.pending > 0 || state.scan_cursor < state.scan_high_water {
+        if (super::LEGACY_MEMORY_ENABLED && state.pending > 0) || state.scan_cursor < state.scan_high_water {
             return Ok(());
         }
         let Some(generation) = state.building_generation.or(state.active_generation) else {
@@ -286,14 +303,17 @@ impl MemoryStore<'_> {
         // Missing, stale, malformed offsets and missing FTS rows all requeue the source.
         self.conn.execute("INSERT OR IGNORE INTO history_work(bot_id,generation,source_id) SELECT m.bot_id,?2,m.id FROM history_eligible m LEFT JOIN search_documents d ON d.bot_id=m.bot_id AND d.kind='message' AND d.source_id=m.id AND d.generation=?2 LEFT JOIN history_fts f ON f.rowid=d.doc_rowid WHERE m.bot_id=?1 GROUP BY m.id HAVING count(d.doc_rowid)<>1+max(0,(length(m.content)-80+63)/64) OR count(f.rowid)<>count(d.doc_rowid) OR min(d.chunk_index)<>0 OR max(d.chunk_index)<>max(0,(length(m.content)-80+63)/64) OR min(d.source_revision)<>m.revision OR max(d.source_revision)<>m.revision OR sum(CASE WHEN d.char_offset<>d.chunk_index*64 OR d.char_length<>min(80,length(m.content)-d.char_offset) OR d.dirty<>0 THEN 1 ELSE 0 END)>0",params![scope.id(),generation])?;
         let pending: i64 = self.conn.query_row(
-            "SELECT count(*) FROM history_work WHERE bot_id=?",
-            [scope.id()],
+            "SELECT count(*) FROM history_work WHERE bot_id=? AND (? OR generation=?)",
+            params![scope.id(), super::LEGACY_MEMORY_ENABLED, generation],
             |r| r.get(0),
         )?;
         if pending != 0 {
             return Ok(());
         }
-        self.conn.execute("DELETE FROM search_documents WHERE bot_id=? AND kind='message' AND (generation<>? OR NOT EXISTS(SELECT 1 FROM history_eligible m WHERE m.id=source_id AND m.bot_id=search_documents.bot_id))",params![scope.id(),generation])?;
+        self.conn.execute("DELETE FROM search_documents WHERE bot_id=? AND kind='message' AND (generation<>? OR NOT EXISTS(SELECT 1 FROM history_eligible m WHERE m.id=source_id AND m.bot_id=search_documents.bot_id)) AND (? OR doc_rowid NOT IN (SELECT doc_rowid FROM memory_embeddings))",params![scope.id(),generation,super::LEGACY_MEMORY_ENABLED])?;
+        if !super::LEGACY_MEMORY_ENABLED {
+            self.conn.execute("DELETE FROM history_work WHERE bot_id=? AND generation<>?", params![scope.id(), generation])?;
+        }
         self.conn.execute("UPDATE search_index_state SET active_generation=?,building_generation=NULL,status='ready',dirty_count=0,coverage_revision=coverage_revision+1 WHERE bot_id=? AND kind='message'",params![generation,scope.id()])?;
         Ok(())
     }
@@ -307,7 +327,7 @@ impl MemoryStore<'_> {
         if offset < 0 || !(1..=CHARS).contains(&length) {
             return Err(MemoryError::InvalidInput);
         }
-        let r = self.restrictions(scope)?;
+        let r = self.chat_restrictions(scope)?;
         if !r.holds.is_empty() {
             return Err(MemoryError::RequestBlocked(r.holds));
         }
@@ -398,7 +418,7 @@ impl HistoryRetriever {
             return Err(MemoryError::InvalidInput);
         }
         let versions = store.versions(scope)?;
-        let restrictions = store.restrictions(scope)?;
+        let restrictions = store.chat_restrictions(scope)?;
         if !restrictions.holds.is_empty() {
             return Err(MemoryError::RequestBlocked(restrictions.holds));
         }

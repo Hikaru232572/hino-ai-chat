@@ -1,4 +1,5 @@
 //! G-4: isolated SQLite + controlled proposals. Never accesses installed data.
+#![cfg(feature = "legacy-memory")]
 use hino_chat_core::{db::Db, memory::*, models::*};
 use rusqlite::{params, Connection};
 fn count(sql: &Connection, table: &str) -> i64 {

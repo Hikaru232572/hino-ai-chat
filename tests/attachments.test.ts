@@ -94,6 +94,23 @@ describe("attachment drafts", () => {
     ).toBeUndefined();
   });
 
+  it("sends a memory phrase with an attachment even while a legacy control is busy", async () => {
+    useChat.setState({ legacyMemoryEnabled: true, controlBusy: true });
+    vi.spyOn(bridge, "importAttachmentPaths").mockResolvedValue([
+      { path: "C:/in/研究.txt", attachment },
+    ]);
+    await useChat.getState().addAttachmentPaths(["C:/in/研究.txt"]);
+    useChat.getState().setDraft("记住：喜欢咖啡");
+    const control = vi.spyOn(bridge, "interpretMemoryControl");
+    const send = vi.spyOn(bridge, "send").mockResolvedValue();
+    await useChat.getState().send();
+    expect(control).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledWith(
+      "one", "claude-code", "记住：喜欢咖啡", expect.any(Function), undefined,
+      "requestApproval", expect.objectContaining({ attachmentIds: [attachment.id] }),
+    );
+  });
+
   it("sends an attachment-only draft and removes only the submitted snapshot after local acknowledgement", async () => {
     vi.spyOn(bridge, "importAttachmentPaths").mockResolvedValue([
       { path: "C:/in/研究.txt", attachment },

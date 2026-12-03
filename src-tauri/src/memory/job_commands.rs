@@ -6,6 +6,9 @@ use super::remote::RemoteChatAuthorization;
 pub fn memory_remote_authorization(
     state: tauri::State<'_, AppState>, bot_id: String, model_entry_id: String, organizer: bool,
 ) -> std::result::Result<RemoteChatAuthorization, String> {
+    if !LEGACY_MEMORY_ENABLED && (organizer || model_entry_id != crate::claude::MODEL) {
+        return Err("当前构建仅提供 Agent 历史附件授权。".into());
+    }
     state.with_db(|db| {
         if organizer {
             db.memory_organizer_authorization(&bot_id, &model_entry_id)
@@ -19,6 +22,9 @@ pub fn memory_remote_authorization(
 pub fn set_memory_chat_authorization(
     state: tauri::State<'_, AppState>, bot_id: String, model_entry_id: String, confirmation: Option<String>,
 ) -> std::result::Result<(), String> {
+    if !LEGACY_MEMORY_ENABLED && model_entry_id != crate::claude::MODEL {
+        return Err("当前构建仅提供 Agent 历史附件授权。".into());
+    }
     state.with_db(|db| db.set_memory_chat_authorization(&bot_id, &model_entry_id, confirmation.as_deref()).map(|_| ()))
 }
 

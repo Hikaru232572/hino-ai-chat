@@ -241,7 +241,12 @@ impl PreparedContext {
         self.remote.as_ref().is_none_or(|policy| policy.grant.is_some())
     }
     pub(crate) fn allows_agent_resume(&self) -> bool {
-        self.allows_remote_history() && self.replayable
+        let can_resume = if crate::memory::LEGACY_MEMORY_ENABLED {
+            self.allows_remote_history()
+        } else {
+            self.notice.filtered_turns == 0
+        };
+        can_resume && self.replayable
     }
 }
 /// Token estimate from text shape, not UTF-8 bytes. CJK characters are close

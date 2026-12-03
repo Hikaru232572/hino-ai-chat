@@ -134,11 +134,53 @@ impl Db {
         self.bot(&bid)
     }
     pub fn conversation_bot(&self, conv: &str) -> Result<String, String> {
+        self.find_conversation_bot(conv).map_err(|_| "这段对话已被删除。".to_owned())?
+            .ok_or_else(|| "这段对话已被删除。".into())
+    }
+    pub(crate) fn find_conversation_bot(&self, conv: &str) -> Result<Option<String>, String> {
         self.conn
             .query_row("SELECT bot_id FROM conversations WHERE id=?", [conv], |r| {
                 r.get(0)
             })
-            .map_err(|_| "这段对话已被删除。".into())
+            .optional()
+            .map_err(err)
+    }
+    #[cfg(not(feature = "legacy-memory"))]
+    pub(crate) fn baishou_source_allowed(
+        &self, bot_id: &str, conversation: &str, assistant: Option<&str>,
+    ) -> Result<bool, String> {
+        if self.find_conversation_bot(conversation)?.as_deref() != Some(bot_id) {
+            return Ok(false);
+        }
+        let Some(assistant) = assistant else { return Ok(true) };
+        self.conn.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM messages a
+                WHERE a.id=?1 AND a.conversation_id=?2 AND a.role='assistant' AND a.status='complete'
+                AND NOT EXISTS (
+                    SELECT 1 FROM messages source JOIN message_ai_state state ON state.message_id=source.id
+                    WHERE source.conversation_id=a.conversation_id AND source.turn_id=a.turn_id
+                    AND (state.ai_allowed=0 OR state.evidence_allowed=0)
+                )
+            )",
+            params![assistant, conversation],
+            |row| row.get(0),
+        ).map_err(err)
+    }
+    #[cfg(not(feature = "legacy-memory"))]
+    pub(crate) fn baishou_pending_text(
+        &self, bot: &str, conversation: &str, assistant: &str,
+    ) -> Result<Option<(String, String)>, String> {
+        if !self.baishou_source_allowed(bot, conversation, Some(assistant))? {
+            return Ok(None);
+        }
+        self.conn.query_row(
+            "SELECT u.content, a.content FROM messages a JOIN messages u
+             ON u.conversation_id=a.conversation_id AND u.turn_id=a.turn_id AND u.role='user'
+             WHERE a.id=?1 AND a.conversation_id=?2 ORDER BY u.seq DESC LIMIT 1",
+            params![assistant, conversation],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional().map_err(err)
     }
     pub fn bot_conversation_count(&self, bot: &str) -> Result<i64, String> {
         self.bot(bot)?;

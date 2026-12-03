@@ -334,6 +334,7 @@ impl RequestDispatcher {
         endpoint: &Endpoint,
         agent_model: Option<&crate::agent_models::RuntimeModel>,
         cancel: &CancellationToken,
+        reference: Option<&crate::models::WireMessage>,
         resolve: F,
         on_event: &mut (dyn FnMut(DispatchEvent<'_>) -> Result<(), String> + Send),
     ) -> Result<String, String>
@@ -368,13 +369,14 @@ impl RequestDispatcher {
             let local_url = egress.url.clone();
             let local_token = egress.token.clone();
             let transport_cancel = cancel.child_token();
+            let submitted_prompt = reference.map(|_| std::sync::OnceLock::new());
             let agent = async {
                 match runtime {
                     crate::claude_sdk::AgentRuntime::Sdk => {
-                        crate::claude_sdk::dispatch(state, prepared, model, (&local_url, &local_token), &transport_cancel, on_event).await
+                        crate::claude_sdk::dispatch(state, prepared, model, (&local_url, &local_token), &transport_cancel, submitted_prompt.as_ref(), on_event).await
                     }
                     crate::claude_sdk::AgentRuntime::Print => {
-                        crate::claude::dispatch(state, prepared, model, (&local_url, &local_token), &transport_cancel, on_event).await
+                        crate::claude::dispatch(state, prepared, model, (&local_url, &local_token), &transport_cancel, submitted_prompt.as_ref(), on_event).await
                     }
                 }
             };
@@ -382,7 +384,7 @@ impl RequestDispatcher {
             return tokio::select! {
                 biased;
                 result = &mut agent => result,
-                result = egress.run(state, prepared, model, &transport_cancel, resolve) => {
+                result = egress.run(state, prepared, model, &transport_cancel, reference.zip(submitted_prompt.as_ref()), resolve) => {
                     transport_cancel.cancel();
                     let _ = agent.await;
                     result
@@ -397,7 +399,18 @@ impl RequestDispatcher {
             .as_deref()
             .map(|p| (p, prepared.profile.output_limit.unwrap_or(2048)));
         on_event(DispatchEvent::Ready)?;
-        let payload = api::chat_payload(endpoint, prepared.messages(), output)?;
+        let messages = prepared.messages();
+        let mut with_reference;
+        let messages = if let Some((reference, index)) = reference.and_then(|reference| {
+            messages.iter().rposition(|message| message.role == "user").map(|index| (reference, index))
+        }) {
+            with_reference = messages.to_vec();
+            with_reference.insert(index, reference.clone());
+            &with_reference
+        } else {
+            messages
+        };
+        let payload = api::chat_payload(endpoint, messages, output)?;
         let mut audit = None;
         let result = api::stream_checked_completion(
             endpoint,

@@ -34,6 +34,9 @@ pub use scheduler::ApiMemoryExecutor;
 pub use store::MemoryStore;
 pub use temporal::{RecordedMemory, RevisionReason, TemporalRead};
 pub use types::*;
+
+pub(crate) const LEGACY_MEMORY_ENABLED: bool = cfg!(feature = "legacy-memory");
+
 pub fn content_digest(text: &str) -> String {
     store::digest(text)
 }

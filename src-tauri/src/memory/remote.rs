@@ -178,9 +178,19 @@ impl Db {
         &self,
         bot: &str,
         model: &str,
+        conversation: Option<&str>,
     ) -> Result<RemoteChatPolicy, String> {
         let (id, route, _) = self.chat_memory_route(model)?;
-        let grant = self.find_memory_remote_grant(bot, "chat_context", model, &id, &route)?;
+        let attachment_history = if !super::LEGACY_MEMORY_ENABLED && model == crate::claude::MODEL {
+            conversation.map(|conv| self.conversation_has_attachment_sources(conv)).transpose()?.unwrap_or(false)
+        } else {
+            false
+        };
+        let grant = if super::LEGACY_MEMORY_ENABLED || attachment_history {
+            self.find_memory_remote_grant(bot, "chat_context", model, &id, &route)?
+        } else {
+            None
+        };
         Ok(RemoteChatPolicy {
             route_digest: route.digest,
             grant,

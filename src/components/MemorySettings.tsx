@@ -42,25 +42,25 @@ const reasons: Record<string, string> = {
 };
 
 function useRecipient(botId: string, model: string, organizer: boolean, refresh: number) {
-  const [result, setResult] = useState<{ model: string; route: MemoryRemoteAuthorization }>();
+  const [result, setResult] = useState<{ botId: string; model: string; route: MemoryRemoteAuthorization }>();
   useEffect(() => {
     let current = true;
     setResult(undefined);
     if (desktop && model) {
       void bridge.memoryRemoteAuthorization(botId, model, organizer).then((route) => {
-        if (current) setResult({ model, route });
+        if (current) setResult({ botId, model, route });
       }).catch(() => undefined);
     }
     return () => { current = false; };
   }, [botId, model, organizer, refresh]);
-  return result?.model === model ? result.route : undefined;
+  return result?.botId === botId && result.model === model ? result.route : undefined;
 }
 
 function expiryText(expires: number) {
   return new Date(expires * 1000).toLocaleString("zh-CN");
 }
 
-function ChatHistoryAuthorization({ botId }: { botId: string }) {
+export function ChatHistoryAuthorization({ botId, attachmentsOnly = false }: { botId: string; attachmentsOnly?: boolean }) {
   const providers = useChat((state) => state.providers);
   const [model, setModel] = useState("claude-code");
   const [refresh, setRefresh] = useState(0);
@@ -81,12 +81,13 @@ function ChatHistoryAuthorization({ botId }: { botId: string }) {
   }
   return (
     <details>
-      <summary>回答时使用历史与记忆</summary>
+      <summary>{attachmentsOnly ? "历史附件授权" : "回答时使用历史与记忆"}</summary>
       <p className="memory-help">
-        默认只发送本轮输入与配置的人格。授权后，回答模型可在 30 天内接收此人物相关的历史原文、
-        已形成的记忆和 Agent 会话上下文。接收方有自己的留存政策。撤回会停止后续发送。
+        {attachmentsOnly
+          ? "授权后，当前 Agent 接收方可在 30 天内接收当前人物的历史附件及其派生上下文。可随时撤回，撤回会停止后续发送。本轮附件不受此授权影响。接收方有自己的留存政策。"
+          : "默认发送本轮输入与配置的人格。授权后，回答模型可在 30 天内接收此人物相关的历史原文、已形成的记忆和 Agent 会话上下文，以及历史附件及其派生上下文。本轮附件不受此授权影响。接收方有自己的留存政策。撤回会停止后续发送。"}
       </p>
-      <label>
+      {!attachmentsOnly && <label>
         回答模型
         <select value={model} disabled={busy} onChange={(e) => setModel(e.target.value)}>
           <option value="claude-code">当前 Agent 模型</option>
@@ -94,14 +95,14 @@ function ChatHistoryAuthorization({ botId }: { botId: string }) {
             <option key={entry.id} value={entry.id}>{provider.name} · {entry.name}</option>
           )))}
         </select>
-      </label>
+      </label>}
       <p className="memory-help" role="status">
         {route ? `${route.model_label} · ${route.recipient}${route.expires_at ? ` · 到期 ${expiryText(route.expires_at)}` : " · 待授权"}`
           : "请确认所选模型已配置并可用。"}
       </p>
       <button className="secondary-button" disabled={busy || !route}
         onClick={() => { if (route) void update(route.expires_at ? null : route.confirmation); }}>
-        {route?.expires_at ? "撤回历史授权" : "允许回答模型使用历史与记忆"}
+        {route?.expires_at ? "撤回历史授权" : attachmentsOnly ? "允许当前 Agent 使用历史附件" : "允许回答模型使用历史与记忆"}
       </button>
       {error && <p className="form-error" role="alert">{error}</p>}
     </details>

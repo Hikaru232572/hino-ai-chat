@@ -1,0 +1,11 @@
+BaiShou-Next is Copyright (C) 2026 Foxletters and contributors, and is licensed under the GNU Affero General Public License, version 3 or later. See LICENSE-AGPL-3.0.txt. The corresponding source for the included backend commit is provided in baishou-corresponding-source.tar, including its vendored upstream and build instructions. The backend bundle itself is built from that commit; external dependencies are described in the source lock file and the runtime notice file. Hino's support scripts are distributed in the application source.
+
+Embedding model: Xenova/paraphrase-multilingual-MiniLM-L12-v2 is an ONNX export of sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2. The base model card states Apache-2.0; the Xenova model card does not explicitly specify a license. Verify rights for the conversion before distribution.
+https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2/raw/main/README.md
+https://huggingface.co/Xenova/paraphrase-multilingual-MiniLM-L12-v2/raw/main/README.md
+
+Internal testing candidate only. BUNDLED-DEPENDENCY-NOTICES.txt and RUNTIME-DEPENDENCY-NOTICES.txt report remaining attribution and license-text gaps. The ONNX export rights and any separate notices for native dependencies must be verified before public distribution.
+
+The exact AI SDK package is Apache-2.0; the Vercel copyright notice and full Apache license are reproduced in BUNDLED-DEPENDENCY-NOTICES.txt. Microsoft's official ONNX Runtime 1.30.0 license and third-party notices are reproduced for the stable packages. Its NuGet Windows DLL does not match the npm DLL byte-for-byte; verify whether the npm native build requires a supplementary notice.
+
+Version declarations pending upstream notice verification: onnxruntime-common@1.31.0-dev.20260911-2a43ec07e (MIT), onnxruntime-web@1.31.0-dev.20260914-8d85527a0 (MIT), tr46@0.0.3 (MIT), promise-limit@2.7.0 (ISC), guid-typescript@1.0.9 (ISC). These license identifiers come from the shipped packages and do not replace their copyright and third-party notices.

@@ -797,6 +797,27 @@ impl Db {
         Ok(true)
     }
 
+    pub(crate) fn conversation_has_attachment_sources(&self, conversation: &str) -> Result<bool, String> {
+        self.conn.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM messages m WHERE m.conversation_id=?1 AND (
+                    EXISTS(SELECT 1 FROM attachment_dependencies d WHERE d.message_id=m.id)
+                    OR EXISTS(SELECT 1 FROM message_attachments a WHERE a.message_id=m.id)
+                )
+            )",
+            [conversation],
+            |row| row.get(0),
+        ).map_err(attachment_db_error)
+    }
+
+    pub(crate) fn message_has_attachment_sources(&self, message: &str) -> Result<bool, String> {
+        self.conn.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM attachment_dependencies WHERE message_id=?1)
+                 OR EXISTS(SELECT 1 FROM message_attachments WHERE message_id=?1)",
+        ).and_then(|mut statement| statement.query_row([message], |row| row.get(0)))
+            .map_err(attachment_db_error)
+    }
+
     pub(crate) fn attachment_sources_valid(
         &self,
         conversation: &str,
@@ -1116,6 +1137,57 @@ mod attachment_tests {
             .attachment_catalog(&conversation)
             .unwrap()
             .is_empty());
+    }
+
+    #[cfg(not(feature = "legacy-memory"))]
+    #[test]
+    fn attachment_sources_stay_out_of_baishou_and_require_history_consent() {
+        let db = Db::memory().unwrap();
+        let model = db.save_agent_model(crate::models::AgentModelInput {
+            id: None,
+            name: "附件记忆合并测试".into(),
+            provider: "custom".into(),
+            base_url: "http://127.0.0.1:3425".into(),
+            model_id: "claude-sonnet-4-6".into(),
+            api_key: Some("fixture-key".into()),
+        }).unwrap();
+        db.activate_agent_model(&model.id).unwrap();
+        let conversation = db.new_conversation(None).unwrap().id;
+
+        let (ordinary, _, _) = commit(&db, &conversation, "平常对话", Default::default()).unwrap();
+        db.finish(&ordinary, "普通答复", "complete", None).unwrap();
+        let file = import(&db, "draft", "private.txt");
+        let (attachment_reply, _, _) = commit(
+            &db, &conversation, "附件提问", draft_attachment(&file),
+        ).unwrap();
+        db.finish(&attachment_reply, "附件派生答复", "complete", None).unwrap();
+
+        let prepare = || db.prepare_remote_chat(&conversation, claude::MODEL, "继续", None).unwrap();
+        let ungranted = prepare();
+        assert!(!ungranted.allows_remote_history());
+        assert!(ungranted.messages().iter().any(|m| m.content == "普通答复"));
+        assert!(!ungranted.messages().iter().any(|m| m.content == "附件派生答复"));
+
+        let grant = db.memory_chat_authorization("hino", claude::MODEL).unwrap();
+        db.set_memory_chat_authorization("hino", claude::MODEL, Some(&grant.confirmation)).unwrap();
+        let granted = prepare();
+        assert!(granted.messages().iter().any(|m| m.content == "附件派生答复"));
+        let (followup, _) = db.commit_context(&granted, "fixture").unwrap();
+        db.finish(&followup, "继承了附件的答复", "complete", None).unwrap();
+
+        assert!(db.baishou_pending_text("hino", &conversation, &ordinary).unwrap().is_some());
+        for message in [&attachment_reply, &followup] {
+            assert!(!db.baishou_source_allowed("hino", &conversation, Some(message)).unwrap());
+            assert!(db.baishou_pending_text("hino", &conversation, message).unwrap().is_none());
+        }
+
+        db.set_memory_chat_authorization("hino", claude::MODEL, None).unwrap();
+        assert!(db.validate_context(&granted).is_err());
+        let revoked = prepare();
+        assert!(revoked.messages().iter().any(|m| m.content == "普通答复"));
+        for hidden in ["附件派生答复", "继承了附件的答复"] {
+            assert!(!revoked.messages().iter().any(|m| m.content == hidden));
+        }
     }
 
     #[test]

@@ -12,6 +12,7 @@ import {
   Sparkles,
   Download,
   Puzzle,
+  Brain,
 } from "lucide-react";
 import { bridge, desktop } from "../bridge";
 import { useChat } from "../state/chat";
@@ -20,6 +21,9 @@ import ModelBudget, { BudgetDefaultsPanel } from "./ModelBudget";
 import AgentModelSettings from "./AgentModelSettings";
 import ImportClaudeSettings from "./ImportClaudeSettings";
 import PluginManager from "./PluginManager";
+import BaiShouSettings from "./BaiShouSettings";
+
+type SettingsView = "appearance" | "providers" | "agent" | "import" | "plugins" | "memory";
 
 const blank = (): ProviderInput => ({
   name: "",
@@ -34,12 +38,10 @@ export default function Settings({
 }: {
   open: boolean;
   onClose: () => void;
-  initialView?: "appearance" | "providers" | "agent" | "import" | "plugins";
+  initialView?: SettingsView;
 }) {
   const { providers, theme, setTheme, refresh } = useChat();
-  const [view, setView] = useState<
-    "appearance" | "providers" | "agent" | "import" | "plugins"
-  >(initialView);
+  const [view, setView] = useState<SettingsView>(initialView);
   const [input, setInput] = useState<ProviderInput>(blank);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -129,6 +131,14 @@ export default function Settings({
               >
                 <Sun size={15} />
                 <span>外观</span>
+              </button>
+              <button
+                className={"provider-item" + (view === "memory" ? " selected" : "")}
+                aria-current={view === "memory" ? "page" : undefined}
+                onClick={() => setView("memory")}
+              >
+                <Brain size={15} />
+                <span>记忆</span>
               </button>
               <div className="section-label nav-separator">Agent</div>
               <button
@@ -401,6 +411,7 @@ export default function Settings({
                 </footer>
               </form>
             )}
+            {view === "memory" && <BaiShouSettings />}
             {view === "agent" && <AgentModelSettings />}
             {view === "import" && <ImportClaudeSettings />}
           </div>

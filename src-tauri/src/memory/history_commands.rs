@@ -33,7 +33,7 @@ pub async fn search_history(
     bot_id: String,
     query: HistoryQuery,
 ) -> std::result::Result<HistoryRecall, String> {
-    let dense = if query.from.is_none() && query.to.is_none() {
+    let dense = if LEGACY_MEMORY_ENABLED && query.from.is_none() && query.to.is_none() {
         state.embedding.search(&state, &bot_id, None, None, &query.text).await
     } else {
         embedding::DenseHits::default()

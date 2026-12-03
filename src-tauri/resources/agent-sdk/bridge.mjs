@@ -25,7 +25,6 @@ const finish = (code) => {
 const HINO_READ = new Set([
   'mcp__hino_memory__list_chat_attachments',
   'mcp__hino_memory__read_chat_attachment',
-  'mcp__hino_memory__search_hino_memory',
   'mcp__hino_memory__find_weather_locations',
   'mcp__hino_memory__get_weather',
   'mcp__hino_memory__get_codex_task',
@@ -130,7 +129,8 @@ async function canUseTool(toolName, input, options) {
     }
     return { behavior: 'allow', updatedInput: input };
   }
-  if (HINO_WRITE.has(toolName) || HINO_READ.has(toolName)) {
+  if (HINO_WRITE.has(toolName) || HINO_READ.has(toolName) ||
+      (toolName === 'mcp__hino_memory__search_hino_memory' && config.allowedTools?.includes(toolName))) {
     return { behavior: 'allow', updatedInput: input };
   }
   if (config.permissionMode === 'acceptEdits' && HINO_EDIT.has(toolName)) {
