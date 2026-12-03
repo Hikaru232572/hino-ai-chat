@@ -486,13 +486,14 @@ export default function App() {
     };
   }, []);
   useEffect(() => {
+    if (!s.legacyMemoryEnabled) return;
     const changed = (event: Event) =>
       useChat
         .getState()
         .invalidateCodexTasks((event as CustomEvent<string>).detail);
     window.addEventListener("hino-memory-changed", changed);
     return () => window.removeEventListener("hino-memory-changed", changed);
-  }, []);
+  }, [s.legacyMemoryEnabled]);
   useEffect(() => {
     s.loadCodexTasks();
     const timer = window.setInterval(() => {
@@ -725,10 +726,12 @@ export default function App() {
           <Search size={18} />
           <span>搜索对话</span>
         </button>
-        <button className="memory-entry" onClick={() => setMemoryOpen(true)}>
-          <BookOpen size={16} />
-          <span>记忆</span>
-        </button>
+        {s.legacyMemoryEnabled && (
+          <button className="memory-entry" onClick={() => setMemoryOpen(true)}>
+            <BookOpen size={16} />
+            <span>记忆</span>
+          </button>
+        )}
         <div className="history-label">
           最近的对话<span>{conversations.length || ""}</span>
         </div>
@@ -883,10 +886,12 @@ export default function App() {
               )?.title
             }
           </span>
-          <button className="topbar-memory" onClick={() => setMemoryOpen(true)}>
-            <BookOpen size={16} />
-            <span>记忆</span>
-          </button>
+          {s.legacyMemoryEnabled && (
+            <button className="topbar-memory" onClick={() => setMemoryOpen(true)}>
+              <BookOpen size={16} />
+              <span>记忆</span>
+            </button>
+          )}
         </header>
         {!desktop && (
           <div className="preview-banner">
@@ -1082,7 +1087,8 @@ export default function App() {
                 value={draft}
                 onChange={(e) => {
                   s.setDraft(e.target.value);
-                  void bridge.memoryInputActivity().catch(() => {});
+                  if (s.legacyMemoryEnabled)
+                    void bridge.memoryInputActivity().catch(() => {});
                 }}
                 onCompositionStart={() => {
                   composing.current = true;
@@ -1284,7 +1290,7 @@ export default function App() {
                   )}
                   {s.active ? (
                     <>
-                      {mightMemoryControl(draft) && (
+                      {s.legacyMemoryEnabled && mightMemoryControl(draft) && (
                         <button
                           type="button"
                           className="text-button"
@@ -1367,11 +1373,13 @@ export default function App() {
         initialView={settingsView}
         onClose={() => setSettings(false)}
       />
-      <MemoryPanel
-        open={memoryOpen}
-        bot={currentBot}
-        onClose={() => setMemoryOpen(false)}
-      />
+      {s.legacyMemoryEnabled && (
+        <MemoryPanel
+          open={memoryOpen}
+          bot={currentBot}
+          onClose={() => setMemoryOpen(false)}
+        />
+      )}
       <BotEditor
         open={botEditor !== null}
         bot={s.bots.find((b) => b.id === botEditor)}
@@ -1400,17 +1408,21 @@ export default function App() {
           >
             <Dialog.Title>删除这段对话？</Dialog.Title>
             <Dialog.Description>
-              全部消息及原文索引将删除，默认保留已形成的长期记忆。此操作无法撤销。
+              全部消息及原文索引将删除。
+              {s.legacyMemoryEnabled && "默认保留已形成的长期记忆。"}
+              此操作无法撤销。
             </Dialog.Description>
-            <label className="delete-memory-choice">
-              <input
-                type="checkbox"
-                checked={cleanupMemories}
-                disabled={deleting}
-                onChange={(e) => setCleanupMemories(e.target.checked)}
-              />
-              同时清理此对话的衍生记忆；仅保留其他合法来源充分支持的内容
-            </label>
+            {s.legacyMemoryEnabled && (
+              <label className="delete-memory-choice">
+                <input
+                  type="checkbox"
+                  checked={cleanupMemories}
+                  disabled={deleting}
+                  onChange={(e) => setCleanupMemories(e.target.checked)}
+                />
+                同时清理此对话的衍生记忆；仅保留其他合法来源充分支持的内容
+              </label>
+            )}
             <div>
               <button
                 ref={cancelDelete}
@@ -1427,7 +1439,7 @@ export default function App() {
                   if (!deleteId) return;
                   setDeleting(true);
                   try {
-                    await s.remove(deleteId, cleanupMemories);
+                    await s.remove(deleteId, s.legacyMemoryEnabled && cleanupMemories);
                     setDeleteId(null);
                   } catch {
                     /* store displays error */

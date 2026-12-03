@@ -180,7 +180,11 @@ impl Db {
         model: &str,
     ) -> Result<RemoteChatPolicy, String> {
         let (id, route, _) = self.chat_memory_route(model)?;
-        let grant = self.find_memory_remote_grant(bot, "chat_context", model, &id, &route)?;
+        let grant = if super::LEGACY_MEMORY_ENABLED {
+            self.find_memory_remote_grant(bot, "chat_context", model, &id, &route)?
+        } else {
+            None
+        };
         Ok(RemoteChatPolicy {
             route_digest: route.digest,
             grant,

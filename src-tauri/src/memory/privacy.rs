@@ -93,8 +93,21 @@ impl MemoryStore<'_> {
         conversation: &str,
         persona: Option<&str>,
     ) -> Result<()> {
-        let r = self.restrictions(scope)?;
-        if !r.holds.is_empty() {
+        let r = self.checked_chat_restrictions(scope, conversation, persona)?;
+        if r.holds.is_empty() {
+            Ok(())
+        } else {
+            Err(MemoryError::RequestBlocked(r.holds))
+        }
+    }
+    pub(crate) fn checked_chat_restrictions(
+        &self,
+        scope: &BotScope,
+        conversation: &str,
+        persona: Option<&str>,
+    ) -> Result<Restrictions> {
+        let mut r = self.chat_restrictions(scope)?;
+        if super::LEGACY_MEMORY_ENABLED && !r.holds.is_empty() {
             return Err(MemoryError::RequestBlocked(r.holds));
         }
         if let Some(persona) = persona {
@@ -129,21 +142,58 @@ impl MemoryStore<'_> {
                     let mut st=self.conn.prepare("SELECT m.id FROM messages m LEFT JOIN message_ai_state s ON s.message_id=m.id WHERE m.conversation_id=? AND m.seq>? AND m.role='assistant' AND m.status IN ('complete','stopped') AND length(m.content)>0 AND coalesce(s.ai_allowed,1)=1 AND coalesce(s.privacy_cancelled,0)=0 AND NOT EXISTS(SELECT 1 FROM message_context_links l WHERE l.assistant_message_id=m.id)")?;
                     for id in st.query_map(params![conv, seq], |row| row.get::<_, String>(0))? {
                         if !r.messages.contains(&id?) {
-                            return Err(MemoryError::RequestBlocked(vec![
-                                "legacy_dependency".into()
-                            ]));
+                              if super::LEGACY_MEMORY_ENABLED {
+                                  return Err(MemoryError::RequestBlocked(vec![
+                                      "legacy_dependency".into()
+                                  ]));
+                              }
+                              r.holds.push("legacy_dependency".into());
                         }
                     }
                 }
             }
         }
-        Ok(())
+        Ok(r)
+    }
+    pub(crate) fn turns_with_legacy_references(
+        &self,
+        scope: &BotScope,
+        conversation: &str,
+    ) -> Result<Vec<String>> {
+        // Exclude old injected evidence and later turns that reused it.
+        let mut stmt = self.conn.prepare(
+                "WITH RECURSIVE affected(message_id) AS (
+                 SELECT sibling.id FROM message_context_links l
+                 JOIN messages reply ON reply.id=l.assistant_message_id
+                 JOIN messages sibling ON sibling.conversation_id=reply.conversation_id
+                    AND sibling.turn_id=reply.turn_id
+                 WHERE l.bot_id=?1 AND reply.conversation_id=?2 AND (
+                    l.kind='memory'
+                    OR (l.kind='recent_range' AND l.conversation_ref<>?2)
+                    OR (l.kind='message' AND EXISTS(SELECT 1 FROM source_coordinates s
+                        WHERE s.message_id=l.source_ref AND s.conversation_ref<>?2))
+                 )
+                 UNION
+                 SELECT sibling.id FROM affected a
+                 JOIN message_context_links l ON l.kind='message' AND l.source_ref=a.message_id
+                 JOIN messages reply ON reply.id=l.assistant_message_id
+                 JOIN messages sibling ON sibling.conversation_id=reply.conversation_id
+                    AND sibling.turn_id=reply.turn_id
+                 WHERE l.bot_id=?1 AND reply.conversation_id=?2
+                 )
+                 SELECT message_id FROM affected",
+        )?;
+        let rows = stmt.query_map(params![scope.id(), conversation], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
     pub(crate) fn restrictions(&self, scope: &BotScope) -> Result<Restrictions> {
-        self.collect_restrictions(scope, false)
+        self.collect_restrictions(scope, false, true)
+    }
+    pub(crate) fn chat_restrictions(&self, scope: &BotScope) -> Result<Restrictions> {
+        self.collect_restrictions(scope, false, super::LEGACY_MEMORY_ENABLED)
     }
     pub(crate) fn prune_committed_version_history(&self, scope: &BotScope) -> Result<()> {
-        let restrictions = self.collect_restrictions(scope, true)?;
+        let restrictions = self.collect_restrictions(scope, true, true)?;
         self.prune_version_history(scope, &restrictions)?;
         self.prune_remote_delivery_sources(scope, &restrictions)
     }
@@ -157,7 +207,12 @@ impl MemoryStore<'_> {
         }
         Ok(())
     }
-    fn collect_restrictions(&self, scope: &BotScope, committed_only: bool) -> Result<Restrictions> {
+    fn collect_restrictions(
+        &self,
+        scope: &BotScope,
+        committed_only: bool,
+        evaluate_memory: bool,
+    ) -> Result<Restrictions> {
         self.versions(scope)?;
         let mut out = Restrictions::default();
         if !committed_only {
@@ -200,9 +255,11 @@ impl MemoryStore<'_> {
                         out.messages.insert(id);
                     }
                     TargetRef::Memory { id, revision } => {
-                        let current = self.inspect(scope, &id)?;
                         // A correction's old revision must not hide its new manual revision.
-                        if status != "applied" || current.revision <= revision {
+                        if !evaluate_memory || {
+                            let current = self.inspect(scope, &id)?;
+                            status != "applied" || current.revision <= revision
+                        } {
                             out.direct_memories.insert(id.clone());
                             out.memories.insert(id);
                         }
@@ -210,7 +267,9 @@ impl MemoryStore<'_> {
                 }
             }
         }
-        self.restrict_cognition_dependencies(scope, &mut out, !committed_only)?;
+        if evaluate_memory {
+            self.restrict_cognition_dependencies(scope, &mut out, !committed_only)?;
+        }
         loop {
             let previous = (out.messages.len(), out.memories.len());
             for mid in out.messages.clone() {
@@ -221,8 +280,9 @@ impl MemoryStore<'_> {
                 let mut st=self.conn.prepare("SELECT DISTINCT memory_id FROM memory_sources WHERE bot_id=? AND source_ref=? AND source_kind<>'manual'")?;
                 for id in st.query_map(params![scope.id(), mid], |r| r.get::<_, String>(0))? {
                     let id = id?;
-                    let item = self.inspect(scope, &id)?;
-                    if self.qualified_evidence(scope, &item, &out)?.groups.is_empty() {
+                    if !evaluate_memory
+                        || self.qualified_evidence(scope, &self.inspect(scope, &id)?, &out)?.groups.is_empty()
+                    {
                         out.memories.insert(id);
                     }
                 }
@@ -393,7 +453,7 @@ impl MemoryStore<'_> {
     }
     fn sanitize_at(&self, scope: &BotScope, recorded_at: i64) -> Result<Vec<String>> {
         // A permanent mutation must never materialize another operation's provisional hold.
-        let committed = self.collect_restrictions(scope, true)?;
+        let committed = self.collect_restrictions(scope, true, true)?;
         let r = &committed;
         for message in &r.messages {
             self.conn.execute("INSERT INTO message_ai_state(message_id,bot_id,ai_allowed,evidence_allowed) SELECT m.id,c.bot_id,0,0 FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE m.id=? AND c.bot_id=? ON CONFLICT(message_id) DO UPDATE SET ai_allowed=0,evidence_allowed=0,revision=revision+1",params![message,scope.id()])?;

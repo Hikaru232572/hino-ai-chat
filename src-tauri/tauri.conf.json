@@ -6,7 +6,7 @@
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://127.0.0.1:1420",
-    "beforeBuildCommand": "npm run build && powershell -NoProfile -ExecutionPolicy Bypass -File tools/prepare-agent-sdk.ps1",
+    "beforeBuildCommand": "powershell -NoProfile -ExecutionPolicy Bypass -File tools/prepare-agent-sdk.ps1 && node tools/prepare-baishou.mjs && npm run build",
     "frontendDist": "../dist"
   },
   "app": {
@@ -32,10 +32,17 @@
       "../resources/THIRD_PARTY_NOTICES.txt",
       "resources/agent-sdk/bridge.mjs",
       "resources/agent-sdk/node.exe",
-      "resources/agent-sdk/node_modules/**/*"
+      "resources/agent-sdk/node_modules/**/*",
+      "resources/baishou/**/*"
     ],
-    "targets": ["nsis"],
-    "icon": ["icons/icon.ico", "icons/32x32.png", "icons/128x128.png"],
+    "targets": [
+      "nsis"
+    ],
+    "icon": [
+      "icons/icon.ico",
+      "icons/32x32.png",
+      "icons/128x128.png"
+    ],
     "windows": {
       "webviewInstallMode": {
         "type": "embedBootstrapper"
@@ -43,9 +50,13 @@
       "nsis": {
         "installMode": "currentUser",
         "installerHooks": "windows/installer-hooks.nsh",
-        "languages": ["SimpChinese", "English"],
+        "languages": [
+          "SimpChinese",
+          "English"
+        ],
         "displayLanguageSelector": false
       }
-    }
+    },
+    "licenseFile": "resources/baishou/legal/INSTALLER-LICENSE.txt"
   }
 }

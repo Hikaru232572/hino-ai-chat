@@ -83,6 +83,9 @@ pub(crate) fn turn_config_fingerprint(
     root: &str, model: &crate::agent_models::RuntimeModel, prepared: &PreparedContext,
 ) -> Result<String, String> {
     let base = config_fingerprint(root, model)?;
+    if !crate::memory::LEGACY_MEMORY_ENABLED {
+        return Ok(crate::memory::content_digest(&format!("{base}\0conversation-only")));
+    }
     let grant = prepared.remote.as_ref().and_then(|policy| policy.grant.as_ref())
         .map(|grant| grant.id.as_str()).unwrap_or("");
     Ok(crate::memory::content_digest(&format!("{base}\0{grant}")))
@@ -476,6 +479,7 @@ pub async fn dispatch(
     model: &crate::agent_models::RuntimeModel,
     local: (&str, &str),
     cancel: &CancellationToken,
+    submitted_prompt: Option<&std::sync::OnceLock<String>>,
     on_event: &mut (dyn FnMut(DispatchEvent<'_>) -> Result<(), String> + Send),
 ) -> Result<String, String> {
     let mode = state
@@ -515,6 +519,9 @@ pub async fn dispatch(
         session
     };
     let (input, system_prompt) = crate::claude::turn_input(state, prepared, resume.is_some())?;
+    if let Some(prompt) = submitted_prompt {
+        let _ = prompt.set(input.clone());
+    }
     let auto_memory = crate::claude::auto_memory_settings(state, prepared)?;
     let settings: Value = serde_json::from_str(&auto_memory).map_err(|e| e.to_string())?;
     let mut bridge = crate::memory_mcp::Bridge::start().await?;
@@ -542,7 +549,7 @@ pub async fn dispatch(
         "plugins": crate::claude_import::local_plugins(&root)?.iter()
             .map(|path| json!({"type": "local", "path": plain_path(path.clone())}))
             .collect::<Vec<_>>(),
-        "allowedTools": crate::claude::ALLOWED_TOOLS.split(',').collect::<Vec<_>>(),
+        "allowedTools": crate::claude::allowed_tools(),
         "permissionMode": permission_mode,
         "fullAccess": mode.full_access(),
     });

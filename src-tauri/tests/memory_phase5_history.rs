@@ -1,4 +1,5 @@
 //! Isolated synthetic history fact and literal transcript acceptance.
+#![cfg(feature = "legacy-memory")]
 use hino_chat_core::{
     chat::AppState,
     context::ContextAssembler,

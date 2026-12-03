@@ -75,6 +75,33 @@ impl Fixture {
     }
 }
 
+#[cfg(not(feature = "legacy-memory"))]
+#[test]
+fn paused_history_rebuild_keeps_legacy_vectors_by_rowid() {
+    let f = Fixture::new();
+    f.message("archived", "old", "蓝色明信片");
+    f.finish_index();
+    let vector = vec![42_u8; 1028];
+    f.sql.execute(
+        "INSERT INTO memory_embeddings(doc_rowid,bot_id,space,vector)
+         SELECT doc_rowid,bot_id,'bge-m3-int8-469da05-cls-512-q8-v2',? FROM search_documents
+         WHERE kind='message' AND source_id='archived'",
+        [&vector],
+    ).unwrap();
+    let rowid: i64 = f.sql.query_row("SELECT doc_rowid FROM memory_embeddings", [], |row| row.get(0)).unwrap();
+    f.message("new_message", "new", "红色明信片");
+    let store = f.db.memory_store();
+    let scope = store.scope("a").unwrap();
+    store.start_history_rebuild(&scope).unwrap();
+    f.finish_index();
+    assert!(f.search("红色明信片").items.iter().any(|message| message.message_id == "new_message"));
+    assert!(f.search("蓝色明信片").items.iter().any(|message| message.message_id == "archived"));
+    let after: Vec<u8> = f.sql.query_row(
+        "SELECT vector FROM memory_embeddings WHERE doc_rowid=?", [rowid], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(after, vector);
+}
+
 #[test]
 fn old_event_recording_date_and_event_date_are_distinct_and_bot_scoped() {
     let f = Fixture::new();
@@ -246,6 +273,7 @@ fn coverage_holes_are_repaired_before_switch_and_privacy_changes_cannot_resurrec
     assert!(f.search("隐私蓝鲸日记").items.is_empty());
 }
 
+#[cfg(feature = "legacy-memory")]
 #[test]
 fn conversation_delete_preserves_retained_memory_or_cleans_insufficient_multi_source() {
     let f = Fixture::new();
@@ -289,6 +317,7 @@ fn conversation_delete_preserves_retained_memory_or_cleans_insufficient_multi_so
     assert!(f.search("湖边木屋").items.is_empty());
 }
 
+#[cfg(feature = "legacy-memory")]
 #[test]
 fn history_context_uses_budget_source_time_and_rejects_deleted_or_edited_evidence() {
     let f = Fixture::new();
@@ -384,6 +413,7 @@ fn coverage_gap_in_building_generation_cannot_switch_until_repaired() {
         .any(|m| m.message_id == "source-00"));
 }
 
+#[cfg(feature = "legacy-memory")]
 #[test]
 fn neighboring_messages_provide_only_small_legal_context_and_unknown_dates_remain_unknown() {
     let f = Fixture::new();
@@ -428,6 +458,7 @@ fn edited_source_cannot_keep_supporting_stale_derived_memory() {
         .any(|m| m.memory.id == mid));
 }
 
+#[cfg(feature = "legacy-memory")]
 #[test]
 fn historical_verification_prioritizes_raw_detail_within_shared_budget() {
     let f = Fixture::new();
@@ -459,6 +490,7 @@ fn historical_verification_prioritizes_raw_detail_within_shared_budget() {
         .contains("2号门"));
 }
 
+#[cfg(feature = "legacy-memory")]
 #[test]
 fn cleanup_of_root_then_default_delete_of_echo_never_resurrects_derived_memory() {
     let f = Fixture::new();
@@ -519,6 +551,7 @@ fn single_character_search_is_scoped_and_notice_fields_match_frontend_contract()
     assert!(wire["memory_details"].is_array());
 }
 
+#[cfg(feature = "legacy-memory")]
 #[test]
 fn verification_includes_adjacent_answer_or_explicitly_omits_insufficient_group() {
     let f = Fixture::new();
@@ -540,6 +573,7 @@ fn verification_includes_adjacent_answer_or_explicitly_omits_insufficient_group(
         .any(|h| h.message_id == "answer"));
 }
 
+#[cfg(feature = "legacy-memory")]
 #[test]
 fn recursive_cleanup_covers_recent_ranges_and_multiple_memory_echo_hops() {
     let f = Fixture::new();
@@ -570,6 +604,7 @@ fn recursive_cleanup_covers_recent_ranges_and_multiple_memory_echo_hops() {
         .any(|m| m.memory.id == mid));
 }
 
+#[cfg(feature = "legacy-memory")]
 #[test]
 fn over_budget_neighbor_evidence_is_omitted_as_a_group() {
     let f = Fixture::new();
@@ -622,6 +657,7 @@ fn algorithm_upgrade_restarts_build_generation_and_keeps_a_safe_active_generatio
     assert_eq!(f.search("珊瑚灯台").items.len(), 1);
 }
 
+#[cfg(feature = "legacy-memory")]
 #[test]
 fn default_delete_echo_then_cleanup_root_blocks_retained_derived_memory() {
     let f = Fixture::new();

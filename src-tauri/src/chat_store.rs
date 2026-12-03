@@ -4,7 +4,7 @@ use crate::{
     context::*,
     db::Db,
     memory::{
-        content_digest, embedding::DenseHits, query::{self, QueryPlan, RecallBudget}, MemoryError, ReadRequest,
+        content_digest, embedding::DenseHits, query::{self, QueryPlan, RecallBudget}, MemoryError, ReadRequest, LEGACY_MEMORY_ENABLED,
     },
     models::*,
     secrets,
@@ -175,6 +175,7 @@ impl Db {
             .map_err(|_| "删除事务失败。")?;
         let store = self.memory_store();
         let scope = store.scope(&bot).map_err(|e| e.to_string())?;
+        let cleanup = LEGACY_MEMORY_ENABLED && cleanup;
         if cleanup {
             store
                 .clean_conversation_sources(&scope, conv)
@@ -189,19 +190,23 @@ impl Db {
                 0
             };
             let changed=tx.execute(&format!("{dependencies} INSERT INTO message_ai_state(message_id,bot_id,ai_allowed,evidence_allowed) SELECT id,?2,0,0 FROM affected WHERE id IN (SELECT id FROM messages WHERE conversation_id<>?1) ON CONFLICT(message_id) DO UPDATE SET ai_allowed=0,evidence_allowed=0,revision=revision+1 WHERE message_ai_state.ai_allowed<>0 OR message_ai_state.evidence_allowed<>0"),params![conv,bot]).map_err(|_|"清理对话依赖失败。")?;
-            let sources_changed = store
-                .sanitize_unusable_sources(&scope)
-                .map_err(|e| e.to_string())?;
+            let sources_changed = if LEGACY_MEMORY_ENABLED {
+                store.sanitize_unusable_sources(&scope).map_err(|e| e.to_string())?
+            } else {
+                0
+            };
             if changed == 0 && sources_changed == 0 && blocked == 0 {
                 break;
             }
         }
-        tx.execute("UPDATE bot_memory_state SET privacy_epoch=privacy_epoch+1,data_revision=data_revision+1 WHERE bot_id=?",[&bot]).map_err(|_|"更新隐私版本失败。")?;
-        tx.execute(
-            "UPDATE memory_jobs SET status='invalidated' WHERE bot_id=? AND status<>'succeeded'",
-            [&bot],
-        )
-        .map_err(|_| "失效旧任务失败。")?;
+        if LEGACY_MEMORY_ENABLED {
+            tx.execute("UPDATE bot_memory_state SET privacy_epoch=privacy_epoch+1,data_revision=data_revision+1 WHERE bot_id=?",[&bot]).map_err(|_|"更新隐私版本失败。")?;
+            tx.execute(
+                "UPDATE memory_jobs SET status='invalidated' WHERE bot_id=? AND status<>'succeeded'",
+                [&bot],
+            )
+            .map_err(|_| "失效旧任务失败。")?;
+        }
         tx.execute("UPDATE search_index_state SET status='stale',coverage_revision=coverage_revision+1 WHERE bot_id=? AND kind='message'",[&bot]).map_err(|_|"失效历史索引失败。")?;
         tx.execute("DELETE FROM settings WHERE key=?", [format!("agent_workspace:{conv}")])
             .map_err(|_| "删除对话执行目录设置失败。")?;
@@ -376,35 +381,48 @@ impl Db {
         let bot = self.conversation_bot(conv).map_err(|_| ContextError::Stale)?;
         let policy = self.remote_chat_policy(&bot, model).map_err(|_| ContextError::Invalid)?;
         let mut recall_budget = RecallBudget::default();
-        let mut input = self.context_input_with_history(conv, model, text, policy.grant.is_some(), dense, &mut recall_budget)?;
+        let allow_current_turns = !LEGACY_MEMORY_ENABLED || policy.grant.is_some();
+        let mut input = self.context_input_with_history(conv, model, text, allow_current_turns, dense, &mut recall_budget)?;
         fn protected(source: &Material) -> bool {
             use crate::memory::remote::contains_credential;
             contains_credential(&source.message.content)
                 || source.evidence.as_ref().and_then(|e| e.topic_key.as_deref()).is_some_and(contains_credential)
         }
+        let turns_before_filter = input.turns.len();
         input.turns.retain(|turn| !turn.iter().any(protected));
+        if !LEGACY_MEMORY_ENABLED {
+            input.filtered_turns += turns_before_filter - input.turns.len();
+        }
         input.references.retain(|source| !protected(source));
         let store = self.memory_store();
-        input.memories.retain(|source| {
-            store.memory_allowed_for_remote(&input.scope, &source.id).unwrap_or(false)
-        });
-        let excerpt_allowed = |source: &Material| {
-            !protected(source) && store.raw_message(&input.scope, &source.id).is_ok_and(|message| {
-                !crate::memory::remote::contains_credential(&message.content)
-            })
-        };
-        let blocked_groups = input.excerpts.iter().filter(|source| !excerpt_allowed(source))
-            .filter_map(|source| source.group.clone()).collect::<std::collections::HashSet<_>>();
-        input.excerpts.retain(|source| {
-            excerpt_allowed(source) && source.group.as_ref().is_none_or(|group| !blocked_groups.contains(group))
-        });
+        if LEGACY_MEMORY_ENABLED {
+            input.memories.retain(|source| {
+                store.memory_allowed_for_remote(&input.scope, &source.id).unwrap_or(false)
+            });
+            let excerpt_allowed = |source: &Material| {
+                !protected(source) && store.raw_message(&input.scope, &source.id).is_ok_and(|message| {
+                    !crate::memory::remote::contains_credential(&message.content)
+                })
+            };
+            let blocked_groups = input.excerpts.iter().filter(|source| !excerpt_allowed(source))
+                .filter_map(|source| source.group.clone()).collect::<std::collections::HashSet<_>>();
+            input.excerpts.retain(|source| {
+                excerpt_allowed(source) && source.group.as_ref().is_none_or(|group| !blocked_groups.contains(group))
+            });
+        }
         if crate::memory::remote::contains_credential(text) {
             input.recall_notes.push("本轮输入含可识别的凭证格式，后续不会自动提供此轮内容。".into());
         }
         let mut prepared = crate::context::ContextAssembler::assemble(input, compatibility)?;
+        let restrictions = store.checked_chat_restrictions(
+            &prepared.scope, conv, prepared.wire.first()
+                .filter(|message| message.role == "system")
+                .map(|message| message.content.as_str()),
+        ).map_err(privacy_error)?;
         prepared.replayable = !crate::memory::remote::contains_credential(text)
-            && !store.matches_restricted_text(&prepared.scope, text).map_err(privacy_error)?;
-        if model == crate::claude::MODEL {
+            && restrictions.holds.is_empty()
+            && !restrictions.contains_protected_text(text).map_err(privacy_error)?;
+        if LEGACY_MEMORY_ENABLED && model == crate::claude::MODEL {
             prepared.recall_guidance = prepared.notice.reasons.iter().find_map(|reason| query::guidance(reason));
         }
         prepared.remote = Some(policy);
@@ -434,18 +452,21 @@ impl Db {
                 content: crate::claude::persona(&bot),
             });
         }
-        store
-            .check_chat_privacy(&scope, conv, persona.as_ref().map(|m| m.content.as_str()))
+        let mut restrictions = store
+            .checked_chat_restrictions(&scope, conv, persona.as_ref().map(|m| m.content.as_str()))
             .map_err(privacy_error)?;
         let (profile, config) = self.profile_config(model)?;
-        let cognition_counter = store.is_live_cognition_counter(&scope, text).map_err(privacy_error)?;
-        if !allow_history || cognition_counter {
-            let mut recall_notes = vec![if cognition_counter {
+        let cognition_counter = LEGACY_MEMORY_ENABLED
+            && store.is_live_cognition_counter(&scope, text).map_err(privacy_error)?;
+        if !allow_history || cognition_counter || !restrictions.holds.is_empty() {
+            let mut recall_notes = vec![if !restrictions.holds.is_empty() {
+                "存在待处理的本地隐私限制，本轮仅提供当前输入和已配置的人格。".into()
+            } else if cognition_counter {
                 "当前陈述与已有认知观察冲突，本轮只提供当前输入和已配置的人格。".into()
             } else {
                 "当前模型未获准接收此人物的历史及记忆，本轮只提供当前输入和已配置的人格。".into()
             }];
-            if store.matches_restricted_text(&scope, text).map_err(privacy_error)? {
+            if restrictions.contains_protected_text(text).map_err(privacy_error)? {
                 recall_notes.push("重新提及了已识别的受限内容，本次输入可发送，但不作为自动整理证据。".into());
             }
             return Ok(ContextInput {
@@ -455,6 +476,11 @@ impl Db {
                 current: text.into(), turns: vec![], references: vec![], memories: vec![],
                 excerpts: vec![], filtered_turns: 0, recall_notes,
             });
+        }
+        if !LEGACY_MEMORY_ENABLED {
+            restrictions.messages.extend(
+                store.turns_with_legacy_references(&scope, conv).map_err(privacy_error)?,
+            );
         }
         let mut st = self.conn.prepare("SELECT m.id,m.turn_id FROM messages m WHERE m.conversation_id=?1 AND m.turn_id IN (SELECT turn_id FROM messages WHERE conversation_id=?1 AND role='assistant' AND status IN ('complete','stopped') AND length(content)>0) ORDER BY m.seq").map_err(sql_error)?;
         let rows = st
@@ -466,21 +492,36 @@ impl Db {
             .map_err(sql_error)?;
         let mut legal = std::collections::HashMap::new();
         let mut versions = store.versions(&scope).map_err(privacy_error)?;
-        // read_view validates ownership and filters AI state, source and dependency rules.
-        for batch in rows.chunks(100) {
-            let view = store
-                .read_view(
-                    &scope,
-                    &ReadRequest {
-                        memory_ids: vec![],
-                        message_ids: batch.iter().map(|r| r.0.clone()).collect(),
-                        limit: 100,
-                    },
-                )
-                .map_err(privacy_error)?;
-            versions = view.versions;
-            for msg in view.messages {
-                legal.insert(msg.id.clone(), msg);
+        if LEGACY_MEMORY_ENABLED {
+            // Legacy read_view also evaluates memory qualifications.
+            for batch in rows.chunks(100) {
+                let view = store
+                    .read_view(
+                        &scope,
+                        &ReadRequest {
+                            memory_ids: vec![],
+                            message_ids: batch.iter().map(|r| r.0.clone()).collect(),
+                            limit: 100,
+                        },
+                    )
+                    .map_err(privacy_error)?;
+                versions = view.versions;
+                for msg in view.messages {
+                    legal.insert(msg.id.clone(), msg);
+                }
+            }
+        } else {
+            for (id, _) in &rows {
+                if restrictions.messages.contains(id) {
+                    continue;
+                }
+                match store.raw_message(&scope, id) {
+                    Ok(message) => {
+                        legal.insert(id.clone(), message);
+                    }
+                    Err(MemoryError::Restricted) => {}
+                    Err(error) => return Err(privacy_error(error)),
+                }
             }
         }
         let mut grouped: Vec<Vec<Material>> = vec![];
@@ -521,11 +562,19 @@ impl Db {
             );
         }
         let mut recall_notes = vec![];
-        if store
-            .matches_restricted_text(&scope, text)
-            .map_err(privacy_error)?
-        {
-            recall_notes.push("重新提及了已识别的受限内容：只授权本次新输入，旧来源保持屏蔽，本轮不作为自动整理证据；重新保存须明确确认。".into());
+        if restrictions.contains_protected_text(text).map_err(privacy_error)? {
+            if !LEGACY_MEMORY_ENABLED {
+                recall_notes.push("当前输入重新提及了已有隐私规则保护的内容，本轮内容不会用于后续上下文。".into());
+            } else {
+                recall_notes.push("重新提及了已识别的受限内容：只授权本次新输入，旧来源保持屏蔽，本轮不作为自动整理证据；重新保存须明确确认。".into());
+            }
+        }
+        if !LEGACY_MEMORY_ENABLED {
+            return Ok(ContextInput {
+                versions, scope, conversation: conv.into(), model: model.into(), config, profile,
+                persona, current: text.into(), turns: grouped, references: vec![], memories: vec![],
+                excerpts: vec![], filtered_turns: filtered, recall_notes,
+            });
         }
         let focus = if text.len() <= 4096 && query::missing_subject(text) {
             query::recent_user_focus(&store, &scope, conv).map_err(privacy_error)?
@@ -674,8 +723,8 @@ impl Db {
         {
             return Err(ContextError::Stale);
         }
-        store
-            .check_chat_privacy(
+        let evidence_restrictions = store
+            .checked_chat_restrictions(
                 &p.scope,
                 &p.conversation,
                 p.wire
@@ -684,7 +733,25 @@ impl Db {
                     .map(|m| m.content.as_str()),
             )
             .map_err(privacy_error)?;
-        let evidence_restrictions = store.restrictions(&p.scope).map_err(privacy_error)?;
+        if !LEGACY_MEMORY_ENABLED {
+            if !evidence_restrictions.holds.is_empty() && !p.sources.is_empty() {
+                return Err(ContextError::Stale);
+            }
+            for source in &p.sources {
+                if source.kind != "message" || evidence_restrictions.messages.contains(&source.id) {
+                    return Err(ContextError::Stale);
+                }
+                let message = store.raw_message(&p.scope, &source.id).map_err(privacy_error)?;
+                if message.conversation_id != p.conversation
+                    || message.revision != source.revision
+                    || message.role != source.message.role
+                    || message.content != source.message.content
+                {
+                    return Err(ContextError::Stale);
+                }
+            }
+            return Ok(());
+        }
         for batch in p.sources.chunks(100) {
             let view = store
                 .read_view(
@@ -811,13 +878,14 @@ impl Db {
         // Exact selected source references, including current user input; no duplicate body.
         if !p.replayable || self
             .memory_store()
-            .matches_restricted_text(&p.scope, &p.current)
+            .chat_restrictions(&p.scope)
+            .and_then(|r| r.contains_protected_text(&p.current))
             .map_err(|e| e.to_string())?
         {
             for mid in [&user, &assistant] {
                 tx.execute("INSERT INTO message_ai_state(message_id,bot_id,ai_allowed,evidence_allowed) VALUES(?,?,0,0)",params![mid,p.scope.id()]).map_err(|_|"保存新提及的整理限制失败。")?;
             }
-        } else {
+        } else if LEGACY_MEMORY_ENABLED {
             self.memory_store().quarantine_live_cognition_counter(&p.scope, &user, &p.current)
                 .map_err(|e| e.to_string())?;
         }

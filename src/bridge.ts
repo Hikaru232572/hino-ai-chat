@@ -38,6 +38,7 @@ import type {
   CodexTask,
   CodexTaskChanged,
   Reminder,
+  BaiShouMemoryStatus,
 } from "./types";
 
 export const desktop = isTauri();
@@ -57,6 +58,11 @@ const preview: Snapshot = {
   lastConversationId: null,
 };
 export const bridge = {
+  baishouMemoryStatus: () => invoke<BaiShouMemoryStatus>("baishou_memory_status"),
+  setBaiShouMemoryEnabled: (enabled: boolean) =>
+    invoke<BaiShouMemoryStatus>("set_baishou_memory_enabled", { enabled }),
+  startBaiShou: () => invoke("baishou_status"),
+  recoverBaiShou: () => invoke("clear_stale_lock_and_restart", { confirmedExclusive: true }),
   interpretMemoryControl: (
     botId: string,
     conversationId: string | null,

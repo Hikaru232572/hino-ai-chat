@@ -1,7 +1,7 @@
 //! Per-turn Anthropic wire boundary used by both bundled Agent transports.
 use crate::{
     agent_models::RuntimeModel, api, chat::AppState, context::PreparedContext,
-    dispatch::RequestDispatcher,
+    dispatch::RequestDispatcher, models::WireMessage,
 };
 use axum::{
     body::{Body, Bytes},
@@ -10,7 +10,7 @@ use axum::{
     response::{IntoResponse, Response},
     Router,
 };
-use std::{future::Future, net::Ipv4Addr};
+use std::{future::Future, net::Ipv4Addr, sync::OnceLock};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -77,6 +77,7 @@ impl AgentEgress {
         prepared: &PreparedContext,
         model: &RuntimeModel,
         cancel: &CancellationToken,
+        mut reference: Option<(&WireMessage, &OnceLock<String>)>,
         resolve: F,
     ) -> Result<String, String>
     where
@@ -100,7 +101,7 @@ impl AgentEgress {
                 body,
                 reply,
             } = incoming;
-            let allowed_payload = !prepared.allows_remote_history()
+            let allowed_payload = (crate::memory::LEGACY_MEMORY_ENABLED && !prepared.allows_remote_history())
                 || body.is_empty()
                 || serde_json::from_slice::<serde_json::Value>(&body)
                     .ok()
@@ -113,6 +114,21 @@ impl AgentEgress {
                 );
                 continue;
             }
+            // Add the reference once, to the request carrying the exact submitted
+            // prompt. The original Agent prompt and later tool requests stay intact.
+            let with_reference = if uri.path() == "/v1/messages" {
+                reference
+                    .and_then(|(message, prompt)| augment_messages(&body, prompt.get()?, message))
+            } else {
+                None
+            };
+            let body = match with_reference {
+                Some(body) => {
+                    reference = None;
+                    body
+                }
+                None => body,
+            };
             let recipient = format!(
                 "{base}{}",
                 uri.path_and_query()
@@ -207,6 +223,24 @@ impl AgentEgress {
         }
         Err("Agent 模型出站屏障已停止。".into())
     }
+}
+
+fn augment_messages(body: &[u8], prompt: &str, reference: &WireMessage) -> Option<Bytes> {
+    let mut payload: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let messages = payload["messages"].as_array_mut()?;
+    let index = messages.iter().rposition(|message| {
+        if message["role"] != "user" {
+            return false;
+        }
+        let content = &message["content"];
+        content.as_str() == Some(prompt)
+            || content.as_array().is_some_and(|parts| {
+                !parts.iter().any(|part| part["type"] == "tool_result")
+                    && parts.iter().any(|part| part["type"] == "text" && part["text"] == prompt)
+            })
+    })?;
+    messages.insert(index, serde_json::to_value(reference).ok()?);
+    Some(serde_json::to_vec(&payload).ok()?.into())
 }
 
 async fn receive(

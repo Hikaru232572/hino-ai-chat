@@ -58,6 +58,7 @@ interface State {
   theme: Theme;
   agentPermissionMode: AgentPermissionMode;
   agentRuntime: AgentRuntime;
+  legacyMemoryEnabled: boolean;
   runtimeBusy: boolean;
   active: Active | null;
   navVersion: number;
@@ -184,6 +185,7 @@ export const useChat = create<State>((set, get) => ({
   theme: "system",
   agentPermissionMode: "requestApproval",
   agentRuntime: "sdk",
+  legacyMemoryEnabled: false,
   runtimeBusy: false,
   active: null,
   navVersion: 0,
@@ -211,6 +213,7 @@ export const useChat = create<State>((set, get) => ({
         selectedModel: CLAUDE_CODE_MODEL_ID,
         agentPermissionMode: data.agentPermissionMode ?? "requestApproval",
         agentRuntime: data.agentRuntime ?? "sdk",
+        legacyMemoryEnabled: data.legacyMemoryEnabled === true,
       });
       await get().enterBot(
         data.bots.some((b) => b.id === data.lastBotId)
@@ -393,8 +396,9 @@ export const useChat = create<State>((set, get) => ({
     const source = draftKey(bot, origin.current);
     const text = origin.drafts[source];
     const model = CLAUDE_CODE_MODEL_ID;
-    if (origin.controlBusy && mightMemoryControl(text ?? "")) return;
+    if (origin.legacyMemoryEnabled && origin.controlBusy && mightMemoryControl(text ?? "")) return;
     if (
+      origin.legacyMemoryEnabled &&
       text?.trim() &&
       mightMemoryControl(text) &&
       !origin.controlBusy &&

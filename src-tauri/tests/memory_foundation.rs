@@ -1,3 +1,4 @@
+#![cfg(feature = "legacy-memory")]
 use hino_chat_core::db::Db;
 use hino_chat_core::memory::*;
 use rusqlite::{types::Value, Connection, OpenFlags};

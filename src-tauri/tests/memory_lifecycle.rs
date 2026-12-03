@@ -1,4 +1,5 @@
 //! Stage 5: synthetic databases only, no installed data or paid API.
+#![cfg(feature = "legacy-memory")]
 use hino_chat_core::{db::Db, memory::*};
 use rusqlite::Connection;
 struct Fixture {

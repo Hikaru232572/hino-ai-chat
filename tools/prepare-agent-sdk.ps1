@@ -9,6 +9,17 @@ $LockFile = Join-Path $RepoRoot "tools\agent-sdk.lock.json"
 $NodeVersion = "24.18.0"
 $SdkVersion = "0.3.317"
 
+function Get-PathSha256($FilePath) {
+  $stream = [IO.File]::OpenRead($FilePath)
+  $sha256 = [Security.Cryptography.SHA256]::Create()
+  try {
+    return [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace("-", "").ToLowerInvariant()
+  } finally {
+    $sha256.Dispose()
+    $stream.Dispose()
+  }
+}
+
 function Get-NodeSha256 {
   $sums = Invoke-WebRequest -Uri "https://nodejs.org/dist/v$NodeVersion/SHASUMS256.txt" -UseBasicParsing
   $line = ($sums.Content -split "`n") |
@@ -24,10 +35,12 @@ if (-not (Test-Path (Join-Path $AgentDir "bridge.mjs"))) {
 }
 
 $NodeExe = Join-Path $AgentDir "node.exe"
+$Pinned = if (Test-Path $LockFile) { Get-Content $LockFile -Raw | ConvertFrom-Json }
 $NodeOk = $false
 if (Test-Path $NodeExe) {
   $current = (& $NodeExe --version).Trim()
-  $NodeOk = ($current -eq "v$NodeVersion")
+  $NodeOk = ($current -eq "v$NodeVersion") -and (!$Pinned -or
+    ($Pinned.nodeVersion -eq $NodeVersion -and (Get-PathSha256 $NodeExe) -eq $Pinned.nodeSha256))
 }
 $NodeSha = $null
 if (-not $NodeOk) {
@@ -40,7 +53,7 @@ if (-not $NodeOk) {
   )) {
     curl.exe -sS -L --fail --max-time 600 -o $tmp $url
     if ($LASTEXITCODE -eq 0) {
-      $actual = (Get-FileHash $tmp -Algorithm SHA256).Hash.ToLower()
+      $actual = Get-PathSha256 $tmp
       if ($actual -eq $NodeSha) {
         $downloaded = $true
         break
@@ -58,7 +71,7 @@ if ((& $NodeExe --version).Trim() -ne "v$NodeVersion") {
   throw "内置 Node 版本校验失败"
 }
 if (-not $NodeSha) {
-  $NodeSha = (Get-FileHash $NodeExe -Algorithm SHA256).Hash.ToLower()
+  $NodeSha = Get-PathSha256 $NodeExe
 }
 
 $SdkDir = Join-Path $AgentDir "node_modules\@anthropic-ai\claude-agent-sdk"
@@ -89,6 +102,14 @@ if ($SdkPackage.version -ne $SdkVersion) { throw "SDK 版本不是 $SdkVersion" 
 $Cli = Join-Path $AgentDir "node_modules\@anthropic-ai\claude-agent-sdk-win32-x64\claude.exe"
 if (-not (Test-Path $Cli)) { throw "缺少 Claude Code CLI：$Cli" }
 $CliVersion = (Get-Item $Cli).VersionInfo.FileVersion
+$PlatformPackage = Join-Path $AgentDir "node_modules\@anthropic-ai\claude-agent-sdk-win32-x64\package.json"
+if ($Pinned -and $Pinned.nodeVersion -eq $NodeVersion -and $Pinned.nodeSha256 -eq $NodeSha -and
+    $Pinned.sdkVersion -eq $SdkVersion -and $Pinned.platformVersion -eq $SdkVersion -and
+    $Pinned.cliVersion -eq $CliVersion -and (Test-Path $PlatformPackage) -and
+    ((Get-Content $PlatformPackage -Raw | ConvertFrom-Json).version -eq $SdkVersion)) {
+  Write-Host "Agent SDK ready: node v$NodeVersion, sdk $SdkVersion, cli $CliVersion"
+  return
+}
 
 $SdkIntegrity = (npm view "@anthropic-ai/claude-agent-sdk@$SdkVersion" dist.integrity).Trim()
 $PlatformIntegrity = (npm view "@anthropic-ai/claude-agent-sdk-win32-x64@$SdkVersion" dist.integrity).Trim()

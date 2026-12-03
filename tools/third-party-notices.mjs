@@ -83,6 +83,14 @@ for (const pkg of metadata.packages) {
     `${pkg.repository ?? pkg.source ?? ""}\nUnmodified source: https://crates.io/api/v1/crates/${pkg.name}/${pkg.version}/download`,
   );
 }
+const baishouLegal = "src-tauri/resources/baishou/legal";
+if (fs.existsSync(baishouLegal)) {
+  for (const file of ["README.txt", "RUNTIME-DEPENDENCY-NOTICES.txt", "BUNDLED-DEPENDENCY-NOTICES.txt"]) {
+    const source = path.join(baishouLegal, file);
+    if (!fs.existsSync(source)) throw new Error(`Missing BaiShou notice: ${source}`);
+    sections.push(`\n${"=".repeat(72)}\n${file}\n${fs.readFileSync(source, "utf8")}`);
+  }
+}
 fs.mkdirSync("resources", { recursive: true });
 fs.writeFileSync(
   "resources/THIRD_PARTY_NOTICES.txt",
