@@ -127,7 +127,7 @@ fn interrupted_migration_and_cutover_reopen_on_the_last_committed_selection() {
     let db = Db::open(&candidate).unwrap();
     runner.initialize(&db).unwrap();
     recovery::integrity(&candidate).unwrap();
-    assert_eq!(schema(&candidate), 23);
+    assert_eq!(schema(&candidate), 26);
     assert_eq!(
         db.messages("old-chat", None).unwrap()[0].content,
         "合成旧历史"

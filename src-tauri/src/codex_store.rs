@@ -1,6 +1,6 @@
 //! Durable Codex delegation records. Enqueue/claim/finish only; the serial
 //! worker and CLI launch live in crate::codex_jobs.
-use crate::{context::PreparedContext, db::Db, models::*};
+use crate::{attachments::ScopedAttachment, context::PreparedContext, db::Db, models::*};
 use rusqlite::{params, OptionalExtension, Row};
 use serde::Serialize;
 
@@ -59,12 +59,29 @@ impl Db {
         self.validate_context(p).map_err(|e| e.to_string())?;
         let time = now();
         let task_id = id();
-        self.conn
+        let tx = self.conn.unchecked_transaction().map_err(err)?;
+        tx
             .execute(
                 "INSERT INTO codex_tasks(id,bot_id,conversation_id,task,project_path,status,privacy_epoch,created_at,updated_at) VALUES(?,?,?,?,?,'queued',?,?,?)",
                 params![task_id, p.scope.id(), p.conversation, task, project_path, p.versions.privacy_epoch, time, time],
             )
             .map_err(err)?;
+        if let Some(assistant) = p.submitted_assistant_id() {
+            tx.execute(
+                "INSERT INTO codex_attachment_origins(task_id,assistant_message_id,dependency_count)
+                 SELECT ?1,?2,(SELECT count(*) FROM attachment_dependencies WHERE message_id=?2)
+                 WHERE EXISTS(SELECT 1 FROM attachment_dependencies WHERE message_id=?2)",
+                params![task_id, assistant],
+            )
+            .map_err(err)?;
+            tx.execute(
+                "INSERT INTO codex_task_attachment_sources(task_id,attachment_id,source_message_id)
+                 SELECT ?1,attachment_id,source_message_id FROM attachment_dependencies WHERE message_id=?2",
+                params![task_id, assistant],
+            )
+            .map_err(err)?;
+        }
+        tx.commit().map_err(err)?;
         Ok(CodexTask {
             id: task_id,
             bot_id: p.scope.id().into(),
@@ -83,7 +100,9 @@ impl Db {
     pub fn list_codex_tasks(&self, bot: &str) -> Result<Vec<CodexTask>, String> {
         let mut st = self
             .conn
-            .prepare(&format!("{SELECT_TASK} WHERE bot_id=? ORDER BY created_at DESC LIMIT 20"))
+            .prepare(&format!(
+                "{SELECT_TASK} WHERE bot_id=? ORDER BY created_at DESC LIMIT 20"
+            ))
             .map_err(err)?;
         let rows = st
             .query_map([bot], row_to_task)
@@ -102,6 +121,44 @@ impl Db {
             .optional()
             .map_err(err)?
             .ok_or_else(|| "未找到该 Codex 任务，或任务不属于当前人物。".into())
+    }
+    // An empty result permits an ordinary task. An attachment-derived task
+    // must still have every source it recorded when it was delegated.
+    pub(crate) fn codex_task_attachment_sources(
+        &self,
+        p: &PreparedContext,
+        task: &CodexTask,
+    ) -> Result<Option<Vec<ScopedAttachment>>, String> {
+        let Some((origin, expected_count)) = self.codex_attachment_origin(&task.id)? else {
+            return Ok(Some(Vec::new()));
+        };
+        if p.conversation != task.conversation_id || !p.allows_remote_history() || expected_count <= 0 {
+            return Ok(None);
+        }
+        let exists = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE id=?1 AND conversation_id=?2)",
+            params![origin, p.conversation],
+            |row| row.get::<_, bool>(0),
+        ).map_err(err)?;
+        if !exists {
+            return Ok(None);
+        }
+        let sources = self.authorized_codex_task_attachments(&p.conversation, &origin, &task.id)?;
+        Ok((sources.len() as i64 == expected_count).then_some(sources))
+    }
+
+    fn codex_attachment_origin(
+        &self,
+        task: &str,
+    ) -> Result<Option<(String, i64)>, String> {
+        self.conn
+            .query_row(
+                "SELECT assistant_message_id,dependency_count FROM codex_attachment_origins WHERE task_id=?",
+                [task],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(err)
     }
     pub fn take_queued_codex_task(&self) -> Result<Option<CodexJob>, String> {
         let tx = self.conn.unchecked_transaction().map_err(err)?;
@@ -123,7 +180,11 @@ impl Db {
         )
         .map_err(err)?;
         let task = tx
-            .query_row(&format!("{SELECT_TASK} WHERE id=?"), [&task_id], row_to_task)
+            .query_row(
+                &format!("{SELECT_TASK} WHERE id=?"),
+                [&task_id],
+                row_to_task,
+            )
             .map_err(err)?;
         let bot = self.bot(&task.bot_id)?;
         tx.commit().map_err(err)?;
@@ -305,6 +366,182 @@ mod tests {
         .unwrap()
     }
 
+    fn add_source(db: &Db, bot: &Bot, user: &str, assistant: &str) -> String {
+        let attachment_id = id();
+        let key = format!("{attachment_id}.txt");
+        let storage = db.attachment_storage().unwrap();
+        std::fs::write(storage.join(&key), b"p").unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO attachments(id,bot_id,source_message_id,name,media_type,byte_size,storage_key,created_at)
+                 VALUES(?1,?2,?3,'来源.txt','text/plain',1,?4,0)",
+                rusqlite::params![attachment_id, bot.id, user, key],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO message_attachments(message_id,attachment_id,position) VALUES(?,?,(SELECT count(*) FROM message_attachments WHERE message_id=?1))",
+                rusqlite::params![user, attachment_id],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO attachment_dependencies(message_id,attachment_id,source_message_id) VALUES(?1,?2,?3)",
+                rusqlite::params![assistant, attachment_id, user],
+            )
+            .unwrap();
+
+        attachment_id
+    }
+
+    fn attachment_task() -> (Db, Bot, PreparedContext, CodexTask, String, String, String) {
+        let (db, bot, conversation, prepared) = setup();
+        // Commit a plain submission; this creates a user + assistant message
+        // and records the submitted assistant id on `prepared`.
+        let (assistant, _turn) = db.commit_context(&prepared, "测试").unwrap();
+        assert_eq!(prepared.submitted_assistant_id(), Some(assistant.as_str()));
+        let user = db
+            .messages(&conversation.id, None)
+            .unwrap()
+            .into_iter()
+            .find(|m| m.role == "user")
+            .expect("submitted turn has a user message")
+            .id;
+
+        let source = add_source(&db, &bot, &user, &assistant);
+        let task = db.enqueue_codex_task(&prepared, "研究来源", "D:\\研究").unwrap();
+        assert!(db.codex_task_attachment_sources(&prepared, &task).unwrap().is_some());
+        (db, bot, prepared, task, user, assistant, source)
+    }
+
+    #[test]
+    fn attachment_origin_task_stays_hidden_after_dependency_wipe() {
+        let (db, _, prepared, task, _, assistant, _) = attachment_task();
+        db.conn.execute("DELETE FROM attachment_dependencies WHERE message_id=?", [&assistant]).unwrap();
+        assert!(!db.codex_task_attachment_sources(&prepared, &task).unwrap().is_some());
+    }
+
+    #[test]
+    fn attachment_task_rejects_an_equal_number_of_replacement_sources() {
+        let (db, bot, prepared, task, user, assistant, original) = attachment_task();
+        db.conn.execute("DELETE FROM attachment_dependencies WHERE message_id=?", [&assistant]).unwrap();
+        let replacement = add_source(&db, &bot, &user, &assistant);
+        assert_ne!(replacement, original);
+        assert!(!db.codex_task_attachment_sources(&prepared, &task).unwrap().is_some(), "a replacement does not validate the original task");
+    }
+
+    #[test]
+    fn attachment_task_allows_extra_sources_after_delegating() {
+        let (db, bot, prepared, task, user, assistant, original) = attachment_task();
+        add_source(&db, &bot, &user, &assistant);
+        let sources = db.codex_task_attachment_sources(&prepared, &task).unwrap()
+            .expect("all of the task sources remain valid");
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].metadata.id, original);
+        assert_eq!(sources[0].source_message_id, user);
+    }
+
+    #[tokio::test]
+    async fn codex_task_tool_inherits_only_original_sources_and_status_omits_text() {
+        let (db, bot, prepared, task, user, assistant, original) = attachment_task();
+        add_source(&db, &bot, &user, &assistant);
+
+        let followup = fresh_prepared(&db, &prepared.conversation);
+        let (recipient, _) = db.commit_context(&followup, "测试").unwrap();
+        let state = crate::chat::AppState::new(Ok(db));
+        let (input, _) = crate::claude::turn_input(&state, &followup, false).unwrap();
+        assert!(input.contains(&task.id));
+        assert!(!input.contains(&task.task));
+
+        let (reply, _receiver) = tokio::sync::oneshot::channel();
+        let call = crate::memory_mcp::Call {
+            name: "get_codex_task".into(),
+            args: serde_json::json!({"task_id": task.id}),
+            reply,
+        };
+        let result = crate::claude::call_tool(
+            &state, &followup, &call, &tokio_util::sync::CancellationToken::new(),
+            &mut |_| Ok(()), false,
+        ).await.unwrap();
+        assert_eq!(result["task"].as_str(), Some(task.task.as_str()));
+        state.with_db(|db| {
+            let sources = db.conn.prepare(
+                "SELECT attachment_id,source_message_id FROM attachment_dependencies WHERE message_id=?",
+            ).unwrap().query_map([recipient], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap().collect::<rusqlite::Result<Vec<(String, String)>>>().unwrap();
+            assert_eq!(sources, [(original, user)]);
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn attachment_task_is_hidden_from_other_conversations_and_ungranted_receivers() {
+        let (db, bot, prepared, task, _, _, _) = attachment_task();
+        let other = db.new_bot_conversation(&bot.id, None).unwrap();
+        let other_context = fresh_prepared(&db, &other.id);
+        assert!(db.codex_task_attachment_sources(&other_context, &task).unwrap().is_none());
+
+        let model = db.save_agent_model(AgentModelInput {
+            id: None,
+            name: "附件授权夹具".into(),
+            provider: "custom".into(),
+            base_url: "http://127.0.0.1:3425".into(),
+            model_id: "claude-sonnet-4-6".into(),
+            api_key: Some("attachment-fixture-key".into()),
+        }).unwrap();
+        db.activate_agent_model(&model.id).unwrap();
+        let ungranted = db.prepare_remote_submission(
+            &prepared.conversation, crate::claude::MODEL, "查看任务", None,
+            &crate::memory::embedding::DenseHits::default(), Default::default(),
+        ).unwrap();
+        assert!(!ungranted.allows_remote_history());
+        assert!(db.codex_task_attachment_sources(&ungranted, &task).unwrap().is_none());
+    }
+
+    #[test]
+    fn attachment_task_remains_available_when_the_same_source_is_rebound() {
+        let (db, _, prepared, task, user, assistant, original) = attachment_task();
+        db.conn.execute("DELETE FROM attachment_dependencies WHERE message_id=?", [&assistant]).unwrap();
+        db.conn.execute(
+            "INSERT INTO attachment_dependencies(message_id,attachment_id,source_message_id) VALUES(?,?,?)",
+            params![assistant, original, user],
+        ).unwrap();
+        assert!(db.codex_task_attachment_sources(&prepared, &task).unwrap().is_some());
+
+        std::fs::remove_file(db.attachment_storage().unwrap().join(format!("{original}.txt"))).unwrap();
+        assert!(db.codex_task_attachment_sources(&prepared, &task).unwrap().is_none());
+    }
+
+    #[test]
+    fn both_v25_schemas_upgrade_without_trusting_old_task_origins() {
+        for counted in [false, true] {
+            let (db, _, prepared, task, _, assistant, _) = attachment_task();
+            db.conn.execute_batch("DROP TABLE codex_task_attachment_sources").unwrap();
+            if !counted {
+                db.conn.execute_batch("ALTER TABLE codex_attachment_origins DROP COLUMN dependency_count").unwrap();
+            }
+            db.conn.pragma_update(None, "user_version", 25).unwrap();
+            crate::migrations::upgrade(&db.conn, None).unwrap();
+            assert_eq!(
+                db.conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(),
+                crate::migrations::CURRENT_SCHEMA,
+            );
+            assert_eq!(
+                db.codex_attachment_origin(&task.id).unwrap(),
+                Some((assistant.clone(), i64::from(counted))),
+            );
+            assert_eq!(db.get_codex_task(prepared.scope.id(), &task.id).unwrap().task, task.task);
+            assert!(db.codex_task_attachment_sources(&prepared, &task).unwrap().is_none());
+
+            let new_task = db.enqueue_codex_task(&prepared, "升级后重新委托", "D:\\研究").unwrap();
+            assert!(db.codex_task_attachment_sources(&prepared, &new_task).unwrap().is_some());
+            let other = db.new_bot_conversation(prepared.scope.id(), None).unwrap();
+            let plain = fresh_prepared(&db, &other.id);
+            let normal_task = db.enqueue_codex_task(&plain, "普通任务", "D:\\研究").unwrap();
+            assert!(db.codex_task_attachment_sources(&plain, &normal_task).unwrap().unwrap().is_empty());
+        }
+    }
+
     #[test]
     fn codex_task_is_pinned_to_bot_and_finish_reports_to_original_conversation() {
         let (db, bot, conversation, prepared) = setup();
@@ -342,7 +579,13 @@ mod tests {
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(5));
         let finished = db
-            .finish_codex_task(&task.id, "completed", Some("结果摘要"), "任务汇报正文", None)
+            .finish_codex_task(
+                &task.id,
+                "completed",
+                Some("结果摘要"),
+                "任务汇报正文",
+                None,
+            )
             .unwrap()
             .unwrap();
         assert_eq!(finished.status, "completed");
@@ -385,7 +628,12 @@ mod tests {
         db.take_queued_codex_task().unwrap();
 
         // Privacy epoch change voids the task and clears recoverable content.
-        db.conn.execute("UPDATE codex_tasks SET error='旧私密错误' WHERE id=?", [&task.id]).unwrap();
+        db.conn
+            .execute(
+                "UPDATE codex_tasks SET error='旧私密错误' WHERE id=?",
+                [&task.id],
+            )
+            .unwrap();
         db.conn
             .execute(
                 "UPDATE bot_memory_state SET privacy_epoch=privacy_epoch+1 WHERE bot_id=?",
@@ -431,10 +679,7 @@ mod tests {
         db.recover_codex_tasks().unwrap();
         let stored = db.get_codex_task(&bot.id, &task.id).unwrap();
         assert_eq!(stored.status, "interrupted");
-        assert_eq!(
-            stored.error.as_deref(),
-            Some("应用已退出，任务未继续执行")
-        );
+        assert_eq!(stored.error.as_deref(), Some("应用已退出，任务未继续执行"));
 
         // Conversation deletion cascades to task records.
         db.conn

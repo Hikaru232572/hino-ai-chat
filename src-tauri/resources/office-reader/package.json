@@ -1,0 +1,12 @@
+{
+  "name": "hino-office-reader",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "mammoth": "1.13.0",
+    "parse5": "8.1.1",
+    "saxes": "6.0.0",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz",
+    "yauzl": "3.4.0"
+  }
+}

@@ -23,6 +23,8 @@ const finish = (code) => {
 };
 
 const HINO_READ = new Set([
+  'mcp__hino_memory__list_chat_attachments',
+  'mcp__hino_memory__read_chat_attachment',
   'mcp__hino_memory__search_hino_memory',
   'mcp__hino_memory__find_weather_locations',
   'mcp__hino_memory__get_weather',

@@ -1,0 +1,57 @@
+{
+  "version": "26.09.0",
+  "binary": {
+    "file": "hino-poppler-26.09.0-0.zip",
+    "sha256": "7a6f256a0ddf7536182246a5733331bf4677cbcc34f4663774947ad34556c8d0",
+    "bytes": 43709956,
+    "urls": [
+      "https://github.com/oschwartz10612/poppler-windows/releases/download/v26.09.0-0/Release-26.09.0-0.zip",
+      "https://ghfast.top/https://github.com/oschwartz10612/poppler-windows/releases/download/v26.09.0-0/Release-26.09.0-0.zip"
+    ],
+    "binFiles": [
+      "deflate.dll",
+      "freetype.dll",
+      "icudt78.dll",
+      "icuuc78.dll",
+      "jpeg8.dll",
+      "lcms2.dll",
+      "Lerc.dll",
+      "libcrypto-3-x64.dll",
+      "libcurl.dll",
+      "liblzma.dll",
+      "libpng16.dll",
+      "libssh2.dll",
+      "msvcp140.dll",
+      "openjp2.dll",
+      "pdfinfo.exe",
+      "pdftoppm.exe",
+      "poppler.dll",
+      "psl-5.dll",
+      "tiff.dll",
+      "vcruntime140.dll",
+      "vcruntime140_1.dll",
+      "zlib.dll",
+      "zstd.dll"
+    ]
+  },
+  "source": {
+    "file": "hino-poppler-26.09.0-source.tar.xz",
+    "sha256": "8059eadb6805340768f138c465b57f8164c92b4a0773c37ef031ea6c0d987b2e",
+    "urls": ["https://poppler.freedesktop.org/poppler-26.09.0.tar.xz"]
+  },
+  "recipe": {
+    "file": "poppler-26.09.0-h924501e_0.conda",
+    "sha256": "bb319f6881d91e175f90a9d33a25313e4cfddc15dd234521519985baf92fefcd",
+    "urls": [
+      "https://conda.anaconda.org/conda-forge/win-64/poppler-26.09.0-h924501e_0.conda"
+    ]
+  },
+  "pslSource": {
+    "file": "hino-libpsl-0.23.1.tar.gz",
+    "sha256": "8fbb03054556498ba9c4cc48fcaa36a4483748c6504a65bdb9ba348f555b0e56",
+    "urls": [
+      "https://github.com/rockdaboot/libpsl/releases/download/0.23.1/libpsl-0.23.1.tar.gz",
+      "https://ghfast.top/https://github.com/rockdaboot/libpsl/releases/download/0.23.1/libpsl-0.23.1.tar.gz"
+    ]
+  }
+}

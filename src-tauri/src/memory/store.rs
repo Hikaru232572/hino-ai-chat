@@ -139,7 +139,7 @@ impl<'a> MemoryStore<'a> {
         })
     }
     pub(crate) fn raw_message(&self, scope: &BotScope, mid: &str) -> Result<SourceMessage> {
-        self.conn.query_row("SELECT m.id,m.conversation_id,m.role,m.content,coalesce(s.revision,1) FROM messages m JOIN conversations c ON c.id=m.conversation_id LEFT JOIN message_ai_state s ON s.message_id=m.id WHERE m.id=? AND c.bot_id=? AND m.status IN ('complete','stopped') AND length(m.content)>0 AND coalesce(s.ai_allowed,1)=1 AND coalesce(s.privacy_cancelled,0)=0 AND coalesce(s.origin,'chat')='chat'",params![mid,scope.id()],|r|Ok(SourceMessage{id:r.get(0)?,conversation_id:r.get(1)?,role:r.get(2)?,content:r.get(3)?,revision:r.get(4)?})).optional()?.ok_or(MemoryError::Restricted)
+        self.conn.query_row("SELECT m.id,m.conversation_id,m.role,m.content,coalesce(s.revision,1) FROM messages m JOIN conversations c ON c.id=m.conversation_id LEFT JOIN message_ai_state s ON s.message_id=m.id WHERE m.id=? AND c.bot_id=? AND m.status IN ('complete','stopped') AND (length(m.content)>0 OR EXISTS(SELECT 1 FROM message_attachments ma WHERE ma.message_id=m.id)) AND coalesce(s.ai_allowed,1)=1 AND coalesce(s.privacy_cancelled,0)=0 AND coalesce(s.origin,'chat')='chat'",params![mid,scope.id()],|r|Ok(SourceMessage{id:r.get(0)?,conversation_id:r.get(1)?,role:r.get(2)?,content:r.get(3)?,revision:r.get(4)?})).optional()?.ok_or(MemoryError::Restricted)
     }
     pub fn sources(&self, scope: &BotScope, memory: &str) -> Result<Vec<SourceRef>> {
         self.inspect(scope, memory)?;

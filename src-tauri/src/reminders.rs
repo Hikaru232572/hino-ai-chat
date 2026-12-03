@@ -521,7 +521,7 @@ pub fn run_reminder_mode(args: &[String]) -> Result<bool, String> {
         .map_err(|e| e.to_string())?;
     conn.pragma_update(None, "foreign_keys", true)
         .map_err(|e| e.to_string())?;
-    let db = Db { conn }; // Never run main-app chat recovery in the reminder helper.
+    let db = Db { conn, attachment_temp_root: Default::default() }; // Skip main-app recovery.
     match db.fire_reminder_if_due(&uuid)? {
         ReminderFire::Show(reminder) => {
             let bot = db.bot(&reminder.bot_id)?;

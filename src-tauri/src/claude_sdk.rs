@@ -166,6 +166,15 @@ pub(crate) fn turn_config_env(
     root: &str, model: &crate::agent_models::RuntimeModel, conversation: &str, local: (&str, &str),
 ) -> Result<Vec<(std::ffi::OsString, std::ffi::OsString)>, String> {
     let mut env = config_env(root, model, Some(conversation))?;
+    if let Some(bin_dir) = crate::attachment_readers::pdf_bin_dir() {
+        let existing = env.iter()
+            .find(|(key, _)| key.to_string_lossy().eq_ignore_ascii_case("PATH"))
+            .map(|(_, value)| value.clone()).unwrap_or_default();
+        env.retain(|(key, _)| !key.to_string_lossy().eq_ignore_ascii_case("PATH"));
+        let path = std::env::join_paths(std::iter::once(bin_dir).chain(std::env::split_paths(&existing)))
+            .map_err(|_| "无法设置 PDF 读取工具的子进程路径。")?;
+        env.push(("PATH".into(), path));
+    }
     let mut no_proxy = String::from("127.0.0.1,localhost,::1");
     env.retain(|(key, value)| {
         match key.to_string_lossy().to_ascii_uppercase().as_str() {
@@ -230,7 +239,7 @@ pub(crate) fn set_resource_dir(path: PathBuf) {
 
 /// Tauri returns verbatim `\\?\` paths on Windows. Node's module loader
 /// misreads those as a drive root, so strip the prefix before spawning it.
-fn plain_path(path: PathBuf) -> PathBuf {
+pub(crate) fn plain_path(path: PathBuf) -> PathBuf {
     let text = path.to_string_lossy();
     if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
         PathBuf::from(format!(r"\\{rest}"))
@@ -517,7 +526,9 @@ pub async fn dispatch(
     let (input, system_prompt) = crate::claude::turn_input(state, prepared, resume.is_some())?;
     let auto_memory = crate::claude::auto_memory_settings(state, prepared)?;
     let settings: Value = serde_json::from_str(&auto_memory).map_err(|e| e.to_string())?;
-    let mut bridge = crate::memory_mcp::Bridge::start().await?;
+    let attachment_tools = state.with_db(|db| crate::attachment_agent::available(db, prepared))?;
+    let mut bridge = crate::memory_mcp::Bridge::start(attachment_tools).await?;
+    let mut attachments = crate::attachment_agent::AttachmentTurn::new();
     let mut secrets = turn_secrets(&model.api_key, &bridge.config)?;
     secrets.push(local.1.to_string());
     let mcp_config: Value =
@@ -530,7 +541,7 @@ pub async fn dispatch(
         "configDir": root_text,
         "resume": resume,
         "sessionId": resume.is_none().then_some(&own_session),
-        "persistSession": prepared.allows_agent_resume(),
+        "persistSession": prepared.allows_agent_resume() && !attachment_tools,
         "model": model.model,
         "effort": model.magpie.as_ref().and_then(|binding| binding.effort.as_deref()),
         "env": turn_config_env(&root_text, model, &prepared.conversation, local)?.into_iter()
@@ -610,7 +621,11 @@ pub async fn dispatch(
                 request = bridge.requests.recv() => {
                     let request = request.ok_or("本轮记忆 MCP 服务已中断。")?;
                     state.with_db(|db| db.validate_context(prepared).map_err(|e| e.to_string()))?;
-                    let result = crate::claude::call_tool(state, prepared, &request, cancel, on_event, true).await;
+                    let result = if crate::attachment_agent::is_attachment_tool(&request.name) {
+                        attachments.call(state, prepared, &own_session, &request, cancel).await
+                    } else {
+                        crate::claude::call_tool(state, prepared, &request, cancel, on_event, true).await
+                    };
                     RequestDispatcher::send_agent_tool_reply(
                         state, prepared, cancel, &request.name, request.reply, result,
                     )?;
@@ -762,7 +777,7 @@ pub async fn dispatch(
         return Err("内嵌 Agent 未返回回复正文。".into());
     }
     state.with_db(|db| {
-        if crate::memory::remote::contains_credential(&output.text) {
+        if attachment_tools || crate::memory::remote::contains_credential(&output.text) {
             db.mark_sdk_context_pending(&session)
         } else {
             db.save_agent_session(prepared, &session, &fingerprint)

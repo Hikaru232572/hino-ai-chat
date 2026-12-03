@@ -1,6 +1,7 @@
 //! Short synchronous chat snapshot / commit operations. No network waits.
 use crate::{
     api::normalize_base,
+    attachments::AttachmentSubmission,
     context::*,
     db::Db,
     memory::{
@@ -207,7 +208,9 @@ impl Db {
             .map_err(|_| "删除对话执行目录设置失败。")?;
         tx.execute("DELETE FROM conversations WHERE id=?", [conv])
             .map_err(|_| "删除对话失败。")?;
-        tx.commit().map_err(|_| "提交对话删除失败。".into())
+        tx.commit().map_err(|_| "提交对话删除失败。")?;
+        self.cleanup_attachment_files();
+        Ok(())
     }
     pub fn chat_profile(&self, model: &str) -> Result<ModelProfile, ContextError> {
         self.profile_config(model).map(|(profile, _)| profile)
@@ -373,6 +376,12 @@ impl Db {
     pub(crate) fn prepare_remote_chat_ranked(
         &self, conv: &str, model: &str, text: &str, compatibility: Option<&str>, dense: &DenseHits,
     ) -> Result<PreparedContext, ContextError> {
+        self.prepare_remote_submission(conv, model, text, compatibility, dense, AttachmentSubmission::default())
+    }
+    pub(crate) fn prepare_remote_submission(
+        &self, conv: &str, model: &str, text: &str, compatibility: Option<&str>, dense: &DenseHits,
+        submission: AttachmentSubmission,
+    ) -> Result<PreparedContext, ContextError> {
         let bot = self.conversation_bot(conv).map_err(|_| ContextError::Stale)?;
         let policy = self.remote_chat_policy(&bot, model).map_err(|_| ContextError::Invalid)?;
         let mut recall_budget = RecallBudget::default();
@@ -382,7 +391,9 @@ impl Db {
             contains_credential(&source.message.content)
                 || source.evidence.as_ref().and_then(|e| e.topic_key.as_deref()).is_some_and(contains_credential)
         }
-        input.turns.retain(|turn| !turn.iter().any(protected));
+        input.turns.retain(|turn| !turn.iter().any(|source| {
+            protected(source) || submission.retry_user_id.as_ref() == Some(&source.id)
+        }));
         input.references.retain(|source| !protected(source));
         let store = self.memory_store();
         input.memories.retain(|source| {
@@ -401,7 +412,7 @@ impl Db {
         if crate::memory::remote::contains_credential(text) {
             input.recall_notes.push("本轮输入含可识别的凭证格式，后续不会自动提供此轮内容。".into());
         }
-        let mut prepared = crate::context::ContextAssembler::assemble(input, compatibility)?;
+        let mut prepared = crate::context::ContextAssembler::assemble_submission(input, compatibility, submission)?;
         prepared.replayable = !crate::memory::remote::contains_credential(text)
             && !store.matches_restricted_text(&prepared.scope, text).map_err(privacy_error)?;
         if model == crate::claude::MODEL {
@@ -497,6 +508,7 @@ impl Db {
         for ids in raw_turns {
             let messages: Vec<_> = ids.iter().filter_map(|id| legal.remove(id)).collect();
             if messages.len() != 2 || messages[0].role != "user" || messages[1].role != "assistant"
+                || messages.iter().any(|message| !self.attachment_sources_valid(conv, &message.id).unwrap_or(false))
             {
                 filtered += 1;
                 continue;
@@ -684,6 +696,11 @@ impl Db {
                     .map(|m| m.content.as_str()),
             )
             .map_err(privacy_error)?;
+        if let Some(assistant) = p.submitted_assistant_id() {
+            if !self.attachment_sources_valid(&p.conversation, assistant).map_err(|_| ContextError::Stale)? {
+                return Err(ContextError::Stale);
+            }
+        }
         let evidence_restrictions = store.restrictions(&p.scope).map_err(privacy_error)?;
         for batch in p.sources.chunks(100) {
             let view = store
@@ -784,42 +801,76 @@ impl Db {
         p: &PreparedContext,
         label: &str,
     ) -> Result<(String, String), String> {
+        self.commit_submission(p, label).map(|(assistant, turn, _)| (assistant, turn))
+    }
+
+    pub(crate) fn commit_submission(
+        &self,
+        p: &PreparedContext,
+        label: &str,
+    ) -> Result<(String, String, String), String> {
         self.validate_context(p).map_err(|e| e.to_string())?;
+        let submission = &p.attachment_submission;
+        submission.validate()?;
+        if !submission.ids.is_empty() && (!p.replayable || p.model != crate::claude::MODEL) {
+            return Err("当前输入或模型设置无法发送附件。".into());
+        }
         let tx = self
             .conn
             .unchecked_transaction()
             .map_err(|_| "本地数据库事务失败。")?;
-        let title = p
-            .current
-            .trim()
-            .chars()
-            .take(28)
-            .collect::<String>()
-            .replace(['\n', '\r'], " ");
+        let attachments = self.submission_attachments(&p.conversation, p.scope.id(), submission)?;
+        let retry = submission.retry_user_id.as_deref().map(|user| {
+            self.load_retry_turn(&p.conversation, user)
+        }).transpose()?;
+        let title_source = if p.current.trim().is_empty() {
+            attachments.first().map_or("", |attachment| attachment.name.as_str())
+        } else {
+            p.current.trim()
+        };
+        let title = title_source.chars().take(28).collect::<String>().replace(['\n', '\r'], " ");
         tx.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![format!("last_conversation:{}",p.scope.id()),p.conversation]).map_err(|_|"本地数据库操作失败。")?;
         let model = (p.model != crate::claude::MODEL).then_some(p.model.as_str());
         if tx.execute("UPDATE conversations SET title=CASE WHEN NOT EXISTS(SELECT 1 FROM messages WHERE conversation_id=?1) THEN ?2 ELSE title END,model_entry_id=?3,updated_at=?4 WHERE id=?1",params![p.conversation,title,model,now()]).map_err(|_|"本地数据库操作失败。")?==0 {return Err("这段对话已删除。".into());}
-        let turn = id();
-        let assistant = id();
-        let user = id();
-        for (mid, role, content, status) in [
-            (&user, "user", p.current.as_str(), "complete"),
-            (&assistant, "assistant", "", "streaming"),
-        ] {
-            tx.execute("INSERT INTO messages(id,conversation_id,turn_id,role,content,status,model_label,created_at) VALUES(?,?,?,?,?,?,?,?)",params![mid,p.conversation,turn,role,content,status,label,now()]).map_err(|_|"写入消息失败。")?;
-        }
+        let (assistant, turn, user) = if let Some(retry) = &retry {
+            if retry.text != p.current || retry.attachment_ids != submission.ids {
+                return Err("原消息已变化，无法重试。".into());
+            }
+            tx.execute("UPDATE messages SET content='',status='streaming',model_label=?,error=NULL WHERE id=?",
+                params![label,retry.assistant_id]).map_err(|_|"重试消息失败。")?;
+            for statement in [
+                "DELETE FROM message_context_links WHERE assistant_message_id=?",
+                "DELETE FROM attachment_dependencies WHERE message_id=?",
+            ] {
+                tx.execute(statement, [&retry.assistant_id]).map_err(|_| "无法重置上一轮回复的来源。")?;
+            }
+            tx.execute("UPDATE agent_contexts SET pending_cleanup=1 WHERE conversation_id=?", [&p.conversation])
+                .map_err(|_| "无法重置上一轮模型会话。")?;
+            tx.execute("DELETE FROM agent_sessions WHERE conversation_id=?", [&p.conversation])
+                .map_err(|_| "无法重置上一轮模型会话。")?;
+            (retry.assistant_id.clone(), retry.turn_id.clone(), retry.user_id.clone())
+        } else {
+            let assistant = id();
+            let turn = id();
+            let user = submission.submission_id.clone().unwrap_or_else(id);
+            for (mid, role, content, status) in [
+                (&user, "user", p.current.as_str(), "complete"),
+                (&assistant, "assistant", "", "streaming"),
+            ] {
+                tx.execute("INSERT INTO messages(id,conversation_id,turn_id,role,content,status,model_label,created_at) VALUES(?,?,?,?,?,?,?,?)",params![mid,p.conversation,turn,role,content,status,label,now()]).map_err(|_|"写入消息失败，可能已提交过此草稿。")?;
+            }
+            self.attach_user_message(&tx, p.scope.id(), &p.conversation, &user, submission)?;
+            (assistant, turn, user)
+        };
         // Exact selected source references, including current user input; no duplicate body.
-        if !p.replayable || self
+        let newly_restricted = retry.is_none() && (!p.replayable || self
             .memory_store()
             .matches_restricted_text(&p.scope, &p.current)
-            .map_err(|e| e.to_string())?
-        {
+            .map_err(|e| e.to_string())?);
+        if newly_restricted {
             for mid in [&user, &assistant] {
                 tx.execute("INSERT INTO message_ai_state(message_id,bot_id,ai_allowed,evidence_allowed) VALUES(?,?,0,0)",params![mid,p.scope.id()]).map_err(|_|"保存新提及的整理限制失败。")?;
             }
-        } else {
-            self.memory_store().quarantine_live_cognition_counter(&p.scope, &user, &p.current)
-                .map_err(|e| e.to_string())?;
         }
         let mut links: Vec<_> = p
             .sources
@@ -836,12 +887,24 @@ impl Db {
                 )
             })
             .collect();
-        links.push(("message", &user, 1));
+        let user_revision: i64 = tx.query_row(
+            "SELECT coalesce((SELECT revision FROM message_ai_state WHERE message_id=?),1)",
+            [&user], |row| row.get(0),
+        ).map_err(|_| "读取用户消息版本失败。")?;
+        links.push(("message", &user, user_revision));
         for (kind, reference, revision) in links {
             tx.execute("INSERT INTO message_context_links(bot_id,assistant_message_id,kind,source_ref,source_version) VALUES(?,?,?,?,?)",params![p.scope.id(),assistant,kind,reference,revision]).map_err(|_|"写入上下文来源失败。")?;
         }
+        let attachment_derived = self.inherit_attachment_dependencies(
+            &tx, p.scope.id(), &p.conversation, &user, &assistant, &p.sources,
+        )?;
+        if retry.is_none() && !newly_restricted && !attachment_derived {
+            self.memory_store().quarantine_live_cognition_counter(&p.scope, &user, &p.current)
+                .map_err(|e| e.to_string())?;
+        }
         tx.commit().map_err(|_| "提交消息失败。")?;
-        Ok((assistant, turn))
+        let _ = p.submitted_assistant.set(assistant.clone());
+        Ok((assistant, turn, user))
     }
     pub fn finish_private(&self, assistant: &str, content: &str) -> Result<(), String> {
         let tx = self

@@ -6,7 +6,7 @@
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://127.0.0.1:1420",
-    "beforeBuildCommand": "npm run build && powershell -NoProfile -ExecutionPolicy Bypass -File tools/prepare-agent-sdk.ps1",
+    "beforeBuildCommand": "powershell -NoProfile -ExecutionPolicy Bypass -File tools/prepare-attachment-readers.ps1 && npm run build && powershell -NoProfile -ExecutionPolicy Bypass -File tools/prepare-agent-sdk.ps1",
     "frontendDist": "../dist"
   },
   "app": {
@@ -32,7 +32,13 @@
       "../resources/THIRD_PARTY_NOTICES.txt",
       "resources/agent-sdk/bridge.mjs",
       "resources/agent-sdk/node.exe",
-      "resources/agent-sdk/node_modules/**/*"
+      "resources/agent-sdk/node_modules/**/*",
+      "resources/office-reader/reader.mjs",
+      "resources/office-reader/node_modules/**/*",
+      "resources/pdf-runtime/Library/bin/*",
+      "resources/pdf-runtime/notices/*",
+      "resources/pdf-runtime/share/poppler/**/*",
+      "resources/pdf-runtime/source/**/*"
     ],
     "targets": ["nsis"],
     "icon": ["icons/icon.ico", "icons/32x32.png", "icons/128x128.png"],

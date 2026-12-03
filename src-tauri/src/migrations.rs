@@ -4,7 +4,7 @@ use rusqlite::{types::ValueRef, Connection, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-pub(crate) const CURRENT_SCHEMA: i64 = 23;
+pub(crate) const CURRENT_SCHEMA: i64 = 26;
 fn db_error(_: rusqlite::Error) -> String {
     "数据库升级失败；已回滚，请保留原数据和备份。".into()
 }
@@ -109,6 +109,16 @@ impl Snapshot {
         }
         if version >= 23 {
             names.extend(["memory_cognition_key", "memory_cognition_signals", "memory_cognition_reviews"]);
+        }
+        if version >= 24 {
+            names.extend(["attachments", "message_attachments", "attachment_dependencies",
+                "attachment_native_sources", "attachment_file_cleanup"]);
+        }
+        if version >= 25 {
+            names.push("codex_attachment_origins");
+        }
+        if version >= 26 {
+            names.push("codex_task_attachment_sources");
         }
         for name in names {
             if name == "bots" && version < 2 {
@@ -312,6 +322,28 @@ fn migrate(c: &Connection, version: i64, path: Option<&Path>) -> Result<(), Stri
         tx.execute_batch(include_str!("../migrations/023_memory_cognition.sql"))
             .map_err(db_error)?;
     }
+    if version < 24 {
+        tx.execute_batch(include_str!("../migrations/024_attachments.sql"))
+            .map_err(db_error)?;
+    }
+    if version < 25 {
+        tx.execute_batch(include_str!("../migrations/025_attachment_task_scope.sql"))
+            .map_err(db_error)?;
+    }
+    if version < 26 {
+        // The first v25 candidate did not have dependency_count. Preserve
+        // those origins but give them no authority to disclose legacy tasks.
+        let has_count: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('codex_attachment_origins') WHERE name='dependency_count')",
+            [], |row| row.get(0),
+        ).map_err(db_error)?;
+        if !has_count {
+            tx.execute_batch("ALTER TABLE codex_attachment_origins ADD COLUMN dependency_count INTEGER NOT NULL DEFAULT 0")
+                .map_err(db_error)?;
+        }
+        tx.execute_batch(include_str!("../migrations/026_codex_attachment_sources.sql"))
+            .map_err(db_error)?;
+    }
     before.verify(&tx)?;
     integrity(&tx)?;
     if version == 1 {
@@ -391,7 +423,17 @@ mod tests {
         conn.execute_batch(include_str!("../migrations/020_memory_embeddings.sql")).unwrap();
         // Remove the additive objects introduced after v20 before replaying the upgrade.
         conn.execute_batch(
-            "DROP TRIGGER memory_cognition_root_edit;
+            "DROP TRIGGER invalidate_attachment_native_after_source_revoke;
+             DROP TRIGGER invalidate_attachment_native_before_source_delete;
+             DROP TRIGGER queue_attachment_file_cleanup;
+             DROP TABLE attachment_native_sources;
+             DROP TABLE attachment_dependencies;
+             DROP TABLE message_attachments;
+             DROP TABLE attachments;
+             DROP TABLE attachment_file_cleanup;
+             DROP TABLE codex_task_attachment_sources;
+             DROP TABLE codex_attachment_origins;
+             DROP TRIGGER memory_cognition_root_edit;
              DROP TRIGGER memory_cognition_root_delete;
              DROP INDEX memory_cognition_items;
              DROP TABLE memory_cognition_reviews;

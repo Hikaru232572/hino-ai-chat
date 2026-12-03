@@ -391,6 +391,10 @@ pub async fn send_message(
     text: String,
     compatibility_binding: Option<String>,
     permission_mode: Option<crate::tool_permission::AgentPermissionMode>,
+    attachment_ids: Option<Vec<String>>,
+    attachment_draft_id: Option<String>,
+    attachment_submission_id: Option<String>,
+    retry_turn_id: Option<String>,
     on_response: Channel<ChatEvent>,
 ) -> Result<(), String> {
     chat::send(
@@ -400,6 +404,12 @@ pub async fn send_message(
         text,
         compatibility_binding,
         permission_mode.unwrap_or_default(),
+        crate::attachments::AttachmentSubmission {
+            ids: attachment_ids.unwrap_or_default(),
+            draft_id: attachment_draft_id,
+            submission_id: attachment_submission_id,
+            retry_user_id: retry_turn_id,
+        },
         on_response,
     )
     .await

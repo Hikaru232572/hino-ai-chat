@@ -32,11 +32,15 @@ import {
   Pencil,
   BookOpen,
   FolderOpen,
+  Paperclip,
+  RefreshCw,
 } from "lucide-react";
 import { draftKey, useChat } from "./state/chat";
 import { shouldSend } from "./state/reducer";
+import { MAX_DRAFT_ATTACHMENTS, retryableAttachmentTurn } from "./state/attachments";
+import { useNativeFileDrop } from "./nativeFileDrop";
 import { bridge, desktop } from "./bridge";
-import type { AgentModel, AgentPermissionMode, MagpieStatus } from "./types";
+import type { AgentModel, AgentPermissionMode, AttachmentLocation, MagpieStatus } from "./types";
 import { modelEfforts } from "./components/magpie";
 import Settings from "./components/Settings";
 import {
@@ -57,6 +61,10 @@ import CodexTaskList from "./components/CodexTaskList";
 import ReminderList from "./components/ReminderList";
 import ConversationSearch from "./components/ConversationSearch";
 import WindowControls from "./components/WindowControls";
+import {
+  AttachmentAction, AttachmentCard, AttachmentPreviewDialog, HistoryAttachmentActions,
+  PendingAttachmentCard, clipboardImages, type PreviewSelection,
+} from "./components/Attachments";
 import { mightMemoryControl } from "./state/memory-controls";
 const MarkdownMessage = lazy(() => import("./components/MarkdownMessage"));
 
@@ -412,6 +420,7 @@ export default function App() {
   const [copied, setCopied] = useState<string | null>(null);
   const [older, setOlder] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
+  const [preview, setPreview] = useState<(PreviewSelection & { scope: string }) | null>(null);
   const composing = useRef(false);
   const scroller = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
@@ -421,7 +430,30 @@ export default function App() {
   const sidebarCloseButton = useRef<HTMLButtonElement>(null);
   const initialized = useRef<Promise<void> | null>(null);
   const messages = s.current ? (s.messages[s.current] ?? []) : [];
-  const draft = s.drafts[draftKey(s.currentBotId, s.current)] ?? "";
+  const scope = draftKey(s.currentBotId, s.current);
+  const draft = s.drafts[scope] ?? "";
+  const attachmentDraft = s.attachmentDrafts[scope];
+  const attachments = attachmentDraft?.items ?? [];
+  const draftBusy = attachments.some((item) => item.state !== "ready" || item.discarding);
+  const attachmentLocked = s.active?.sourceKey === scope &&
+    !!s.active.submittedAttachmentKeys?.length && !s.active.persistedUserMessageId;
+  const previewOpen = preview?.scope === scope;
+  const addAttachmentsEnabled = s.ready && desktop && !attachmentLocked && attachments.length < MAX_DRAFT_ATTACHMENTS;
+  const sidebarOverlay = !collapsed && window.matchMedia("(max-width: 900px)").matches;
+  const acceptsDrop = addAttachmentsEnabled && !sidebarOverlay && !settings && !searchOpen &&
+    !memoryOpen && !workspaceOpen && !botEditor && !deleteId && !previewOpen;
+  const dragActive = useNativeFileDrop("composer", acceptsDrop, (paths) => void s.addAttachmentPaths(paths));
+  const retryableTurn = retryableAttachmentTurn(messages);
+  const canSend = !!(draft.trim() || attachments.length) && !draftBusy && desktop && !s.permissionModeBusy && !modelBusy;
+  useEffect(() => setPreview(null), [scope]);
+  const showAttachment = (selection: PreviewSelection) => setPreview({ ...selection, scope });
+  const openAttachment = async (location: AttachmentLocation) => {
+    try { await bridge.openAttachment(location); }
+    catch (error) {
+      const live = useChat.getState();
+      if (draftKey(live.currentBotId, live.current) === scope) useChat.setState({ error: String(error) });
+    }
+  };
   const permissionLabel =
     s.agentPermissionMode === "assistApproval"
       ? "帮我批准"
@@ -570,7 +602,7 @@ export default function App() {
     return () => window.removeEventListener("keydown", shortcut);
   }, []);
   const submit = () => {
-    if (!modelBusy && draft.trim()) void s.send();
+    if (canSend) void s.send();
   };
   const loadOlder = async () => {
     if (!s.current || !messages.length) return;
@@ -808,7 +840,7 @@ export default function App() {
       </aside>
       <main
         className={`main-panel ${messages.length ? "has-messages" : "is-empty"}`}
-        inert={!collapsed && window.matchMedia("(max-width: 900px)").matches}
+        inert={sidebarOverlay}
       >
         <header
           className="topbar"
@@ -948,14 +980,27 @@ export default function App() {
                         <span className="message-model">{m.modelLabel}</span>
                       </div>
                     )}
-                    <div
-                      className={
-                        m.role === "user" ? "user-bubble" : "assistant-body"
-                      }
-                    >
-                      {m.role === "user" ? (
-                        m.content
-                      ) : m.content ? (
+                    {m.role === "user" ? (
+                      <div className="user-message-content">
+                        {m.content && <div className="user-bubble">{m.content}</div>}
+                        {!!m.attachments?.length && (
+                          <ul className="attachment-list history-attachments" aria-label="消息附件">
+                            {m.attachments.map((attachment) => {
+                              const location = { botId: s.currentBotId, conversationId: m.conversationId, attachmentId: attachment.id };
+                              return (
+                                <AttachmentCard key={attachment.id} attachment={attachment} location={location} onPreview={showAttachment}>
+                                  <HistoryAttachmentActions name={attachment.name} disabled={!addAttachmentsEnabled} onOpen={() => void openAttachment(location)} onReference={() => {
+                                    s.referenceAttachment(m.conversationId, attachment);
+                                    input.current?.focus();
+                                  }} />
+                                </AttachmentCard>
+                              );
+                            })}
+                          </ul>
+                        )}
+                      </div>
+                    ) : <div className="assistant-body">
+                      {m.content ? (
                         <Suspense
                           fallback={<div className="markdown">{m.content}</div>}
                         >
@@ -972,7 +1017,7 @@ export default function App() {
                           <span className="thinking-label">正在思考</span>
                         </div>
                       ) : null}
-                    </div>
+                    </div>}
                     {m.role === "assistant" && (
                       <div className="message-actions">
                         {m.content && (
@@ -1011,6 +1056,11 @@ export default function App() {
                             <AlertCircle size={13} />
                             {m.error}
                           </span>
+                        )}
+                        {m.id === retryableTurn?.assistantId && (
+                          <button type="button" className="text-button attachment-turn-retry" disabled={modeSwitchBusy} onClick={() => void s.retryAttachmentTurn(retryableTurn.userId)}>
+                            <RefreshCw size={14} /> 重试生成
+                          </button>
                         )}
                       </div>
                     )}
@@ -1071,12 +1121,28 @@ export default function App() {
               />
             </div>
             <form
-              className="composer"
+              className={`composer${dragActive ? " composer-drop-active" : ""}`}
+              data-native-file-drop="composer"
               onSubmit={(e) => {
                 e.preventDefault();
                 submit();
               }}
             >
+              {dragActive && <span className="composer-drop-label" role="status">松开以添加附件</span>}
+              {!!attachments.length && (
+                <ul className="attachment-list composer-attachments" aria-label="草稿附件">
+                  {attachments.map((item) => item.state === "ready" ? (
+                    <AttachmentCard key={item.key} attachment={item.attachment} reference={item.reference} onPreview={showAttachment} location={{
+                      botId: s.currentBotId, attachmentId: item.attachment.id,
+                      ...(item.reference && s.current ? { conversationId: s.current } : { draftId: attachmentDraft.id }),
+                    }}>
+                      <AttachmentAction label={`移除${item.name}`} disabled={attachmentLocked || item.discarding} onClick={() => void s.removeDraftAttachment(item.key)}><X size={15} /></AttachmentAction>
+                    </AttachmentCard>
+                  ) : (
+                    <PendingAttachmentCard key={item.key} item={item} onRemove={() => void s.removeDraftAttachment(item.key)} onRetry={() => void s.retryDraftAttachment(item.key)} />
+                  ))}
+                </ul>
+              )}
               <textarea
                 ref={input}
                 value={draft}
@@ -1089,6 +1155,13 @@ export default function App() {
                 }}
                 onCompositionEnd={() => {
                   composing.current = false;
+                }}
+                onPaste={(event) => {
+                  if (!addAttachmentsEnabled) return;
+                  const { images, keepText } = clipboardImages(event.clipboardData);
+                  if (!images.length) return;
+                  if (!keepText) event.preventDefault();
+                  void s.addAttachmentImages(images);
                 }}
                 onKeyDown={(e) => {
                   if (
@@ -1109,6 +1182,11 @@ export default function App() {
               />
               <div className="composer-bottom">
                 <div className="composer-bottom-left">
+                  {desktop && (
+                    <button type="button" className="icon-button composer-attach-button" aria-label="添加附件" title="添加附件（也可拖入文件或粘贴图片）" disabled={!addAttachmentsEnabled} onClick={() => void s.pickAttachments()}>
+                      <Paperclip size={17} />
+                    </button>
+                  )}
                   <Dropdown.Root>
                     <Dropdown.Trigger
                       className="permission-trigger"
@@ -1284,7 +1362,7 @@ export default function App() {
                   )}
                   {s.active ? (
                     <>
-                      {mightMemoryControl(draft) && (
+                      {!attachments.length && mightMemoryControl(draft) && (
                         <button
                           type="button"
                           className="text-button"
@@ -1309,12 +1387,7 @@ export default function App() {
                       className="send-button"
                       aria-label="发送消息"
                       title="发送消息"
-                      disabled={
-                        !draft.trim() ||
-                        !desktop ||
-                        s.permissionModeBusy ||
-                        modelBusy
-                      }
+                      disabled={!canSend}
                     >
                       <ArrowUp size={19} />
                     </button>
@@ -1358,6 +1431,7 @@ export default function App() {
           </div>
         </div>
       </main>
+      {previewOpen && preview && <AttachmentPreviewDialog selection={preview} onClose={() => setPreview(null)} />}
       <ConversationSearch
         open={searchOpen}
         onClose={() => setSearchOpen(false)}

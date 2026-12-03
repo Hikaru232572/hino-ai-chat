@@ -93,6 +93,14 @@ pub struct Conversation {
 }
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
+pub struct Attachment {
+    pub id: String,
+    pub name: String,
+    pub media_type: String,
+    pub byte_size: u64,
+}
+#[derive(Clone, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
 pub struct Message {
     pub id: String,
     pub conversation_id: String,
@@ -103,6 +111,8 @@ pub struct Message {
     pub model_label: String,
     pub created_at: String,
     pub error: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
 }
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct WireMessage {
@@ -132,6 +142,10 @@ pub struct ChatEvent {
     pub notice: Option<crate::context::ContextNotice>,
     pub issue: Option<crate::context::ContextError>,
     pub submitted: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network_started: Option<bool>,
 }
 pub fn id() -> String {
     uuid::Uuid::new_v4().to_string()

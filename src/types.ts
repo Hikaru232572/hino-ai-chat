@@ -152,6 +152,33 @@ export interface Conversation {
   modelEntryId: string | null;
   updatedAt: string;
 }
+export interface Attachment {
+  id: string;
+  name: string;
+  mediaType: string;
+  byteSize: number;
+}
+export interface AttachmentLocation {
+  botId: string;
+  attachmentId: string;
+  conversationId?: string;
+  draftId?: string;
+}
+export type AttachmentPreview =
+  | { kind: "image"; mime: string; base64: string; pageCount?: number }
+  | { kind: "text"; text: string }
+  | { kind: "sheet"; sheets: string[]; sheet: string; rows: string[][] };
+export interface AttachmentImportResult {
+  path: string;
+  attachment?: Attachment;
+  error?: string;
+}
+export interface AttachmentSubmission {
+  attachmentIds?: string[];
+  attachmentDraftId?: string;
+  attachmentSubmissionId?: string;
+  retryTurnId?: string;
+}
 export interface Message {
   id: string;
   conversationId: string;
@@ -162,6 +189,7 @@ export interface Message {
   modelLabel: string;
   createdAt: string;
   error: string | null;
+  attachments?: Attachment[];
 }
 export type Theme = "system" | "light" | "dark";
 export type AgentPermissionMode =
@@ -288,6 +316,8 @@ export interface ChatEvent {
   notice?: ContextNotice | null;
   issue?: ContextIssue | null;
   submitted?: boolean | null;
+  userMessageId?: string | null;
+  networkStarted?: boolean | null;
   permission?: ToolPermission | null;
 }
 export interface ContextNotice {

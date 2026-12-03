@@ -3,7 +3,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 
 const sections = [
-  "hino AI Chat v0.2 — Third-party notices\n\nThis independently implemented application uses the components listed below. Each component retains its original license. No AAAAGENT source code, pet assets, voice models, or work system is included.\n",
+  "hino AI Chat — Third-party notices\n\nThis independently implemented application uses the components listed below. Each component retains its original license. No AAAAGENT source code, pet assets, voice models, or work system is included.\n",
 ];
 const seen = new Set();
 const supplements = JSON.parse(
@@ -58,6 +58,31 @@ for (const [location, entry] of Object.entries(lock.packages)) {
     );
   } catch {}
 }
+const office = path.resolve("src-tauri/resources/office-reader");
+if (fs.existsSync(path.join(office, "node_modules"))) {
+  const officeLock = JSON.parse(
+    fs.readFileSync(path.join(office, "package-lock.json"), "utf8"),
+  );
+  for (const location of Object.keys(officeLock.packages)) {
+    if (!location) continue;
+    const directory = path.join(office, location);
+    const pkg = JSON.parse(
+      fs.readFileSync(path.join(directory, "package.json"), "utf8"),
+    );
+    include(
+      pkg.name,
+      pkg.version,
+      pkg.license,
+      directory,
+      typeof pkg.repository === "string"
+        ? pkg.repository
+        : (pkg.repository?.url ?? ""),
+    );
+  }
+}
+sections.push(
+  `\n${"=".repeat(72)}\nWindows PDF runtime\nFull licenses are included under resources/pdf-runtime/notices.\n\n${fs.readFileSync("licenses/pdf-runtime/README.txt", "utf8")}`,
+);
 const metadata = JSON.parse(
   execFileSync(
     "cargo",

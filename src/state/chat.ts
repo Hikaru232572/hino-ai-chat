@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { bridge, desktop } from "../bridge";
 import type {
+  Attachment,
   Bot,
   BotInput,
   ChatEvent,
@@ -21,6 +22,15 @@ import type {
 import { mightMemoryControl } from "./memory-controls";
 import { invalidateAvatar } from "../avatar";
 import { appendEvent } from "./reducer";
+import {
+  loadAttachmentDrafts,
+  MAX_DRAFT_ATTACHMENTS,
+  retryableAttachmentTurn,
+  saveAttachmentDrafts,
+  type AttachmentDrafts,
+  type AttachmentSource,
+  type DraftAttachment,
+} from "./attachments";
 
 interface Active {
   operationId: string;
@@ -31,6 +41,9 @@ interface Active {
   sourceKey: string;
   submittedVersion: number;
   submittedText?: string;
+  submittedAttachmentKeys?: string[];
+  persistedUserMessageId?: string;
+  retryTurnId?: string;
   activity?: string;
 }
 interface PendingPermission {
@@ -53,6 +66,7 @@ interface State {
   messages: Record<string, Message[]>;
   messageVersions: Record<string, number>;
   drafts: Record<string, string>;
+  attachmentDrafts: AttachmentDrafts;
   draftVersions: Record<string, number>;
   selectedModel: string;
   theme: Theme;
@@ -93,12 +107,19 @@ interface State {
   open: (id: string) => Promise<void>;
   newChat: () => Promise<void>;
   setDraft: (text: string) => void;
+  pickAttachments: () => Promise<void>;
+  addAttachmentPaths: (paths: string[]) => Promise<void>;
+  addAttachmentImages: (files: File[]) => Promise<void>;
+  retryDraftAttachment: (key: string) => Promise<void>;
+  removeDraftAttachment: (key: string) => Promise<void>;
+  referenceAttachment: (conversationId: string, attachment: Attachment) => void;
+  retryAttachmentTurn: (userId: string) => Promise<void>;
   setTheme: (theme: Theme) => void;
   setAgentPermissionMode: (mode: AgentPermissionMode) => Promise<void>;
   setAgentRuntime: (runtime: AgentRuntime) => Promise<void>;
   setWorkspace: (path: string | null) => Promise<boolean>;
   refresh: () => Promise<void>;
-  send: (compatibilityBinding?: string) => Promise<void>;
+  send: (compatibilityBinding?: string, retryTurnId?: string) => Promise<void>;
   stop: () => Promise<void>;
   resolvePermission: (
     allow: boolean,
@@ -141,6 +162,109 @@ function remember(bot: string, conversation: string | null, version: number) {
 }
 const omit = <T>(map: Record<string, T>, keys: string[]) =>
   Object.fromEntries(Object.entries(map).filter(([k]) => !keys.includes(k)));
+
+function attachmentScope(s: State) {
+  return { botId: s.currentBotId, conversationId: s.current, key: draftKey(s.currentBotId, s.current) };
+}
+
+function attachmentScopeAvailable(s: State, scope: ReturnType<typeof attachmentScope>) {
+  return !s.deletingBots.includes(scope.botId) &&
+    (!scope.conversationId || s.conversations.some((c) => c.id === scope.conversationId)) &&
+    !(scope.conversationId && s.deletingConversations.includes(scope.conversationId)) &&
+    !(s.active?.sourceKey === scope.key && s.active.submittedAttachmentKeys?.length && !s.active.persistedUserMessageId);
+}
+
+const updateAttachmentDraft = (s: State, key: string, draft: AttachmentDrafts[string]) => ({
+  attachmentDrafts: draft.items.length ? { ...s.attachmentDrafts, [key]: draft } : omit(s.attachmentDrafts, [key]),
+});
+
+function recoverAttachmentSubmissions(s: State, conversationId: string, messages: Message[], settled = false) {
+  const attachmentDrafts = { ...s.attachmentDrafts };
+  const drafts = { ...s.drafts };
+  let changed = false;
+  for (const [key, draft] of Object.entries(s.attachmentDrafts)) {
+    const submitted = draft.submission;
+    if (submitted?.conversationId !== conversationId || (!settled && s.active?.sourceKey === key)) continue;
+    if (!messages.some((message) => message.role === "user" && message.id === submitted.userMessageId)) continue;
+    const items = draft.items.filter((item) => !submitted.keys.includes(item.key));
+    if (items.length) attachmentDrafts[key] = { ...draft, items, submission: undefined };
+    else delete attachmentDrafts[key];
+    if ((s.draftVersions[key] ?? 0) === submitted.version && (drafts[key] ?? "") === submitted.text) drafts[key] = "";
+    changed = true;
+  }
+  return changed ? { attachmentDrafts, drafts } : {};
+}
+
+function discardDraftFiles(drafts: AttachmentDrafts, keys: string[]) {
+  for (const key of keys) {
+    const draft = drafts[key];
+    if (!draft) continue;
+    for (const item of draft.items) {
+      if (item.state === "ready" && !item.reference) {
+        void bridge.discardAttachment(draft.botId, draft.id, item.attachment.id).catch(() => {});
+      }
+    }
+  }
+}
+
+async function importAttachments(scope: ReturnType<typeof attachmentScope>, sources: AttachmentSource[], retryKey?: string) {
+  const s = useChat.getState();
+  if (!sources.length || !attachmentScopeAvailable(s, scope)) return;
+  const draft = s.attachmentDrafts[scope.key] ?? { id: crypto.randomUUID(), botId: scope.botId, items: [] };
+  if (!retryKey && draft.items.length + sources.length > MAX_DRAFT_ATTACHMENTS) {
+    if (attachmentScope(s).key === scope.key) useChat.setState({ error: "每条消息最多可添加 12 个附件。" });
+    return;
+  }
+  const pending = sources.map((source): DraftAttachment & { state: "importing" } => ({
+    key: retryKey ?? crypto.randomUUID(),
+    name: "path" in source ? source.path.split(/[\\/]/).pop() || source.path : source.file.name || "截图.png",
+    state: "importing",
+    source,
+  }));
+  useChat.setState(updateAttachmentDraft(s, scope.key, {
+    ...draft, items: retryKey ? draft.items.map((item) => item.key === retryKey ? pending[0] : item) : [...draft.items, ...pending],
+  }));
+
+  const complete = (item: typeof pending[number], attachment?: Attachment, error?: unknown) => {
+    const live = useChat.getState();
+    const current = live.attachmentDrafts[scope.key];
+    if (current?.id !== draft.id || !current.items.some((candidate) => candidate.key === item.key)) {
+      if (attachment) void bridge.discardAttachment(scope.botId, draft.id, attachment.id).catch(() => {});
+      return;
+    }
+    const next: DraftAttachment = attachment
+      ? { key: item.key, name: attachment.name, state: "ready", attachment }
+      : { ...item, state: "failed", error: error ? String(error) : "无法导入文件。" };
+    useChat.setState(updateAttachmentDraft(live, scope.key, {
+      ...current, items: current.items.map((candidate) => candidate.key === item.key ? next : candidate),
+    }));
+  };
+
+  const paths = pending.flatMap((item) => "path" in item.source ? [{ item, path: item.source.path }] : []);
+  const pathImports = async () => {
+    if (!paths.length) return;
+    try {
+      const results = await bridge.importAttachmentPaths(scope.botId, draft.id, paths.map(({ path }) => path));
+      for (const [index, { item }] of paths.entries()) complete(item, results[index]?.attachment, results[index]?.error);
+    } catch (error) {
+      for (const { item } of paths) complete(item, undefined, error);
+    }
+  };
+  const imageImports = async () => {
+    for (const item of pending) {
+      if (!("file" in item.source)) continue;
+      const { file } = item.source;
+      try {
+        if (file.size > 8 * 1024 * 1024) throw new Error("粘贴的图片不能超过 8 MB。");
+        const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));
+        complete(item, await bridge.importAttachmentBytes(scope.botId, draft.id, item.name, bytes));
+      } catch (error) {
+        complete(item, undefined, error);
+      }
+    }
+  };
+  await Promise.all([pathImports(), imageImports()]);
+}
 /** P4：Codex 任务完成时后端已向原会话落一条人格汇报消息；只追加新 ID。 */
 async function appendCodexTaskMessages(conversationId: string) {
   const version = useChat.getState().navVersion;
@@ -165,6 +289,18 @@ async function appendCodexTaskMessages(conversationId: string) {
     useChat.setState({ error: String(e) });
   }
 }
+const { storageAvailable: _storageAvailable, ...initialDrafts } = loadAttachmentDrafts();
+let attachmentCleanupTimer: number | undefined;
+
+function reconcileAttachmentDrafts() {
+  const persisted = loadAttachmentDrafts();
+  if (!persisted.storageAvailable) return;
+  const kept = Object.values(persisted.attachmentDrafts).flatMap((draft) =>
+    draft.items.flatMap((item) => item.state === "ready" ? [item.attachment.id] : []),
+  );
+  void bridge.reconcileAttachmentDrafts(kept).catch(() => {});
+}
+
 export const useChat = create<State>((set, get) => ({
   controlBusy: false,
   localControls: {},
@@ -178,8 +314,7 @@ export const useChat = create<State>((set, get) => ({
   current: null,
   messages: {},
   messageVersions: {},
-  drafts: {},
-  draftVersions: {},
+  ...initialDrafts,
   selectedModel: CLAUDE_CODE_MODEL_ID,
   theme: "system",
   agentPermissionMode: "requestApproval",
@@ -204,6 +339,11 @@ export const useChat = create<State>((set, get) => ({
   init: async () => {
     try {
       const data = await bridge.bootstrap();
+      if (typeof window !== "undefined") {
+        reconcileAttachmentDrafts();
+        window.clearTimeout(attachmentCleanupTimer);
+        attachmentCleanupTimer = window.setTimeout(reconcileAttachmentDrafts, 3_601_000);
+      }
       set({
         ...data,
         ready: true,
@@ -283,7 +423,10 @@ export const useChat = create<State>((set, get) => ({
               ...live.filter((m) => !messages.some((v) => v.id === m.id)),
             ]
           : messages;
-        return { messages: { ...s.messages, [id]: merged } };
+        return {
+          messages: { ...s.messages, [id]: merged },
+          ...recoverAttachmentSubmissions(s, id, merged),
+        };
       });
     } catch (e) {
       if (get().navVersion === version) set({ error: String(e) });
@@ -312,6 +455,79 @@ export const useChat = create<State>((set, get) => ({
         },
       };
     }),
+  pickAttachments: async () => {
+    const scope = attachmentScope(get());
+    if (!attachmentScopeAvailable(get(), scope)) return;
+    try {
+      const paths = await bridge.chooseAttachmentFiles();
+      await importAttachments(scope, [...new Set(paths)].map((path) => ({ path })));
+    } catch (error) {
+      if (attachmentScope(get()).key === scope.key) set({ error: String(error) });
+    }
+  },
+  addAttachmentPaths: (paths) =>
+    importAttachments(attachmentScope(get()), [...new Set(paths)].map((path) => ({ path }))),
+  addAttachmentImages: (files) =>
+    importAttachments(attachmentScope(get()), files.map((file) => ({ file }))),
+  retryDraftAttachment: async (key) => {
+    const s = get();
+    const scope = attachmentScope(s);
+    const item = s.attachmentDrafts[scope.key]?.items.find((candidate) => candidate.key === key);
+    if (item?.state === "failed") await importAttachments(scope, [item.source], key);
+  },
+  removeDraftAttachment: async (key) => {
+    const s = get();
+    const scope = attachmentScope(s);
+    const draft = s.attachmentDrafts[scope.key];
+    const item = draft?.items.find((candidate) => candidate.key === key);
+    if (!item || !attachmentScopeAvailable(s, scope)) return;
+    if (item.state === "ready" && !item.reference) {
+      if (item.discarding) return;
+      set(updateAttachmentDraft(s, scope.key, {
+        ...draft, items: draft.items.map((candidate) => candidate.key === key ? { ...item, discarding: true } : candidate),
+      }));
+      try {
+        await bridge.discardAttachment(scope.botId, draft.id, item.attachment.id);
+      } catch (error) {
+        const live = get();
+        const current = live.attachmentDrafts[scope.key];
+        if (current?.id === draft.id) {
+          set({ ...updateAttachmentDraft(live, scope.key, {
+            ...current, items: current.items.map((candidate) => candidate.key === key ? item : candidate),
+          }), ...(attachmentScope(live).key === scope.key ? { error: String(error) } : {}) });
+        }
+        return;
+      }
+    }
+    const live = get();
+    const current = live.attachmentDrafts[scope.key];
+    if (current?.id === draft.id) {
+      set(updateAttachmentDraft(live, scope.key, {
+        ...current, items: current.items.filter((candidate) => candidate.key !== key),
+      }));
+    }
+  },
+  referenceAttachment: (conversationId, attachment) => {
+    const s = get();
+    const scope = attachmentScope(s);
+    if (scope.conversationId !== conversationId || !attachmentScopeAvailable(s, scope)) return;
+    if (!s.messages[conversationId]?.some((message) => message.attachments?.some((item) => item.id === attachment.id))) return;
+    const draft = s.attachmentDrafts[scope.key] ?? { id: crypto.randomUUID(), botId: scope.botId, items: [] };
+    if (draft.items.some((item) => item.state === "ready" && item.attachment.id === attachment.id)) return;
+    if (draft.items.length >= MAX_DRAFT_ATTACHMENTS) {
+      set({ error: "每条消息最多可添加 12 个附件。" });
+      return;
+    }
+    set(updateAttachmentDraft(s, scope.key, {
+      ...draft,
+      items: [...draft.items, { key: crypto.randomUUID(), name: attachment.name, state: "ready", attachment, reference: true }],
+    }));
+  },
+  retryAttachmentTurn: async (userId) => {
+    const s = get();
+    if (!s.current || retryableAttachmentTurn(s.messages[s.current] ?? [])?.userId !== userId) return;
+    await s.send(undefined, userId);
+  },
   setTheme: (theme) => {
     set({ theme });
     void bridge.theme(theme).catch((e) => set({ error: String(e) }));
@@ -386,16 +602,23 @@ export const useChat = create<State>((set, get) => ({
       set({ error: String(e) });
     }
   },
-  send: async (compatibilityBinding) => {
+  send: async (compatibilityBinding, retryTurnId) => {
     const origin = get();
     const permissionMode = origin.agentPermissionMode;
     const bot = origin.currentBotId;
     const source = draftKey(bot, origin.current);
-    const text = origin.drafts[source];
+    const text = retryTurnId ? "" : origin.drafts[source] ?? "";
+    const attachmentDraft = retryTurnId ? undefined : origin.attachmentDrafts[source];
+    const items = attachmentDraft?.items ?? [];
+    const ready = items.filter((item): item is Extract<DraftAttachment, { state: "ready" }> =>
+      item.state === "ready" && !item.discarding,
+    );
+    const attachmentKeys = ready.map((item) => item.key);
     const model = CLAUDE_CODE_MODEL_ID;
-    if (origin.controlBusy && mightMemoryControl(text ?? "")) return;
+    if (origin.controlBusy && !items.length && mightMemoryControl(text)) return;
     if (
       text?.trim() &&
+      !items.length &&
       mightMemoryControl(text) &&
       !origin.controlBusy &&
       !origin.deletingBots.includes(bot) &&
@@ -435,7 +658,7 @@ export const useChat = create<State>((set, get) => ({
     if (
       origin.active ||
       origin.permissionModeBusy ||
-      !text?.trim() ||
+      (!retryTurnId && (!text.trim() && !ready.length || ready.length !== items.length)) ||
       origin.deletingBots.includes(bot) ||
       (origin.current && origin.deletingConversations.includes(origin.current))
     )
@@ -478,9 +701,35 @@ export const useChat = create<State>((set, get) => ({
         sourceKey: source,
         submittedVersion: origin.draftVersions[source] ?? 0,
         submittedText: text,
+        submittedAttachmentKeys: attachmentKeys,
+        retryTurnId,
       },
     });
     let conv = origin.current;
+    const recoverAfterSend = async () => {
+      const conversationId = conv;
+      if (!conversationId || (!attachmentKeys.length && !retryTurnId)) return;
+      try {
+        const rows = await bridge.messages(conversationId);
+        set((s) => {
+          if (s.active?.operationId !== operationId ||
+              !s.conversations.some((conversation) => conversation.id === conversationId)) return {};
+          const old = s.messages[conversationId] ?? [];
+          const byId = new Map(rows.map((message) => [message.id, message]));
+          const known = new Set(old.map((message) => message.id));
+          return {
+            messages: {
+              ...s.messages,
+              [conversationId]: [...old.map((message) => byId.get(message.id) ?? message), ...rows.filter((message) => !known.has(message.id))],
+            },
+            messageVersions: { ...s.messageVersions, [conversationId]: (s.messageVersions[conversationId] ?? 0) + 1 },
+            ...recoverAttachmentSubmissions(s, conversationId, rows, true),
+          };
+        });
+      } catch {
+        // A submission without an acknowledgement is reconciled when history is loaded again.
+      }
+    };
     try {
       if (!conv) {
         const c = await bridge.newConversation(bot, null);
@@ -512,6 +761,9 @@ export const useChat = create<State>((set, get) => ({
                     [target]: s.draftVersions[source] ?? 0,
                     [source]: (s.draftVersions[source] ?? 0) + 1,
                   },
+                  ...(s.attachmentDrafts[source] ? {
+                    attachmentDrafts: { ...omit(s.attachmentDrafts, [source]), [target]: s.attachmentDrafts[source] },
+                  } : {}),
                 }
               : {}),
             active:
@@ -535,23 +787,45 @@ export const useChat = create<State>((set, get) => ({
       )
         return;
       if (get().active?.cancelPending) return;
+      let submissionId: string | undefined;
+      if (attachmentDraft && attachmentKeys.length) {
+        const key = get().active!.sourceKey;
+        const draft = get().attachmentDrafts[key];
+        const previous = draft.submission;
+        submissionId = previous && previous.conversationId === conv && previous.text === text &&
+          attachmentKeys.length === previous.keys.length && attachmentKeys.every((value, index) => value === previous.keys[index])
+          ? previous.userMessageId : crypto.randomUUID();
+        set(updateAttachmentDraft(get(), key, {
+          ...draft, submission: {
+            conversationId: conv, userMessageId: submissionId, keys: attachmentKeys, text,
+            version: origin.draftVersions[source] ?? 0,
+          },
+        }));
+      }
       await bridge.send(
         conv,
         model,
         text,
         (e) => {
           if (get().active?.operationId === operationId) {
-            if (e.kind === "started") releasePreparation();
+            if (e.kind === "started" && (!attachmentKeys.length || e.userMessageId)) releasePreparation();
             get().receive(e);
           }
         },
         compatibilityBinding,
         permissionMode,
+        retryTurnId ? { retryTurnId } : submissionId ? {
+          attachmentDraftId: attachmentDraft?.id,
+          attachmentIds: ready.map((item) => item.attachment.id),
+          attachmentSubmissionId: submissionId,
+        } : undefined,
       );
+      if (submissionId && !get().active?.persistedUserMessageId) await recoverAfterSend();
     } catch (e) {
       set({
         error: `${origin.bots.find((b) => b.id === bot)?.name ?? "人物"}：${String(e)}`,
       });
+      await recoverAfterSend();
     } finally {
       releasePreparation();
       if (get().active?.operationId === operationId)
@@ -719,10 +993,23 @@ export const useChat = create<State>((set, get) => ({
         const rows = (e.messages ?? []).filter(
           (m) => !old.some((v) => v.id === m.id),
         );
+        const committed = e.submitted === true && !!e.userMessageId;
+        const draft = s.attachmentDrafts[a.sourceKey];
+        const submittedKeys = a.submittedAttachmentKeys ?? [];
+        const clearText = !a.retryTurnId && (committed || !submittedKeys.length) &&
+          (s.draftVersions[a.sourceKey] ?? 0) === a.submittedVersion;
+        const live = a.retryTurnId
+          ? old.map((message) => message.role === "assistant"
+            ? (e.messages ?? []).find((row) => row.id === message.id) ?? message
+            : message)
+          : old;
         return {
           contextIssues: omit(s.contextIssues, [e.conversationId]),
-          active: { ...a, requestId: e.requestId },
-          messages: { ...s.messages, [e.conversationId]: [...old, ...rows] },
+          active: {
+            ...a, requestId: e.requestId,
+            persistedUserMessageId: committed && (submittedKeys.length || a.retryTurnId) ? e.userMessageId! : a.persistedUserMessageId,
+          },
+          messages: { ...s.messages, [e.conversationId]: [...live, ...rows] },
           messageVersions: {
             ...s.messageVersions,
             [e.conversationId]: (s.messageVersions[e.conversationId] ?? 0) + 1,
@@ -731,9 +1018,10 @@ export const useChat = create<State>((set, get) => ({
             ...s.lastConversations,
             [a.botId]: e.conversationId,
           },
-          ...((s.draftVersions[a.sourceKey] ?? 0) === a.submittedVersion
-            ? { drafts: { ...s.drafts, [a.sourceKey]: "" } }
-            : {}),
+          ...(clearText ? { drafts: { ...s.drafts, [a.sourceKey]: "" } } : {}),
+          ...(committed && draft && submittedKeys.length ? updateAttachmentDraft(s, a.sourceKey, {
+            ...draft, submission: undefined, items: draft.items.filter((item) => !submittedKeys.includes(item.key)),
+          }) : {}),
         };
       });
       if (a.cancelPending) void get().stop();
@@ -742,6 +1030,7 @@ export const useChat = create<State>((set, get) => ({
     }
     set((s) => ({
       ...(e.submitted === false &&
+      !a.persistedUserMessageId &&
       a.submittedText &&
       (s.draftVersions[a.sourceKey] ?? 0) === a.submittedVersion &&
       !s.drafts[a.sourceKey]
@@ -793,13 +1082,16 @@ export const useChat = create<State>((set, get) => ({
       await bridge.deleteConversation(id, cleanupMemories);
       const wasCurrent = get().current === id;
       const bot = get().currentBotId;
+      const key = `conversation:${id}`;
+      discardDraftFiles(get().attachmentDrafts, [key]);
       set((s) => ({
         conversations: s.conversations.filter((c) => c.id !== id),
         ...(s.current === id ? { current: null } : {}),
         messages: omit(s.messages, [id]),
         messageVersions: omit(s.messageVersions, [id]),
-        drafts: omit(s.drafts, [`conversation:${id}`]),
-        draftVersions: omit(s.draftVersions, [`conversation:${id}`]),
+        drafts: omit(s.drafts, [key]),
+        attachmentDrafts: omit(s.attachmentDrafts, [key]),
+        draftVersions: omit(s.draftVersions, [key]),
         active: s.active?.conversationId === id ? null : s.active,
         pendingPermission:
           s.pendingPermission?.conversationId === id
@@ -839,6 +1131,7 @@ export const useChat = create<State>((set, get) => ({
           messages: omit(s.messages, ids),
           messageVersions: omit(s.messageVersions, ids),
           drafts: omit(s.drafts, keys),
+          attachmentDrafts: omit(s.attachmentDrafts, keys),
           draftVersions: omit(s.draftVersions, keys),
           lastConversations: omit(s.lastConversations, [id]),
           active: s.active?.botId === id ? null : s.active,
@@ -880,3 +1173,10 @@ export const useChat = create<State>((set, get) => ({
     }
   },
 }));
+
+useChat.subscribe((s, previous) => {
+  if (s.attachmentDrafts !== previous.attachmentDrafts ||
+      (s.drafts !== previous.drafts && Object.keys(s.attachmentDrafts).length)) {
+    saveAttachmentDrafts(s.attachmentDrafts, s.drafts, s.draftVersions);
+  }
+});

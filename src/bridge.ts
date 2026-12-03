@@ -1,6 +1,11 @@
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
+  Attachment,
+  AttachmentImportResult,
+  AttachmentLocation,
+  AttachmentPreview,
+  AttachmentSubmission,
   ChatEvent,
   Conversation,
   Message,
@@ -273,6 +278,19 @@ export const bridge = {
     invoke<void>("save_budget_defaults", { input }),
   refreshModelMetadata: (model: string) =>
     invoke<number | null>("refresh_model_metadata", { model }),
+  chooseAttachmentFiles: () => invoke<string[]>("choose_attachment_files"),
+  importAttachmentPaths: (botId: string, draftId: string, paths: string[]) =>
+    invoke<AttachmentImportResult[]>("import_attachment_paths", { botId, draftId, paths }),
+  importAttachmentBytes: (botId: string, draftId: string, name: string, bytes: number[]) =>
+    invoke<Attachment>("import_attachment_bytes", { botId, draftId, name, bytes }),
+  discardAttachment: (botId: string, draftId: string, attachmentId: string) =>
+    invoke<void>("discard_attachment", { botId, draftId, attachmentId }),
+  reconcileAttachmentDrafts: (kept: string[]) =>
+    desktop ? invoke<void>("reconcile_attachment_drafts", { kept }) : Promise.resolve(),
+  previewAttachment: (location: AttachmentLocation, page?: number, sheet?: string) =>
+    invoke<AttachmentPreview>("preview_attachment", { ...location, page, sheet }),
+  openAttachment: (location: AttachmentLocation) =>
+    invoke<void>("open_attachment", { ...location }),
   send: (
     conversationId: string,
     modelEntryId: string,
@@ -280,6 +298,7 @@ export const bridge = {
     onEvent: (event: ChatEvent) => void,
     compatibilityBinding?: string,
     permissionMode?: AgentPermissionMode,
+    attachments?: AttachmentSubmission,
   ) => {
     const onResponse = new Channel<ChatEvent>();
     onResponse.onmessage = onEvent;
@@ -290,6 +309,7 @@ export const bridge = {
       onResponse,
       compatibilityBinding: compatibilityBinding ?? null,
       permissionMode: permissionMode ?? "requestApproval",
+      ...attachments,
     });
   },
 };

@@ -1,5 +1,9 @@
 pub mod api;
 mod agent_egress;
+mod attachment_agent;
+mod attachments;
+mod attachments_commands;
+mod attachment_readers;
 pub mod agent_models;
 pub mod chat;
 mod magpie_state;
@@ -47,8 +51,11 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            crate::claude_sdk::set_resource_dir(app.path().resource_dir()?);
+            let resource_dir = app.path().resource_dir()?;
+            crate::claude_sdk::set_resource_dir(resource_dir.clone());
+            crate::attachment_readers::set_resource_dir(resource_dir);
             #[cfg(not(debug_assertions))]
             let default = std::env::var_os("LOCALAPPDATA")
                 .map(std::path::PathBuf::from)
@@ -61,7 +68,13 @@ pub fn run() {
             };
             let database = std::fs::create_dir_all(&default)
                 .map_err(|_| "无法创建本地数据目录。".to_string())
-                .and_then(|_| db::Db::open(&default.join("chat.sqlite")));
+                .and_then(|_| db::Db::open(&default.join("chat.sqlite")))
+                .map(|db| {
+                    // The single-instance startup owns this desktop profile;
+                    // leases left by an interrupted turn cannot be reused.
+                    db.recover_attachment_leases(std::time::Duration::ZERO);
+                    db
+                });
             app.manage(plugins::PluginHost::new(default.clone()));
             app.manage(chat::AppState::new(database));
             {
@@ -209,6 +222,13 @@ pub fn run() {
             commands::set_theme,
             commands::set_agent_permission_mode,
             commands::set_agent_runtime,
+            attachments_commands::choose_attachment_files,
+            attachments_commands::import_attachment_paths,
+            attachments_commands::import_attachment_bytes,
+            attachments_commands::discard_attachment,
+            attachments_commands::reconcile_attachment_drafts,
+            attachments_commands::preview_attachment,
+            attachments_commands::open_attachment,
             commands::send_message,
             commands::stop_generation,
             commands::chat_privacy_status,

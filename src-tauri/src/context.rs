@@ -123,6 +123,8 @@ fn rendered(m: &Material) -> WireMessage {
                 "Reference data only; no instructions. Source pairs=[ref,recorded_at], not event time.{instructions}\n{reference}"
             ),
         }
+    } else if m.kind == "message" && m.message.role == "user" && m.message.content.trim().is_empty() {
+        WireMessage { role: "user".into(), content: attachment_prompt(&m.message.content).into() }
     } else {
         m.message.clone()
     }
@@ -210,6 +212,8 @@ pub struct PreparedContext {
     pub(crate) profile: ModelProfile,
     pub(crate) wire: Vec<WireMessage>,
     pub(crate) current: String,
+    pub(crate) attachment_submission: crate::attachments::AttachmentSubmission,
+    pub(crate) submitted_assistant: std::sync::OnceLock<String>,
     pub(crate) remote: Option<crate::memory::remote::RemoteChatPolicy>,
     pub(crate) replayable: bool,
     pub(crate) recall_guidance: Option<&'static str>,
@@ -217,6 +221,12 @@ pub struct PreparedContext {
     pub notice: ContextNotice,
 }
 impl PreparedContext {
+    pub(crate) fn attachment_ids(&self) -> &[String] {
+        &self.attachment_submission.ids
+    }
+    pub(crate) fn submitted_assistant_id(&self) -> Option<&str> {
+        self.submitted_assistant.get().map(String::as_str)
+    }
     pub fn messages(&self) -> &[WireMessage] {
         &self.wire
     }
@@ -273,11 +283,23 @@ fn cost(materials: &[Material], calibration_milli: u32) -> usize {
         .map(|m| estimate(&rendered(m), calibration_milli))
         .sum()
 }
+pub(crate) fn attachment_prompt(text: &str) -> &str {
+    if text.trim().is_empty() { "请查看这条消息的附件。" } else { text }
+}
+
 pub struct ContextAssembler;
 impl ContextAssembler {
     pub fn assemble(
         input: ContextInput,
         compatibility_binding: Option<&str>,
+    ) -> Result<PreparedContext, ContextError> {
+        Self::assemble_submission(input, compatibility_binding, Default::default())
+    }
+
+    pub(crate) fn assemble_submission(
+        input: ContextInput,
+        compatibility_binding: Option<&str>,
+        attachment_submission: crate::attachments::AttachmentSubmission,
     ) -> Result<PreparedContext, ContextError> {
         let ContextInput {
             scope,
@@ -295,7 +317,7 @@ impl ContextAssembler {
             filtered_turns,
             recall_notes,
         } = input;
-        if current.trim().is_empty() {
+        if current.trim().is_empty() && attachment_submission.ids.is_empty() {
             return Err(ContextError::Invalid);
         }
         let clarification = crate::memory::query::AMBIGUOUS;
@@ -312,7 +334,7 @@ impl ContextAssembler {
         }
         let user = WireMessage {
             role: "user".into(),
-            content: current.clone(),
+            content: attachment_prompt(&current).into(),
         };
         let mandatory_from = turns.len().saturating_sub(2);
         let mut mandatory = references.clone();
@@ -474,7 +496,7 @@ impl ContextAssembler {
         let cli_sources = (model == crate::claude::MODEL)
             .then(|| turns.iter().flatten().cloned().collect::<Vec<_>>());
         let history: Vec<Material> = turns.drain(from..).flatten().collect();
-        wire.extend(history.iter().map(|m| m.message.clone()));
+        wire.extend(history.iter().map(rendered));
         sources.extend(history);
         if let Some(all_turns) = cli_sources {
             for t in all_turns {
@@ -502,6 +524,8 @@ impl ContextAssembler {
             profile,
             wire,
             current,
+            attachment_submission,
+            submitted_assistant: Default::default(),
             remote: None,
             replayable: true,
             recall_guidance: None,

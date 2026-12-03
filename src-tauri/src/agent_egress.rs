@@ -5,7 +5,7 @@ use crate::{
 };
 use axum::{
     body::{Body, Bytes},
-    extract::{DefaultBodyLimit, OriginalUri, State},
+    extract::{rejection::BytesRejection, DefaultBodyLimit, OriginalUri, State},
     http::{HeaderMap, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
     Router,
@@ -13,6 +13,8 @@ use axum::{
 use std::{future::Future, net::Ipv4Addr};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
+
+const AGENT_BODY_LIMIT: usize = 16 * 1024 * 1024;
 
 #[derive(Clone)]
 struct Listener {
@@ -51,7 +53,7 @@ impl AgentEgress {
         let (out, incoming) = mpsc::channel(8);
         let router = Router::new()
             .fallback(receive)
-            .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
+            .layer(DefaultBodyLimit::max(AGENT_BODY_LIMIT))
             .with_state(Listener {
                 token: token.clone(),
                 incoming: out,
@@ -152,6 +154,9 @@ impl AgentEgress {
             let mut audit = None;
             let upstream = api::checked_send(builder, cancel, &mut |poll| {
                 RequestDispatcher::with_chat_handoff_db(state, prepared, cancel, |active, db| {
+                    if !model.matches(&db.active_agent_model()?) {
+                        return Err("本轮 Agent 接收方已变化。".into());
+                    }
                     if audit.is_none() && has_body {
                         audit = db.record_chat_delivery(
                             prepared,
@@ -209,12 +214,35 @@ impl AgentEgress {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_request_exceeding_the_body_limit_is_rejected_before_forwarding() {
+        let mut egress = AgentEgress::listen().await.unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client
+            .post(format!("{}/v1/messages", egress.url))
+            .header("x-api-key", &egress.token)
+            .body(vec![b' '; AGENT_BODY_LIMIT + 1])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert!(body["error"]["message"].as_str().unwrap().contains("16 MiB"));
+        assert!(egress.incoming.try_recv().is_err());
+    }
+}
+
 async fn receive(
     State(listener): State<Listener>,
     OriginalUri(uri): OriginalUri,
     method: Method,
     headers: HeaderMap,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response {
     if headers
         .get("x-api-key")
@@ -230,6 +258,19 @@ async fn receive(
     ) {
         return StatusCode::NOT_FOUND.into_response();
     }
+    let body = match body {
+        Ok(bytes) => bytes,
+        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return (StatusCode::PAYLOAD_TOO_LARGE, axum::Json(serde_json::json!({
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "本轮附件和对话合计超过 Hino 的 16 MiB 请求上限。请少读几页、选择更小的图片或从精简后的会话继续。"
+                }
+            }))).into_response();
+        }
+        Err(rejection) => return rejection.into_response(),
+    };
     let (reply, response) = oneshot::channel();
     if listener
         .incoming

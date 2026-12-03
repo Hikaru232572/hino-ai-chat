@@ -1,4 +1,5 @@
 use crate::{
+    attachments::AttachmentSubmission,
     context::PreparedContext,
     db::Db,
     models::*,
@@ -334,13 +335,14 @@ fn privacy_issue(state: &AppState, p: &PreparedContext) -> crate::context::Conte
     }
 }
 
-pub async fn send(
+pub(crate) async fn send(
     state: &AppState,
     conversation_id: String,
     _model_entry_id: String,
     text: String,
     compatibility_binding: Option<String>,
     permission_mode: crate::tool_permission::AgentPermissionMode,
+    submission: AttachmentSubmission,
     channel: Channel<ChatEvent>,
 ) -> Result<(), String> {
     send_events_with_permissions(
@@ -350,6 +352,7 @@ pub async fn send(
         &text,
         compatibility_binding.as_deref(),
         permission_mode,
+        submission,
         &mut ChatEventTarget::Desktop(channel),
         |url, cancel| async move { crate::proxy::client_for_url(&url, &cancel).await },
     )
@@ -409,7 +412,7 @@ where
 {
     send_events_with_permissions(
         state, conversation, model, text, compatibility_binding,
-        Default::default(), &mut ChatEventTarget::Callback(emit), resolve,
+        Default::default(), Default::default(), &mut ChatEventTarget::Callback(emit), resolve,
     ).await
 }
 
@@ -420,6 +423,7 @@ async fn send_events_with_permissions<F, Fut>(
     text: &str,
     compatibility_binding: Option<&str>,
     permission_mode: crate::tool_permission::AgentPermissionMode,
+    mut submission: AttachmentSubmission,
     target: &mut ChatEventTarget<'_>,
     resolve: F,
 ) -> Result<(), String>
@@ -430,12 +434,29 @@ where
     use crate::context::ContextError;
     use std::sync::atomic::Ordering;
     let request = id();
+    submission.validate()?;
+    let retry = submission.retry_user_id.as_deref().map(|user| {
+        state.with_db(|db| db.load_retry_turn(conversation, user))
+    }).transpose()?;
+    let text = if let Some(retry) = &retry {
+        submission.ids = retry.attachment_ids.clone();
+        submission.draft_id = None;
+        submission.submission_id = None;
+        retry.text.as_str()
+    } else {
+        text
+    };
+    let tracks_commit = submission.tracks_commit();
     // Local controls precede model lookup and foreground registration. A forget
     // request can therefore cancel a reply already being generated.
-    let control = state.with_db(|db| {
-        let bot = db.conversation_bot(conversation)?;
-        db.interpret_memory_control(&bot, Some(conversation), &request, text)
-    })?;
+    let control = if tracks_commit {
+        None
+    } else {
+        state.with_db(|db| {
+            let bot = db.conversation_bot(conversation)?;
+            db.interpret_memory_control(&bot, Some(conversation), &request, text)
+        })?
+    };
     if let Some(control) = control {
         target.emit(ChatEvent {
             permission: None,
@@ -451,6 +472,8 @@ where
             notice: None,
             issue: None,
             submitted: Some(false),
+            user_message_id: None,
+            network_started: None,
         })?;
         return Ok(());
     }
@@ -476,6 +499,8 @@ where
         notice: None,
         issue: None,
         submitted: None,
+        user_message_id: None,
+        network_started: None,
     };
     if target.emit(event.clone()).is_err() {
         cancel.cancel();
@@ -507,9 +532,13 @@ where
         None
     };
     let bot = state.with_db(|db| db.conversation_bot(conversation))?;
-    let dense = tokio::select! { biased;
-        _ = cancel.cancelled() => Default::default(),
-        hits = state.embedding.search(state, &bot, Some(conversation), Some(model), text) => hits,
+    let dense = if text.trim().is_empty() {
+        Default::default()
+    } else {
+        tokio::select! { biased;
+            _ = cancel.cancelled() => Default::default(),
+            hits = state.embedding.search(state, &bot, Some(conversation), Some(model), text) => hits,
+        }
     };
     let prepared = if cancel.is_cancelled() {
         Err(ContextError::Cancelled)
@@ -522,7 +551,7 @@ where
             }) {
                 Err(ContextError::Stale)
             } else {
-                db.prepare_remote_chat_ranked(conversation, model, text, compatibility_binding, &dense)
+                db.prepare_remote_submission(conversation, model, text, compatibility_binding, &dense, submission)
             }
         }
     };
@@ -571,7 +600,7 @@ where
         .filter(|model| model.magpie.is_some())
         .map(|model| format!("Magpie · {}", model.name))
         .unwrap_or_else(|| endpoint.label.clone());
-    let (assistant, turn) = match state.with_db(|db| db.commit_context(&prepared, &label))
+    let (assistant, turn, user) = match state.with_db(|db| db.commit_submission(&prepared, &label))
     {
         Ok(ids) => ids,
         Err(error) => {
@@ -589,6 +618,10 @@ where
     };
     event.message_id = assistant.clone();
     event.kind = "started".into();
+    if tracks_commit {
+        event.submitted = Some(true);
+        event.user_message_id = Some(user);
+    }
     event.messages = Some(
         state
             .with_db(|db| db.messages(conversation, None))?
@@ -626,6 +659,7 @@ where
                 crate::dispatch::DispatchEvent::Ready => {
                     let mut ready = event.clone();
                     ready.kind = "sending".into();
+                    ready.network_started = Some(active.network_started.load(Ordering::SeqCst));
                     return target.emit(ready);
                 }
                   crate::dispatch::DispatchEvent::ContextReset => {
@@ -716,7 +750,9 @@ where
     .into();
     event.status = Some(status);
     event.error = error;
-    event.submitted = Some(active.network_started.load(Ordering::SeqCst));
+    let network_started = active.network_started.load(Ordering::SeqCst);
+    event.network_started = Some(network_started);
+    event.submitted = Some(tracks_commit || network_started);
     if private {
         event.issue = Some(privacy_issue(state, &prepared));
     }
@@ -758,6 +794,8 @@ mod delivery_tests {
             issue: None,
             permission: None,
             submitted: None,
+            user_message_id: None,
+            network_started: None,
         }
     }
 

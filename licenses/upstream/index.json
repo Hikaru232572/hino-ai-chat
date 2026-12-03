@@ -4,6 +4,8 @@
   "eventsource-stream@0.2.3": "eventsource-stream.txt",
   "selectors@0.38.0": "selectors.txt",
   "tauri-plugin@2.7.2": "tauri-plugin.txt",
+  "isarray@1.0.0": "isarray.txt",
+  "saxes@6.0.0": "saxes.txt",
   "webview2-com@0.39.1": "webview2-com.txt",
   "webview2-com-macros@0.8.1": "webview2-com-macros.txt",
   "webview2-com-sys@0.39.1": "webview2-com.txt",

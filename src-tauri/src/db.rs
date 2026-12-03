@@ -4,6 +4,7 @@ use std::{collections::HashSet, path::Path};
 
 pub struct Db {
     pub(crate) conn: Connection,
+    pub(crate) attachment_temp_root: std::cell::RefCell<Option<tempfile::TempDir>>,
 }
 fn err(_: rusqlite::Error) -> String {
     "本地数据库操作失败；请保留数据文件并重试。".into()
@@ -25,7 +26,11 @@ impl Db {
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA secure_delete=ON;")
             .map_err(err)?;
         conn.execute("UPDATE messages SET status='interrupted',error='上次生成意外中断' WHERE status='streaming'",[]).map_err(err)?;
-        Ok(Self { conn })
+        let db = Self { conn, attachment_temp_root: Default::default() };
+        if path.is_some() {
+            db.recover_attachment_files();
+        }
+        Ok(db)
     }
     pub fn setting(&self, key: &str) -> Result<Option<String>, String> {
         self.conn
@@ -190,6 +195,7 @@ impl Db {
         )
         .map_err(err)?;
         tx.commit().map_err(err)?;
+        self.cleanup_attachment_files();
         Ok(())
     }
     pub fn set_setting(&self, key: &str, value: &str) -> Result<(), String> {
@@ -405,12 +411,14 @@ impl Db {
                     model_label: r.get(6)?,
                     created_at: r.get(7)?,
                     error: r.get(8)?,
+                    attachments: vec![],
                 })
             })
             .map_err(err)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(err)?;
         rows.reverse();
+        self.populate_message_attachments(&mut rows)?;
         Ok(rows)
     }
     pub fn start_turn(
@@ -445,5 +453,20 @@ impl Db {
     }
     pub fn delete_conversation(&self, conv: &str) -> Result<(), String> {
         self.delete_conversation_with_memories(conv, false)
+    }
+}
+
+#[cfg(test)]
+mod attachment_contract_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_messages_load_with_an_empty_attachment_list() {
+        let db = Db::memory().unwrap();
+        let conversation = db.new_conversation(None).unwrap();
+        db.start_turn(&conversation.id, crate::claude::MODEL, "旧文本")
+            .unwrap();
+        let history = serde_json::to_value(db.messages(&conversation.id, None).unwrap()).unwrap();
+        assert_eq!(history[0]["attachments"], serde_json::json!([]));
     }
 }

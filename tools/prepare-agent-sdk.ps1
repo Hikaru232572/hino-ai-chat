@@ -2,6 +2,7 @@
 # exact SDK/CLI packages. Existing matching files are reused and verified.
 # Never copies the developer-only `.local` SDK into the product resources.
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "runtime-assets.ps1")
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $AgentDir = Join-Path $RepoRoot "src-tauri\resources\agent-sdk"
@@ -40,7 +41,7 @@ if (-not $NodeOk) {
   )) {
     curl.exe -sS -L --fail --max-time 600 -o $tmp $url
     if ($LASTEXITCODE -eq 0) {
-      $actual = (Get-FileHash $tmp -Algorithm SHA256).Hash.ToLower()
+      $actual = Get-RuntimeAssetSha256 $tmp
       if ($actual -eq $NodeSha) {
         $downloaded = $true
         break
@@ -58,7 +59,7 @@ if ((& $NodeExe --version).Trim() -ne "v$NodeVersion") {
   throw "内置 Node 版本校验失败"
 }
 if (-not $NodeSha) {
-  $NodeSha = (Get-FileHash $NodeExe -Algorithm SHA256).Hash.ToLower()
+  $NodeSha = Get-RuntimeAssetSha256 $NodeExe
 }
 
 $SdkDir = Join-Path $AgentDir "node_modules\@anthropic-ai\claude-agent-sdk"
@@ -72,7 +73,10 @@ if (-not $SdkOk) {
     dependencies = @{ "@anthropic-ai/claude-agent-sdk" = $SdkVersion }
   } | ConvertTo-Json | Set-Content $manifest -Encoding UTF8
   Push-Location $AgentDir
+  $InheritedAllowScripts = $env:npm_config_allow_scripts
   try {
+    # npm run's inherited override is valid for npm exec, not a project install.
+    Remove-Item -LiteralPath Env:npm_config_allow_scripts -ErrorAction SilentlyContinue
     $registry = $env:HINO_AGENT_NPM_REGISTRY
     if ($registry) {
       npm install --omit=dev --no-audit --no-fund --include=optional --registry $registry
@@ -81,6 +85,7 @@ if (-not $SdkOk) {
     }
     if ($LASTEXITCODE -ne 0) { throw "npm install 失败" }
   } finally {
+    $env:npm_config_allow_scripts = $InheritedAllowScripts
     Pop-Location
   }
 }

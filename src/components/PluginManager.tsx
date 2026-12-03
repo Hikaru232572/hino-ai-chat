@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { AlertTriangle, Check, Puzzle, RefreshCw, Trash2 } from "lucide-react";
-import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { useNativeFileDrop } from "../nativeFileDrop";
 import {
   onPluginsChanged,
   pluginPageUrl,
@@ -11,7 +11,6 @@ import {
   type PluginSummary,
 } from "../plugins/host";
 import PluginSurface from "./PluginSurface";
-import { isTauri } from "@tauri-apps/api/core";
 
 export default function PluginManager() {
   const [items, setItems] = useState<PluginSummary[]>([]);
@@ -20,7 +19,6 @@ export default function PluginManager() {
   );
   const [installPath, setInstallPath] = useState("");
   const [replace, setReplace] = useState(false);
-  const [dropActive, setDropActive] = useState(false);
   const [busyId, setBusyId] = useState("");
   const [installing, setInstalling] = useState(false);
   const [error, setError] = useState("");
@@ -65,33 +63,14 @@ export default function PluginManager() {
     return () => unlisten?.();
   }, []);
 
-  useEffect(() => {
-    if (!isTauri()) return;
-    let unlisten: (() => void) | undefined;
-    getCurrentWebview()
-      .onDragDropEvent((event) => {
-        const payload = event.payload;
-        if (payload.type === "over") setDropActive(true);
-        else if (payload.type === "leave") setDropActive(false);
-        else if (payload.type === "drop") {
-          setDropActive(false);
-          const match = payload.paths.find((path) => {
-            const lower = path.toLowerCase();
-            return lower.endsWith(".hino-plugin") || lower.endsWith(".zip");
-          });
-          if (match) {
-            setInstallPath(match);
-            setNotice("");
-            setError("");
-          }
-        }
-      })
-      .then((fn) => {
-        unlisten = fn;
-      })
-      .catch(() => undefined);
-    return () => unlisten?.();
-  }, []);
+  const dropActive = useNativeFileDrop("plugins", plugins.available && !installing && !confirmDelete, (paths) => {
+    const match = paths.find((path) => /\.(hino-plugin|zip)$/i.test(path));
+    if (match) {
+      setInstallPath(match);
+      setNotice("");
+      setError("");
+    }
+  });
 
   const install = async () => {
     setError("");
@@ -212,7 +191,7 @@ export default function PluginManager() {
   }
 
   return (
-    <section className="plugins-page">
+    <section className="plugins-page" data-native-file-drop="plugins">
       <div className="form-heading">
         <h3>插件</h3>
         <span>本地安装 · 不执行安装脚本</span>
