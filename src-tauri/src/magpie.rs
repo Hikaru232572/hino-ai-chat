@@ -31,6 +31,26 @@ pub struct MagpieModel {
     pub context_window: Option<usize>,
     pub max_output_tokens: Option<usize>,
     pub tool_call: Option<bool>,
+    /// Operation category reported by the gateway (`image`, `video`, …).
+    /// Missing means the entry is a normal chat model.
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// `native_endpoints` is the gateway's explicit pass-through declaration.
+    /// Missing means unknown; the field itself does not decide routing.
+    #[serde(default)]
+    pub native_endpoints: Option<bool>,
+    /// Operation endpoint types declared for media entries (e.g.
+    /// `image-generation`, `image-edit`, `openai-video`).
+    #[serde(default)]
+    pub supported_endpoint_types: Vec<String>,
+}
+
+impl MagpieModel {
+    /// Whether this entry may be used as the chat Agent model. Media and
+    /// unknown categories are routed independently and never enter chat.
+    pub fn is_chat(&self) -> bool {
+        self.kind.as_deref().is_none_or(|kind| kind == "chat")
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -41,6 +61,10 @@ pub struct GatewayRefresh {
     pub version: Option<String>,
     pub error: Option<String>,
     pub models: Option<Vec<MagpieModel>>,
+    /// Set when a real gateway only supports chat categories, so the UI can
+    /// state that media discovery is unavailable without failing chat.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_error: Option<String>,
 }
 
 /// Normalize a gateway root, preserving any reverse-proxy path prefix.
@@ -148,6 +172,13 @@ struct CatalogModel {
     context_window: Option<usize>,
     max_output_tokens: Option<usize>,
     tool_call: Option<bool>,
+    #[serde(default)]
+    kind: Option<String>,
+    /// Pass-through declaration; missing stays unknown.
+    #[serde(default)]
+    native_endpoints: Option<bool>,
+    #[serde(default)]
+    supported_endpoint_types: Vec<String>,
 }
 impl From<CatalogModel> for MagpieModel {
     fn from(m: CatalogModel) -> Self {
@@ -179,6 +210,9 @@ impl From<CatalogModel> for MagpieModel {
             context_window: m.context_window,
             max_output_tokens: m.max_output_tokens,
             tool_call: m.tool_call,
+            kind: m.kind,
+            native_endpoints: m.native_endpoints,
+            supported_endpoint_types: m.supported_endpoint_types,
         }
     }
 }
@@ -197,6 +231,7 @@ pub async fn refresh(manual_url: Option<&str>, gateway_key: Option<&str>) -> Gat
                 version: None,
                 error: Some(error),
                 models: None,
+                media_error: None,
             }
         }
     };
@@ -206,6 +241,7 @@ pub async fn refresh(manual_url: Option<&str>, gateway_key: Option<&str>) -> Gat
         version: None,
         error: None,
         models: None,
+        media_error: None,
     };
     let client = match reqwest::Client::builder()
         .user_agent(USER_AGENT)
@@ -275,7 +311,7 @@ pub async fn refresh(manual_url: Option<&str>, gateway_key: Option<&str>) -> Gat
     };
     result.version = hello.version;
     let response = match client
-        .get(format!("{url}/v1/models?kind=chat"))
+        .get(format!("{url}/v1/models?kind=all"))
         .header("x-api-key", key)
         .send()
         .await
@@ -301,8 +337,16 @@ pub async fn refresh(manual_url: Option<&str>, gateway_key: Option<&str>) -> Gat
         return result;
     }
     if !response.status().is_success() {
-        result.error = Some("Magpie 模型目录暂时不可用。".into());
-        return result;
+        // Older gateways only answer kind=chat. Keep chat working and state
+        // explicitly that media discovery is unavailable on this gateway.
+        return finish_refresh(
+            &mut result,
+            &client,
+            &url,
+            key,
+            Some("当前 Magpie 网关不支持媒体类别目录（kind=all），只发现聊天模型。"),
+        )
+        .await;
     }
     match response.json::<Catalog>().await {
         Ok(catalog) => {
@@ -318,9 +362,82 @@ pub async fn refresh(manual_url: Option<&str>, gateway_key: Option<&str>) -> Gat
                 result.models = Some(catalog.data.into_iter().map(Into::into).collect());
             }
         }
-        Err(_) => result.error = Some("Magpie 返回了无效的模型目录。".into()),
+        Err(_) => {
+            result.error = Some("Magpie 返回了无效的模型目录。".into());
+            // A catalog body that is not JSON at all still falls back to chat.
+            return finish_refresh(
+                &mut result,
+                &client,
+                &url,
+                key,
+                Some("无法读取媒体类别目录，只保留聊天模型目录。"),
+            )
+            .await;
+        }
     }
     result
+}
+
+/// Shared path for gateways that cannot answer the combined `kind=all`
+/// query: retry the catalog with the classic `kind=chat` filter and surface
+/// the media gap without breaking chat discovery.
+async fn finish_refresh(
+    result: &mut GatewayRefresh,
+    client: &reqwest::Client,
+    url: &str,
+    key: &str,
+    media_error: Option<&str>,
+) -> GatewayRefresh {
+    result.state = ConnectionState::Unavailable;
+    result.error = None;
+    let response = match client
+        .get(format!("{url}/v1/models?kind=chat"))
+        .header("x-api-key", key)
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(error) => {
+            result.error = Some(
+                if error.is_timeout() {
+                    "获取 Magpie 模型目录超时。"
+                } else {
+                    "无法读取 Magpie 模型目录。"
+                }
+                .into(),
+            );
+            return result.clone();
+        }
+    };
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED
+        || response.status() == reqwest::StatusCode::FORBIDDEN
+    {
+        result.state = ConnectionState::Unauthorized;
+        result.error = Some("Magpie 网关密钥缺失或无效。".into());
+        return result.clone();
+    }
+    if !response.status().is_success() {
+        result.error = Some("Magpie 模型目录暂时不可用。".into());
+        return result.clone();
+    }
+    match response.json::<Catalog>().await {
+        Ok(catalog) => {
+            let mut seen = std::collections::HashSet::new();
+            if catalog.data.iter().any(|model| {
+                model.id.trim().is_empty()
+                    || model.id.chars().any(char::is_control)
+                    || !seen.insert(&model.id)
+            }) {
+                result.error = Some("Magpie 模型目录包含无效或重复的模型 ID。".into());
+            } else {
+                result.state = ConnectionState::Connected;
+                result.models = Some(catalog.data.into_iter().map(Into::into).collect());
+                result.media_error = media_error.map(str::to_owned);
+            }
+        }
+        Err(_) => result.error = Some("Magpie 返回了无效的模型目录。".into()),
+    }
+    result.clone()
 }
 
 #[cfg(test)]
@@ -392,19 +509,39 @@ mod tests {
                     if headers.get("x-api-key").and_then(|h| h.to_str().ok()) != Some("magpie-hino")
                         || headers.get("user-agent").and_then(|h| h.to_str().ok())
                             != Some(concat!("Hino/", env!("CARGO_PKG_VERSION")))
-                        || uri.query() != Some("kind=chat")
+                        || uri.query() != Some("kind=all")
                     {
                         return (StatusCode::BAD_REQUEST, Json(json!({})));
                     }
                     (
                         StatusCode::OK,
-                        Json(json!({"object":"list", "data":[{
-                            "id":"auto/Case-Sensitive", "display_name":"Route", "owned_by":"vendor",
-                            "reasoning":true, "reasoning_levels":["none","low","xhigh"],
-                            "supported_reasoning_levels":[{"effort":"none"},{"effort":"high"}],
-                            "modalities":{"input":["text","image"],"output":["text"]},
-                            "context_window":123456, "max_output_tokens":4096, "tool_call":true
-                        }]})),
+                        Json(json!({"object":"list", "data":[
+                            {
+                                "id":"auto/Case-Sensitive", "display_name":"Route", "owned_by":"vendor",
+                                "reasoning":true, "reasoning_levels":["none","low","xhigh"],
+                                "supported_reasoning_levels":[{"effort":"none"},{"effort":"high"}],
+                                "modalities":{"input":["text","image"],"output":["text"]},
+                                "context_window":123456, "max_output_tokens":4096, "tool_call":true,
+                                "native_endpoints": true
+                            },
+                            {
+                                "id":"workbuddy/hunyuan-image-alpha", "display_name":"Hunyuan Image Alpha",
+                                "owned_by":"workbuddy", "kind":"image",
+                                "modalities":{"input":["text","image"],"output":["image"]},
+                                "supported_endpoint_types":["image-generation","image-edit"],
+                                "native_endpoints": false
+                            },
+                            {
+                                "id":"workbuddy/kling-video-v3", "display_name":"Kling Video V3",
+                                "owned_by":"workbuddy", "kind":"video",
+                                "modalities":{"input":["text","image"],"output":["video"]},
+                                "supported_endpoint_types":["openai-video"]
+                            },
+                            {
+                                "id":"weird/audio-unknown", "display_name":"Unknown", "owned_by":"vendor",
+                                "kind":"audio", "modalities":{"input":["text"],"output":["text"]}
+                            }
+                        ]})),
                     )
                 }),
             );
@@ -412,15 +549,77 @@ mod tests {
         let result = refresh(Some(&address), None).await;
         assert_eq!(result.state, ConnectionState::Connected);
         assert_eq!(result.version.as_deref(), Some("0.1.4851"));
-        let model = &result.models.unwrap()[0];
-        assert_eq!(model.id, "auto/Case-Sensitive");
-        assert!(model.routing_group);
-        assert_eq!(model.provider.as_deref(), Some("vendor"));
-        assert_eq!(model.supported_efforts, ["none", "low", "xhigh", "high"]);
-        assert_eq!(model.available_efforts, ["low", "xhigh", "high"]);
-        assert_eq!(model.input_modalities, ["text", "image"]);
-        assert_eq!(model.context_window, Some(123456));
-        assert_eq!(model.tool_call, Some(true));
+        let models = result.models.unwrap();
+        assert_eq!(models.len(), 4);
+        let chat = &models[0];
+        assert_eq!(chat.id, "auto/Case-Sensitive");
+        assert!(chat.routing_group);
+        assert_eq!(chat.provider.as_deref(), Some("vendor"));
+        assert_eq!(chat.supported_efforts, ["none", "low", "xhigh", "high"]);
+        assert_eq!(chat.available_efforts, ["low", "xhigh", "high"]);
+        assert_eq!(chat.input_modalities, ["text", "image"]);
+        assert_eq!(chat.context_window, Some(123456));
+        assert_eq!(chat.tool_call, Some(true));
+        // A chat entry reported by kind=all keeps no explicit kind field and is chat.
+        assert_eq!(chat.kind, None);
+        assert!(chat.is_chat());
+        assert_eq!(chat.native_endpoints, Some(true));
+        assert!(chat.supported_endpoint_types.is_empty());
+        // Image and video entries carry kind and endpoint types; neither is chat.
+        let image = &models[1];
+        assert_eq!(image.kind.as_deref(), Some("image"));
+        assert!(!image.is_chat());
+        assert_eq!(
+            image.supported_endpoint_types,
+            ["image-generation".to_string(), "image-edit".to_string()]
+        );
+        assert_eq!(image.native_endpoints, Some(false));
+        let video = &models[2];
+        assert_eq!(video.kind.as_deref(), Some("video"));
+        assert!(!video.is_chat());
+        assert_eq!(video.supported_endpoint_types, ["openai-video".to_string()]);
+        assert_eq!(video.native_endpoints, None, "missing field stays unknown");
+        // An unknown category is not chat either and never mixes into chat routing.
+        assert!(!models[3].is_chat());
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_chat_when_all_kinds_are_not_supported() {
+        let router = Router::new()
+            .route(
+                "/api/hello",
+                get(|| async { Json(json!({"name":"magpie"})) }),
+            )
+            .route(
+                "/v1/models",
+                get(|uri: axum::http::Uri| async move {
+                    if uri.query() == Some("kind=all") {
+                        return (StatusCode::BAD_REQUEST, Json(json!({"error": "unknown kind"})));
+                    }
+                    if uri.query() != Some("kind=chat") {
+                        return (StatusCode::BAD_REQUEST, Json(json!({})));
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({"data": [{
+                            "id": "auto/text-only", "display_name": "Text",
+                            "modalities": {"input": ["text"], "output": ["text"]}
+                        }]})),
+                    )
+                }),
+            );
+        let address = serve(router).await;
+        let result = refresh(Some(&address), None).await;
+        assert_eq!(result.state, ConnectionState::Connected);
+        let models = result.models.unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "auto/text-only");
+        assert!(models[0].is_chat());
+        assert!(
+            result.media_error.as_deref().is_some_and(|error| error.contains("媒体")),
+            "media discovery failure must be explicit: {:?}",
+            result.media_error
+        );
     }
 
     #[tokio::test]

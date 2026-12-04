@@ -8,7 +8,7 @@ pub mod agent_models;
 #[cfg(not(feature = "legacy-memory"))]
 pub mod baishou_host;
 pub mod chat;
-mod magpie_state;
+pub mod magpie_state;
 pub mod magpie;
 pub mod claude;
 pub mod claude_sdk;

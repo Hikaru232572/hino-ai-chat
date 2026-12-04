@@ -73,6 +73,14 @@ export interface MagpieModel {
   contextWindow: number | null;
   maxOutputTokens: number | null;
   toolCall: boolean | null;
+  /** Operation category reported by the gateway (`image`, `video`, …); absent = chat model. */
+  kind: string | null;
+  /** Explicit pass-through declaration; null = unknown. */
+  nativeEndpoints: boolean | null;
+  /** Operation endpoint types declared for media entries. */
+  supportedEndpointTypes: string[];
+  /** Whether this entry may be used as the chat Agent model. */
+  isChat: boolean;
 }
 export interface MagpieStatus {
   manualUrl: string | null;
@@ -83,6 +91,8 @@ export interface MagpieStatus {
   error: string | null;
   models: MagpieModel[];
   refreshedAt: string | null;
+  /** Present when the gateway answered chat but media discovery is unavailable. */
+  mediaError: string | null;
 }
 export interface AgentModelInput {
   id?: string;

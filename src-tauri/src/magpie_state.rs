@@ -18,21 +18,25 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(45);
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MagpieGatewayInput {
-    manual_url: Option<String>,
-    gateway_key: Option<String>,
+    pub manual_url: Option<String>,
+    pub gateway_key: Option<String>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MagpieStatus {
-    manual_url: Option<String>,
-    has_key: bool,
-    pub(crate) state: ConnectionState,
-    url: Option<String>,
-    version: Option<String>,
-    pub(crate) error: Option<String>,
-    models: Vec<MagpieModel>,
-    refreshed_at: Option<String>,
+    pub manual_url: Option<String>,
+    pub has_key: bool,
+    pub state: ConnectionState,
+    pub url: Option<String>,
+    pub version: Option<String>,
+    pub error: Option<String>,
+    pub models: Vec<MagpieModel>,
+    pub refreshed_at: Option<String>,
+    /// Set when the gateway answered chat categories but media discovery is
+    /// unavailable. The chat selector keeps working normally.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_error: Option<String>,
 }
 
 pub(crate) struct MagpieConfig {
@@ -77,7 +81,7 @@ fn db_error(_: rusqlite::Error) -> String {
 }
 
 impl Db {
-    pub(crate) fn magpie_config(&self) -> Result<MagpieConfig, String> {
+    pub fn magpie_config(&self) -> Result<MagpieConfig, String> {
         self.conn
             .query_row(
                 "SELECT revision,manual_url,key_blob FROM magpie_gateway WHERE singleton=1",
@@ -93,7 +97,7 @@ impl Db {
             .map_err(db_error)
     }
 
-    pub(crate) fn save_magpie_config(&self, input: MagpieGatewayInput) -> Result<(), String> {
+    pub fn save_magpie_config(&self, input: MagpieGatewayInput) -> Result<(), String> {
         let manual_url = input
             .manual_url
             .as_deref()
@@ -219,6 +223,7 @@ impl Db {
             models: catalog.models,
             refreshed_at: catalog.refreshed_at,
             manual_url: config.manual_url,
+            media_error: live.and_then(|r| r.media_error.clone()),
         })
     }
 
@@ -249,6 +254,9 @@ impl Db {
         model: &MagpieModel,
         effort: Option<&str>,
     ) -> Result<AgentModelEntry, String> {
+        if !model.is_chat() {
+            return Err("该目录条目不是聊天模型，不能设为聊天模型。请在媒体操作中选择。".into());
+        }
         validate_effort(model, effort)?;
         let tx = self.conn.unchecked_transaction().map_err(db_error)?;
         let existing: Option<String> = tx
@@ -287,6 +295,9 @@ impl Db {
         let metadata = self
             .magpie_model_metadata(&model.base_url, &model.model)?
             .ok_or("当前模型已不在此 Magpie 目录中，请刷新后手动选择模型。")?;
+        if !metadata.is_chat() {
+            return Err("该模型不是聊天模型，不能用于 Agent 对话。请在媒体操作中选择。".into());
+        }
         validate_effort(&metadata, binding.effort.as_deref())?;
         let version: Option<String> = self
             .conn
@@ -310,7 +321,7 @@ fn validate_effort(model: &MagpieModel, effort: Option<&str>) -> Result<(), Stri
 }
 
 impl AppState {
-    pub(crate) fn magpie_status(&self) -> Result<MagpieStatus, String> {
+    pub fn magpie_status(&self) -> Result<MagpieStatus, String> {
         self.with_db(|db| {
             let revision = db.magpie_config()?.revision;
             let live = self
@@ -326,7 +337,7 @@ impl AppState {
         })
     }
 
-    pub(crate) async fn refresh_magpie(&self) -> Result<MagpieStatus, String> {
+    pub async fn refresh_magpie(&self) -> Result<MagpieStatus, String> {
         let _refresh = self.magpie.refresh.lock().await;
         let config = self.with_db(Db::magpie_config)?;
         let key = config.key()?;
@@ -344,7 +355,7 @@ impl AppState {
         })
     }
 
-    pub(crate) fn select_magpie_model(
+    pub fn select_magpie_model(
         &self,
         model_id: &str,
         effort: Option<&str>,
@@ -451,6 +462,9 @@ mod tests {
                 context_window: Some(123_456),
                 max_output_tokens: Some(12_000),
                 tool_call: Some(true),
+                kind: None,
+                native_endpoints: None,
+                supported_endpoint_types: Vec::new(),
             })
             .collect();
         GatewayRefresh {
@@ -459,7 +473,75 @@ mod tests {
             version: Some("fixture".into()),
             error: None,
             models: Some(models),
+            media_error: None,
         }
+    }
+
+    #[test]
+    fn media_catalog_entries_cannot_become_the_chat_model() {
+        let db = Db::memory().unwrap();
+        let mut snapshot = catalog(&["group/Two Words"]);
+        let models = snapshot.models.as_mut().unwrap();
+        models.push(MagpieModel {
+            id: "workbuddy/hunyuan-image-alpha".into(),
+            name: "Hunyuan Image Alpha".into(),
+            provider: Some("workbuddy".into()),
+            routing_group: false,
+            reasoning: None,
+            supported_efforts: Vec::new(),
+            available_efforts: Vec::new(),
+            input_modalities: vec!["text".into(), "image".into()],
+            output_modalities: vec!["image".into()],
+            context_window: None,
+            max_output_tokens: None,
+            tool_call: None,
+            kind: Some("image".into()),
+            native_endpoints: Some(false),
+            supported_endpoint_types: vec!["image-generation".into(), "image-edit".into()],
+        });
+        models.push(MagpieModel {
+            id: "workbuddy/kling-video-v3".into(),
+            name: "Kling Video V3".into(),
+            provider: Some("workbuddy".into()),
+            routing_group: false,
+            reasoning: None,
+            supported_efforts: Vec::new(),
+            available_efforts: Vec::new(),
+            input_modalities: vec!["text".into(), "image".into()],
+            output_modalities: vec!["video".into()],
+            context_window: None,
+            max_output_tokens: None,
+            tool_call: None,
+            kind: Some("video".into()),
+            native_endpoints: None,
+            supported_endpoint_types: vec!["openai-video".into()],
+        });
+        db.store_magpie_catalog(0, &snapshot).unwrap();
+        // Media entries stay visible in the host catalog but selecting them as
+        // the chat Agent model is rejected with an explicit reason.
+        for kind in ["image", "video"] {
+            let media = snapshot
+                .models
+                .as_ref()
+                .unwrap()
+                .iter()
+                .find(|m| m.kind.as_deref() == Some(kind))
+                .unwrap();
+            assert!(!media.is_chat());
+            let error = db
+                .select_magpie_model("http://127.0.0.1:3425", media, None)
+                .unwrap_err();
+            assert!(error.contains("不是聊天模型"), "{error}");
+        }
+        // The chat entry remains selectable and no media entry leaked into it.
+        let selected = db
+            .select_magpie_model(
+                "http://127.0.0.1:3425",
+                &snapshot.models.as_ref().unwrap()[0],
+                Some("low"),
+            )
+            .unwrap();
+        assert_eq!(selected.model_id, "group/Two Words");
     }
 
     #[test]

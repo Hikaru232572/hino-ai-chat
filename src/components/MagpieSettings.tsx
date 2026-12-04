@@ -32,6 +32,10 @@ function details(model: MagpieModel) {
     parts.push(`上下文 ${model.contextWindow.toLocaleString()}`);
   if (model.maxOutputTokens)
     parts.push(`最大输出 ${model.maxOutputTokens.toLocaleString()}`);
+  if (model.nativeEndpoints !== null)
+    parts.push(model.nativeEndpoints ? "网关直通" : "经网关转换");
+  if (model.supportedEndpointTypes.length)
+    parts.push(`操作：${model.supportedEndpointTypes.join("、")}`);
   return parts.join(" · ");
 }
 
@@ -50,15 +54,17 @@ export default function MagpieSettings() {
   const modeSwitchBusy = useChat(
     (s) => !!s.active || s.permissionModeBusy,
   );
+  const chatModels =
+    status?.models.filter((model) => model.isChat) ?? [];
   const active = models.find(
     (model) => model.active && model.provider === "magpie",
   );
-  const selected = status?.models.find((model) => model.id === chosen);
+  const selected = chatModels.find((model) => model.id === chosen);
   const efforts = selected ? modelEfforts(selected) : [];
   const available =
     status?.state === "connected" &&
     status.url === active?.baseUrl &&
-    status.models.some((model) => model.id === active.modelId);
+    chatModels.some((model) => model.id === active.modelId);
 
   useEffect(() => {
     if (!desktop) return;
@@ -74,9 +80,20 @@ export default function MagpieSettings() {
         const current = list.find(
           (model) => model.active && model.provider === "magpie",
         );
-        setChosen(current?.modelId ?? next?.models[0]?.id ?? "");
+        const firstChat = next?.models.find((model) => model.isChat);
+        setChosen(current?.modelId ?? firstChat?.id ?? "");
+        const firstChatEffort =
+          firstChat &&
+          models.find(
+            (saved) =>
+              saved.provider === "magpie" &&
+              saved.baseUrl === next?.url &&
+              saved.modelId === firstChat.id,
+          )?.effort;
         setEffort(
-          current?.baseUrl === next?.url ? (current?.effort ?? "") : "",
+          current?.baseUrl === next?.url
+            ? (current?.effort ?? "")
+            : (firstChatEffort ?? ""),
         );
       })
       .catch((e) => {
@@ -107,7 +124,10 @@ export default function MagpieSettings() {
       const next = await bridge.refreshMagpie();
       setStatus(next);
       setModels(await bridge.listAgentModels());
-      if (!chosen && next?.models.length) setChosen(next.models[0].id);
+      if (!chosen) {
+        const firstChat = next?.models.find((model) => model.isChat);
+        if (firstChat) setChosen(firstChat.id);
+      }
     });
   const choose = (model: MagpieModel) => {
     setChosen(model.id);
@@ -122,7 +142,7 @@ export default function MagpieSettings() {
     setNotice("");
   };
   const filtered =
-    status?.models.filter((model) =>
+    chatModels.filter((model) =>
       `${model.name} ${model.id} ${model.provider ?? ""}`
         .toLowerCase()
         .includes(query.trim().toLowerCase()),
@@ -146,6 +166,11 @@ export default function MagpieSettings() {
       {status?.error && (
         <p className="form-error" role="alert">
           {status.error}
+        </p>
+      )}
+      {status?.mediaError && (
+        <p className="form-note" role="status">
+          {status.mediaError}
         </p>
       )}
       <label>

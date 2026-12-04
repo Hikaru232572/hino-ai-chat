@@ -1302,7 +1302,7 @@ export default function App() {
                         <Dropdown.Separator className="dropdown-separator" />
                         <Dropdown.Label className="dropdown-label">Magpie</Dropdown.Label>
                         {activeMagpie && !magpieAvailable && <Dropdown.Label className="permission-note">当前：{activeMagpie.name}（不可用）</Dropdown.Label>}
-                        {magpieStatus?.state === "connected" && magpieStatus.models.map((model) => {
+                        {magpieStatus?.state === "connected" && magpieStatus.models.filter((model) => model.isChat).map((model) => {
                           const saved = agentModels.find((entry) => entry.provider === "magpie" && entry.baseUrl === magpieStatus.url && entry.modelId === model.id);
                           const invalidEffort = !!saved?.effort && !modelEfforts(model).includes(saved.effort);
                           return <Dropdown.Item key={model.id} className="dropdown-item" disabled={modeSwitchBusy || magpieLoading || invalidEffort} onSelect={() => {
@@ -1316,8 +1316,8 @@ export default function App() {
                             {magpieAvailable && activeMagpie?.modelId === model.id && <Check size={15} />}
                           </Dropdown.Item>;
                         })}
-                        {magpieLoading ? <Dropdown.Label className="permission-note">正在检测 Magpie…</Dropdown.Label> : (magpieStatus?.state !== "connected" || !magpieStatus.models.length) && <Dropdown.Label className="permission-note">暂无可用目录，请在模型设置中检测。</Dropdown.Label>}
-                        {!agentModels.length && !magpieStatus?.models.length && (
+                        {magpieLoading ? <Dropdown.Label className="permission-note">正在检测 Magpie…</Dropdown.Label> : (magpieStatus?.state !== "connected" || !magpieStatus.models.some((model) => model.isChat)) && <Dropdown.Label className="permission-note">暂无可用目录，请在模型设置中检测。</Dropdown.Label>}
+                        {!agentModels.length && !magpieStatus?.models.some((model) => model.isChat) && (
                           <Dropdown.Label className="permission-note">
                             还未配置聊天模型。
                           </Dropdown.Label>
