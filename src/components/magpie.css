@@ -84,3 +84,58 @@
 .magpie-test .magpie-hint {
   margin: 5px 0;
 }
+.magpie-capabilities {
+  margin: 6px 0 18px;
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+.magpie-operation-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+.magpie-operation-list li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 8px;
+  align-items: baseline;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.magpie-operation-label {
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.magpie-operation-route {
+  color: var(--muted);
+  font-size: 11px;
+}
+.magpie-operation-status {
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--canvas);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.magpie-operation-status.status-verified {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+}
+.magpie-operation-status.status-declared {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--accent);
+}
+.magpie-operation-status.status-unavailable,
+.magpie-operation-status.status-restricted {
+  color: var(--danger, #c0392b);
+}
+.magpie-operation-reason {
+  grid-column: 1 / -1;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}

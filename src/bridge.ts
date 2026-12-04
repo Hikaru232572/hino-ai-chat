@@ -6,6 +6,7 @@ import type {
   AttachmentLocation,
   AttachmentPreview,
   AttachmentSubmission,
+  CapabilitySnapshot,
   ChatEvent,
   Conversation,
   Message,
@@ -215,6 +216,8 @@ export const bridge = {
   selectMagpieModel: (modelId: string, effort: string | null = null) =>
     invoke<AgentModel>("select_magpie_model", { modelId, effort }),
   testMagpieModel: (modelId: string) => invoke<string>("test_magpie_model", { modelId }),
+  getModelCapabilities: (modelId: string) =>
+    invoke<CapabilitySnapshot>("get_model_capabilities", { modelId }),
   saveAgentModel: (input: AgentModelInput) =>
     invoke<AgentModel>("save_agent_model", { input }),
   deleteAgentModel: (modelId: string) =>

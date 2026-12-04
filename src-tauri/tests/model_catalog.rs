@@ -224,5 +224,58 @@ async fn gateway_refresh_is_serialized_per_config_revision() {
     assert_eq!(statuses[0].as_ref().unwrap().state, statuses[1].as_ref().unwrap().state);
 }
 
+#[tokio::test]
+async fn host_resolve_capabilities_uses_the_saved_chat_model_and_revision() {
+    let gateway = Arc::new(Gateway::default());
+    gateway.all_support.store(true, Ordering::SeqCst);
+    let url = serve(gateway.clone()).await;
+    let state = AppState::new(Db::memory());
+    save_gateway(&state, &url);
+    state.refresh_magpie().await.unwrap();
+
+    let chat = state.select_magpie_model("auto/chat-flash", Some("low")).unwrap();
+    let snapshot = state.resolve_capabilities(&chat.id).unwrap();
+    assert!(snapshot.is_chat);
+    assert_eq!(snapshot.model_id, "auto/chat-flash");
+    let chat_generate = snapshot
+        .operations
+        .iter()
+        .find(|op| op.operation_id == "chat.generate")
+        .unwrap();
+    assert!(chat_generate.available);
+    assert_eq!(
+        chat_generate.status,
+        hino_chat_core::model_capabilities::OperationState::Declared
+    );
+    let image = snapshot
+        .operations
+        .iter()
+        .find(|op| op.operation_id == "image.generate")
+        .unwrap();
+    assert!(!image.available);
+    assert!(image.reason.as_deref().unwrap().contains("媒体"));
+    assert!(snapshot.connection_revision >= 1);
+}
+
+#[tokio::test]
+async fn host_resolve_capabilities_refuses_missing_and_non_chat_models() {
+    let gateway = Arc::new(Gateway::default());
+    gateway.all_support.store(true, Ordering::SeqCst);
+    let url = serve(gateway.clone()).await;
+    let state = AppState::new(Db::memory());
+    save_gateway(&state, &url);
+    state.refresh_magpie().await.unwrap();
+
+    // A nonexistent entry behaves like an unknown selection with a reason.
+    let missing = state.resolve_capabilities("no-such-entry").unwrap_err();
+    assert!(missing.contains("模型不存在"), "{missing}");
+
+    // Selecting a media model as the chat Agent model is rejected by the host.
+    let error = state
+        .select_magpie_model("workbuddy/hunyuan-image-alpha", None)
+        .unwrap_err();
+    assert!(error.contains("不是聊天模型"), "{error}");
+}
+
 #[allow(dead_code)]
 fn _compile_check(_: &Mutex<Vec<(String, usize)>>, _: &AtomicUsize) {}

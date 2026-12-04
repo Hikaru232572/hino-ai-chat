@@ -28,6 +28,7 @@ pub mod dispatch;
 pub mod memory;
 mod migrations;
 pub mod models;
+pub mod model_capabilities;
 mod model_specs;
 pub mod plugins;
 pub mod proxy;
@@ -263,6 +264,7 @@ pub fn run() {
             commands::budget_defaults,
             commands::save_budget_defaults,
             commands::refresh_model_metadata,
+            commands::get_model_capabilities,
             #[cfg(feature = "legacy-memory")]
             memory::control_commands::interpret_memory_control,
             #[cfg(feature = "legacy-memory")]

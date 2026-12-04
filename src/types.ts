@@ -94,6 +94,31 @@ export interface MagpieStatus {
   /** Present when the gateway answered chat but media discovery is unavailable. */
   mediaError: string | null;
 }
+export type OperationState =
+  | "verified"
+  | "declared"
+  | "unavailable"
+  | "unknown"
+  | "restricted";
+export type OperationRoute = "agent" | "media" | "none";
+export type OperationOrigin = "model" | "provider" | "local" | "external";
+export interface OperationCapability {
+  operationId: string;
+  available: boolean;
+  status: OperationState;
+  route: OperationRoute;
+  origin: OperationOrigin;
+  reason: string | null;
+  declaredEndpointTypes: string[];
+}
+export interface CapabilitySnapshot {
+  modelId: string;
+  kind: string | null;
+  isChat: boolean;
+  operations: OperationCapability[];
+  connectionRevision: number;
+  mediaError: string | null;
+}
 export interface AgentModelInput {
   id?: string;
   name: string;

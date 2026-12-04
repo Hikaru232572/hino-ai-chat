@@ -1,8 +1,15 @@
 import { useEffect, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { bridge, desktop } from "../bridge";
+import { planOperationAvailability } from "../model-capabilities";
 import { useChat } from "../state/chat";
-import type { AgentModel, MagpieModel, MagpieStatus } from "../types";
+import type {
+  AgentModel,
+  CapabilitySnapshot,
+  MagpieModel,
+  MagpieStatus,
+  OperationCapability,
+} from "../types";
 import { gatewayInput, modelEfforts } from "./magpie";
 import "./magpie.css";
 
@@ -344,6 +351,7 @@ export default function MagpieSettings() {
           >
             使用此模型
           </button>
+          <CapabilityPanel model={selected} status={status} />
         </>
       ) : (
         <p className="magpie-hint">
@@ -385,6 +393,155 @@ export default function MagpieSettings() {
         <p className="form-note" role="status">
           {notice}
         </p>
+      )}
+    </div>
+  );
+}
+
+const statusLabels: Record<OperationCapability["status"], string> = {
+  verified: "已验证",
+  declared: "目录声明",
+  unavailable: "不可用",
+  unknown: "未知",
+  restricted: "受限",
+};
+
+const routeLabels: Record<OperationCapability["route"], string> = {
+  agent: "Agent 对话",
+  media: "媒体操作",
+  none: "无路线",
+};
+
+const operationLabels: Record<string, string> = {
+  "chat.generate": "Agent 对话",
+  "image.generate": "图片生成",
+  "image.edit": "图片编辑",
+  "video.generate": "视频生成",
+  "video.understand": "视频理解",
+  "speech.synthesize": "语音合成",
+  "speech.transcribe": "语音转写",
+  "realtime.session": "实时会话",
+  "file.understand": "文件理解",
+  "search.native": "原生搜索",
+  "tool.call": "工具调用",
+};
+
+/**
+ * Host-gated snapshot when the entry is already saved; otherwise the pure
+ * front-end projection (declaration only, never treated as verified).
+ */
+function CapabilityPanel({
+  model,
+  status,
+}: {
+  model: MagpieModel | undefined;
+  status: MagpieStatus | null;
+}) {
+  const [snapshot, setSnapshot] = useState<CapabilitySnapshot | null>(null);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    setSnapshot(null);
+    setError("");
+    if (!desktop || !model) return;
+    let cancelled = false;
+    bridge
+      .listAgentModels()
+      .then((list) => {
+        const entry = list.find(
+          (m) =>
+            m.provider === "magpie" &&
+            m.baseUrl === status?.url &&
+            m.modelId === model.id,
+        );
+        if (!entry) {
+          // Not saved yet: show the declared projection from the catalog.
+          if (!cancelled) {
+            setSnapshot(
+              planOperationAvailability(model, {
+                modelId: model.id,
+                kind: model.kind,
+                isChat: model.isChat,
+                supportedEndpointTypes: model.supportedEndpointTypes,
+                mediaError: status?.mediaError ?? null,
+              }),
+            );
+          }
+          return;
+        }
+        return bridge.getModelCapabilities(entry.id).then((next) => {
+          if (!cancelled) setSnapshot(next);
+        });
+      })
+      .catch((e) => {
+        if (!cancelled) {
+          setError(String(e));
+          if (model) {
+            setSnapshot(
+              planOperationAvailability(model, {
+                modelId: model.id,
+                kind: model.kind,
+                isChat: model.isChat,
+                supportedEndpointTypes: model.supportedEndpointTypes,
+                mediaError: status?.mediaError ?? null,
+              }),
+            );
+          }
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [model?.id, status?.url, status?.mediaError]);
+
+  if (!model) return null;
+  const operations = snapshot?.operations ?? [];
+  const available = operations.filter((op) => op.available);
+  return (
+    <div className="magpie-capabilities">
+      <div className="magpie-catalog-heading">
+        <strong>有效操作</strong>
+        <span>
+          {snapshot
+            ? `${available.length}/${operations.length} 可用`
+            : "加载中…"}
+        </span>
+      </div>
+      {error && (
+        <p className="form-error" role="alert">
+          {error}
+        </p>
+      )}
+      {snapshot?.mediaError && (
+        <p className="form-note" role="status">
+          {snapshot.mediaError}
+        </p>
+      )}
+      {operations.length === 0 ? (
+        <p className="magpie-hint">暂无可展示的操作。</p>
+      ) : (
+        <ul className="magpie-operation-list">
+          {operations.map((op) => {
+            const label =
+              operationLabels[op.operationId] ??
+              op.operationId.replace("endpoint.", "端点 ");
+            return (
+              <li key={op.operationId}>
+                <span className="magpie-operation-label">{label}</span>
+                <span className="magpie-operation-route">{routeLabels[op.route]}</span>
+                <span
+                  className={`magpie-operation-status status-${op.status}`}
+                >
+                  {statusLabels[op.status]}
+                </span>
+                {op.reason && (
+                  <small className="magpie-operation-reason">{op.reason}</small>
+                )}
+              </li>
+            );
+          })}
+        </ul>
       )}
     </div>
   );

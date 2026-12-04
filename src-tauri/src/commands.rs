@@ -443,6 +443,16 @@ pub fn save_chat_model_profile(
 ) -> Result<(), String> {
     state.with_db(|db| db.save_chat_profile(&model, profile))
 }
+/// Effective, host-gated operation capabilities for a saved model selection.
+/// Resolution is pure: it reads persisted catalog cache + connection revision
+/// and never performs network calls or returns credentials.
+#[tauri::command]
+pub fn get_model_capabilities(
+    state: State<AppState>,
+    model_id: String,
+) -> Result<crate::model_capabilities::CapabilitySnapshot, String> {
+    state.resolve_capabilities(&model_id)
+}
 
 #[cfg(test)]
 mod tests {
