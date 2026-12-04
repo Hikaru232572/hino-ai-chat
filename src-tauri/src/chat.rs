@@ -29,6 +29,7 @@ pub struct AppState {
     pub(crate) tool_permission: Mutex<Option<crate::tool_permission::Pending>>,
     pub db: Arc<Mutex<Result<Db, String>>>,
     pub(crate) operation_plans: Mutex<std::collections::HashMap<String, crate::model_operations::PlanRecord>>,
+    pub(crate) media_jobs: crate::media_jobs::MediaJobs,
     pub(crate) embedding: crate::memory::embedding::Runtime,
     pub(crate) magpie: crate::magpie_state::MagpieState,
     #[cfg(not(feature = "legacy-memory"))]
@@ -87,6 +88,7 @@ impl AppState {
             tool_permission: Mutex::new(None),
             db: Arc::new(Mutex::new(database)),
             operation_plans: Mutex::new(std::collections::HashMap::new()),
+            media_jobs: crate::media_jobs::MediaJobs::default(),
             embedding: if LEGACY_MEMORY_ENABLED {
                 crate::memory::embedding::Runtime::configured()
             } else {

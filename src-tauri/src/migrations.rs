@@ -4,7 +4,7 @@ use rusqlite::{types::ValueRef, Connection, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-pub(crate) const CURRENT_SCHEMA: i64 = 28;
+pub(crate) const CURRENT_SCHEMA: i64 = 29;
 fn db_error(error: rusqlite::Error) -> String {
     #[cfg(debug_assertions)]
     {
@@ -371,6 +371,18 @@ fn migrate(c: &Connection, version: i64, path: Option<&Path>) -> Result<(), Stri
                  )",
             )
             .map_err(db_error)?;
+        }
+    }
+    if version < 29 {
+        // Idempotent: old test fixtures and partial upgrades may already hold
+        // the media_jobs table; only create it once.
+        let has_jobs: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_jobs')",
+            [], |row| row.get(0),
+        ).map_err(db_error)?;
+        if !has_jobs {
+            tx.execute_batch(include_str!("../migrations/029_media_jobs.sql"))
+                .map_err(db_error)?;
         }
     }
     integrity(&tx)?;

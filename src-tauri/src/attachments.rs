@@ -324,6 +324,13 @@ impl Db {
         self.managed_attachment_directory("attachments-turns")
     }
 
+    /// Local store for media operation outputs (images/videos committed by
+    /// the host after download). Kept next to attachments but never mixed
+    /// into chat attachment authorization.
+    pub(crate) fn media_output_dir(&self) -> Result<PathBuf, String> {
+        self.managed_attachment_directory("media-output")
+    }
+
     pub(crate) fn publish_attachment(
         &self,
         bot_id: &str,

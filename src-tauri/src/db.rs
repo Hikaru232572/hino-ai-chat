@@ -504,6 +504,180 @@ impl Db {
     }
 }
 
+impl Db {
+    pub fn insert_media_job(
+        &self,
+        job: &crate::media_jobs::MediaJob,
+        payload_hash: &str,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO media_jobs(id,bot_id,conversation_id,message_id,operation_id,plan_id,model_ref,recipient,payload_hash,status,remote_task_id,asset_paths,output_path,retry_count,error,created_at,updated_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,NULL,?15,?16)",
+                params![
+                    job.id,
+                    job.bot_id,
+                    job.conversation_id,
+                    job.message_id,
+                    job.operation_id,
+                    job.plan_id,
+                    job.model_ref,
+                    "media",
+                    payload_hash,
+                    job.status.as_str(),
+                    job.remote_task_id,
+                    serde_json::to_string(&job.asset_paths).unwrap_or_else(|_| "[]".into()),
+                    job.output_path,
+                    job.retry_count as i64,
+                    job.created_at,
+                    job.updated_at,
+                ],
+            )
+            .map_err(err)?;
+        Ok(())
+    }
+
+    pub fn update_media_job_status(
+        &self,
+        job_id: &str,
+        status: crate::media_jobs::MediaJobStatus,
+        remote_task_id: Option<&str>,
+        output_path: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE media_jobs SET status=?,remote_task_id=COALESCE(?,remote_task_id),
+                     output_path=COALESCE(?,output_path),error=COALESCE(?,error),updated_at=?
+                 WHERE id=?",
+                params![
+                    status.as_str(),
+                    remote_task_id,
+                    output_path,
+                    error,
+                    crate::models::now(),
+                    job_id
+                ],
+            )
+            .map_err(err)?;
+        Ok(())
+    }
+
+    pub fn media_job(&self, job_id: &str) -> Result<crate::media_jobs::MediaJob, String> {
+        self.conn
+            .query_row(
+                "SELECT id,bot_id,conversation_id,message_id,operation_id,plan_id,model_ref,status,remote_task_id,asset_paths,output_path,retry_count,error,created_at,updated_at
+                 FROM media_jobs WHERE id=?",
+                [job_id],
+                |row| media_job_row(row),
+            )
+            .map_err(err)
+    }
+
+    pub fn media_jobs_for_conversation(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Vec<crate::media_jobs::MediaJob>, String> {
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT id,bot_id,conversation_id,message_id,operation_id,plan_id,model_ref,status,remote_task_id,asset_paths,output_path,retry_count,error,created_at,updated_at
+                 FROM media_jobs WHERE conversation_id=? ORDER BY created_at,
+                 rowid",
+            )
+            .map_err(err)?;
+        let rows = statement
+            .query_map([conversation_id], |row| media_job_row(row))
+            .map_err(err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(err)
+    }
+
+    pub fn pending_media_jobs(&self) -> Result<Vec<crate::media_jobs::MediaJob>, String> {
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT id,bot_id,conversation_id,message_id,operation_id,plan_id,model_ref,status,remote_task_id,asset_paths,output_path,retry_count,error,created_at,updated_at
+                 FROM media_jobs WHERE status IN ('prepared','submitting','accepted','queued','running','downloading')",
+            )
+            .map_err(err)?;
+        let rows = statement
+            .query_map([], |row| media_job_row(row))
+            .map_err(err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(err)
+    }
+
+    /// Return an existing committed/in-flight job with the same inputs so a
+    /// duplicate submission never POSTs twice.
+    pub fn find_media_job_by_hash(
+        &self,
+        conversation_id: &str,
+        payload_hash: &str,
+    ) -> Result<Option<crate::media_jobs::MediaJob>, String> {
+        self.conn
+            .query_row(
+                "SELECT id,bot_id,conversation_id,message_id,operation_id,plan_id,model_ref,status,remote_task_id,asset_paths,output_path,retry_count,error,created_at,updated_at
+                 FROM media_jobs WHERE conversation_id=? AND payload_hash=?
+                 AND status NOT IN ('cancelled') ORDER BY created_at DESC LIMIT 1",
+                params![conversation_id, payload_hash],
+                |row| media_job_row(row),
+            )
+            .optional()
+            .map_err(err)
+    }
+
+    pub fn commit_media_job(
+        &self,
+        job_id: &str,
+        status: crate::media_jobs::MediaJobStatus,
+        output_path: &str,
+    ) -> Result<(), String> {
+        self.update_media_job_status(job_id, status, None, Some(output_path), None)?;
+        Ok(())
+    }
+}
+
+fn media_job_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<crate::media_jobs::MediaJob> {
+    macro_rules! status {
+        ($value:expr) => {
+            match $value.as_str() {
+                "prepared" => crate::media_jobs::MediaJobStatus::Prepared,
+                "submitting" => crate::media_jobs::MediaJobStatus::Submitting,
+                "accepted" => crate::media_jobs::MediaJobStatus::Accepted,
+                "queued" => crate::media_jobs::MediaJobStatus::Queued,
+                "running" => crate::media_jobs::MediaJobStatus::Running,
+                "ready" => crate::media_jobs::MediaJobStatus::Ready,
+                "downloading" => crate::media_jobs::MediaJobStatus::Downloading,
+                "committed" => crate::media_jobs::MediaJobStatus::Committed,
+                "failed" => crate::media_jobs::MediaJobStatus::Failed,
+                "cancelled" => crate::media_jobs::MediaJobStatus::Cancelled,
+                _ => crate::media_jobs::MediaJobStatus::Failed,
+            }
+        };
+    }
+    let raw: String = row.get(7)?;
+    let status = status!(raw);
+    Ok(crate::media_jobs::MediaJob {
+        id: row.get(0)?,
+        bot_id: row.get(1)?,
+        conversation_id: row.get(2)?,
+        message_id: row.get(3)?,
+        operation_id: row.get(4)?,
+        plan_id: row.get(5)?,
+        model_ref: row.get(6)?,
+        status,
+        remote_task_id: row.get(8)?,
+        asset_paths: serde_json::from_str(&row.get::<_, String>(9)?).unwrap_or_default(),
+        output_path: row.get(10)?,
+        retry_count: row.get::<_, i64>(11)?.max(0) as u32,
+        error: row.get(12)?,
+        created_at: row.get(13)?,
+        updated_at: row.get(14)?,
+        approved_at_millis: 0,
+    })
+}
+
 #[cfg(test)]
 mod attachment_contract_tests {
     use super::*;

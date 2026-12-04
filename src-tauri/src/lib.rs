@@ -31,6 +31,8 @@ pub mod models;
 pub mod model_capabilities;
 pub mod model_operations;
 mod model_specs;
+pub mod media_jobs;
+pub(crate) mod media_gateway;
 pub mod stream_progress;
 pub mod plugins;
 pub mod proxy;

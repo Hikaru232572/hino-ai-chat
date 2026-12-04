@@ -39,10 +39,10 @@ pub struct MagpieStatus {
     pub media_error: Option<String>,
 }
 
-pub(crate) struct MagpieConfig {
-    pub(crate) revision: i64,
-    manual_url: Option<String>,
-    key_blob: Vec<u8>,
+pub struct MagpieConfig {
+    pub revision: i64,
+    pub(crate) manual_url: Option<String>,
+    pub(crate) key_blob: Vec<u8>,
 }
 
 impl MagpieConfig {

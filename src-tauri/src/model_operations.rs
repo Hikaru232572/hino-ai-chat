@@ -13,11 +13,7 @@ use crate::{
     models::{id, Attachment},
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::HashMap,
-    sync::Mutex,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 /// Plans stay valid for a bounded time; after that the caller must re-plan.
 pub const PLAN_TTL: Duration = Duration::from_secs(30 * 60);
@@ -92,9 +88,9 @@ pub struct OperationResult {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct PlanRecord {
-    pub(crate) plan: OperationPlan,
-    pub(crate) model_id: String,
+pub struct PlanRecord {
+    pub plan: OperationPlan,
+    pub model_id: String,
     pub(crate) connection_revision: i64,
     pub(crate) conversation_id: String,
     pub(crate) created: Instant,
@@ -126,13 +122,6 @@ pub fn project_attachment(asset: &AssetRef, operation_id: &str) -> AttachmentPro
 }
 
 impl AppState {
-    /// The host plan table. Plans are held in memory with a bounded TTL and a
-    /// per-execution re-check; the DB audit trail intentionally stores no
-    /// payload or credentials.
-    pub(crate) fn operation_plans(&self) -> &Mutex<HashMap<String, PlanRecord>> {
-        &self.operation_plans
-    }
-
     /// Freeze a plan for a media-capable operation. Pure: it reads the saved
     /// model (or a catalog media reference `magpie::<kind>::<wire-id>`) and
     /// its snapshot, validates the operation is enabled and the asset list is
@@ -238,7 +227,17 @@ impl AppState {
 
     /// Authorize one execution against the frozen plan. Every check happens
     /// before any request is built, so a rejection can never reach the wire.
-    fn gate_execution(&self, record: &PlanRecord, approval: &OperationApproval) -> Result<(), String> {
+    /// Public so the media-job runtime can reuse the exact gate before it
+    /// touches the network.
+    pub fn gate_public(
+        &self,
+        record: &PlanRecord,
+        approval: &OperationApproval,
+    ) -> Result<(), String> {
+        self.gate(record, approval)
+    }
+
+    fn gate(&self, record: &PlanRecord, approval: &OperationApproval) -> Result<(), String> {
         // 1. TTL: the plan must still be within its bounded lifetime.
         if record.created.elapsed() > PLAN_TTL {
             return Err("操作计划已过期，请重新发起操作。".into());
@@ -303,7 +302,7 @@ impl AppState {
             .get(plan_id)
             .cloned()
             .ok_or("操作计划不存在或已被清除。")?;
-        self.gate_execution(&record, &approval)?;
+        self.gate(&record, &approval)?;
         // Task 6 wires the real media adapters. Until then the host must not
         // fabricate a request or claim completion.
         Err("该媒体操作的宿主执行尚未接通（阶段 3 交付），计划已冻结。".into())
@@ -391,7 +390,7 @@ mod tests {
             confirmed_at_millis: 4000, // before the plan was frozen
         };
         let state = AppState::new(crate::db::Db::memory());
-        let error = state.gate_execution(&record, &approval).unwrap_err();
+        let error = state.gate(&record, &approval).unwrap_err();
         assert!(error.contains("确认时间"), "{error}");
     }
 }
