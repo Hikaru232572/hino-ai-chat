@@ -628,15 +628,42 @@ pub async fn dispatch(
     on_event(DispatchEvent::Ready)?;
     let mut output = crate::claude::Output::default();
     let mut registered: Option<String> = None;
+    let mut progress =
+        crate::stream_progress::StreamProgress::new(std::time::Instant::now());
+    let mut clock = tokio::time::interval(std::time::Duration::from_millis(1000));
+    clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let outcome = async {
         loop {
             let value = tokio::select! { biased;
                 _ = cancel.cancelled() => {
                     break Err("stop".to_string());
                 }
+                _ = clock.tick() => {
+                    // The SDK hides raw network events, so progress is judged
+                    // from visible SDK events only. Heartbeat-only windows time
+                    // out like the HTTP path; local tool/approval waits paused
+                    // the model clock.
+                    if let Some(kind) = progress.tick(
+                        std::time::Instant::now(),
+                        crate::stream_progress::StreamTick::Transport,
+                    ) {
+                        break Err(match kind {
+                            crate::stream_progress::StreamTimeout::FirstOutput =>
+                                "进入模型流后长时间没有有效输出，请检查网络或模型状态。".into(),
+                            crate::stream_progress::StreamTimeout::Stall =>
+                                "模型输出停滞，已保留已收到的内容。".into(),
+                        });
+                    }
+                    continue;
+                }
                 request = bridge.requests.recv() => {
+                    // Rare local tool work: pause the model clock so waiting on
+                    // Hino memory or attachments never counts against the model.
+                    progress.tick(
+                        std::time::Instant::now(),
+                        crate::stream_progress::StreamTick::Pause("tool"),
+                    );
                     let request = request.ok_or("本轮记忆 MCP 服务已中断。")?;
-                    state.with_db(|db| db.validate_context(prepared).map_err(|e| e.to_string()))?;
                     let result = if crate::attachment_agent::is_attachment_tool(&request.name) {
                         attachments.call(state, prepared, &own_session, &request, cancel).await
                     } else {
@@ -645,6 +672,10 @@ pub async fn dispatch(
                     RequestDispatcher::send_agent_tool_reply(
                         state, prepared, cancel, &request.name, request.reply, result,
                     )?;
+                    progress.tick(
+                        std::time::Instant::now(),
+                        crate::stream_progress::StreamTick::Resume,
+                    );
                     continue;
                 }
                 value = rx.recv() => match value {
@@ -661,6 +692,11 @@ pub async fn dispatch(
                 }
                 Some("stopped") => break Ok("stopped".to_string()),
                 Some("permission_request") => {
+                    // User approval is a local wait: the model clock pauses.
+                    progress.tick(
+                        std::time::Instant::now(),
+                        crate::stream_progress::StreamTick::Pause("approval"),
+                    );
                     let request = permission_event(&value)?;
                     let kind = request.action["kind"].as_str().unwrap_or("").to_string();
                     let decision = crate::tool_permission::request(
@@ -695,6 +731,10 @@ pub async fn dispatch(
                     RequestDispatcher::write_agent_input(
                         state, prepared, cancel, &mut *pipe, format!("{reply}\n").as_bytes(),
                     ).await?;
+                    progress.tick(
+                        std::time::Instant::now(),
+                        crate::stream_progress::StreamTick::Resume,
+                    );
                 }
                 Some("sdk") => {
                     let message = &value["message"];
@@ -711,6 +751,10 @@ pub async fn dispatch(
                     let activity = crate::claude::tool_activity(message);
                     let part = output.push(message.clone()).map_err(|e| redact(&e, &secrets))?;
                     if !part.is_empty() {
+                        progress.tick(
+                            std::time::Instant::now(),
+                            crate::stream_progress::StreamTick::Progress,
+                        );
                         state.with_db(|db| {
                             db.validate_context(prepared).map_err(|e| e.to_string())
                         })?;

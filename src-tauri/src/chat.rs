@@ -669,6 +669,7 @@ where
             submitted: Some(false),
             user_message_id: None,
             network_started: None,
+            seq: None,
         })?;
         return Ok(());
     }
@@ -696,6 +697,7 @@ where
         submitted: None,
         user_message_id: None,
         network_started: None,
+        seq: None,
     };
     if target.emit(event.clone()).is_err() {
         cancel.cancel();
@@ -861,6 +863,7 @@ where
     };
     #[cfg(feature = "legacy-memory")]
     let reference = None;
+    let mut echo_seq: u64 = 0;
     let result = crate::dispatch::RequestDispatcher::dispatch(
         state,
         &prepared,
@@ -900,6 +903,8 @@ where
             let mut delta = event.clone();
             delta.kind = "delta".into();
             delta.delta = Some(part.to_owned());
+            echo_seq += 1;
+            delta.seq = Some(echo_seq);
             if let Err(error) = target.publish(state, &prepared, &cancel, delta) {
                 cancel.cancel();
                 return Err(error);
@@ -1032,6 +1037,7 @@ mod delivery_tests {
             submitted: None,
             user_message_id: None,
             network_started: None,
+            seq: None,
         }
     }
 

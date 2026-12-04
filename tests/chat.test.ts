@@ -69,6 +69,35 @@ describe("chat boundaries", () => {
         .content,
     ).toBe("早上好");
   });
+  it("drops duplicated or out-of-order stream events by sequence", () => {
+    const row = {
+      id: "a",
+      conversationId: "one",
+      content: "",
+      status: "streaming" as const,
+      lastSeq: 0,
+    };
+    let step = appendEvent(row, { messageId: "a", conversationId: "one", delta: "A", seq: 1 });
+    expect(step.content).toBe("A");
+    expect(step.lastSeq).toBe(1);
+    // Same sequence redelivered: must not double-count.
+    expect(appendEvent(step, { messageId: "a", conversationId: "one", delta: "A", seq: 1 }).content).toBe("A");
+    // A stale (older) delivery is dropped too.
+    expect(appendEvent(step, { messageId: "a", conversationId: "one", delta: "Z", seq: 0 }).content).toBe("A");
+    // The next expected sequence applies normally.
+    step = appendEvent(step, { messageId: "a", conversationId: "one", delta: "B", seq: 2 });
+    expect(step.content).toBe("AB");
+    expect(step.lastSeq).toBe(2);
+    // An event without a sequence keeps the legacy append semantics.
+    expect(appendEvent({ ...step, lastSeq: 0 }, { messageId: "a", conversationId: "one", delta: "C" }).content).toBe("ABC");
+  });
+  it("keeps partial content when a stream stops and never re-appends the terminal block", () => {
+    const row = { id: "a", conversationId: "one", content: "部分", status: "streaming" };
+    const streamed = appendEvent(row, { messageId: "a", conversationId: "one", delta: "内容", seq: 1 });
+    const stopped = { ...streamed, status: "stopped" };
+    // The terminal event carries the full assistant block; it must not append.
+    expect(appendEvent(stopped, { messageId: "a", conversationId: "one", delta: "部分内容", seq: 2 }).content).toBe("部分内容");
+  });
   it("removes the active conversation after the backend cancels and confirms deletion", async () => {
     vi.spyOn(bridge, "deleteConversation").mockResolvedValue();
     useChat.setState({

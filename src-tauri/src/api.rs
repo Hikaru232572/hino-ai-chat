@@ -137,47 +137,78 @@ pub async fn stream_checked_completion(
         .into());
     }
     let mut stream = response.bytes_stream().eventsource();
+    let mut progress = crate::stream_progress::StreamProgress::new(std::time::Instant::now());
+    let mut clock = tokio::time::interval(Duration::from_millis(1000));
+    clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        let event = tokio::select! {biased;_=cancel.cancelled()=>return Ok(StreamOutcome{status:"stopped".into(),usage:used,provider_ack}),v=tokio::time::timeout(Duration::from_secs(180),stream.next())=>v.map_err(|_|"服务长时间没有输出，请检查网络或稍后重试。")?};
-        match event {
-            Some(Ok(event)) => {
-                for part in parse_chunk(&event.data)? {
-                    match part {
-                        Chunk::Text(text) => {
-                            if cancel.is_cancelled() {
-                                return Ok(StreamOutcome {
-                                    status: "stopped".into(),
-                                    usage: used,
-                                    provider_ack,
-                                });
-                            }
-                            on_text(&text)?;
-                        }
-                        Chunk::Usage { prompt, completion } => used = Some((prompt, completion)),
-                        Chunk::End(reason) => {
-                            return match reason.as_str() {
-                                "stop" => Ok(StreamOutcome {
-                                    status: "complete".into(),
-                                    usage: used,
-                                    provider_ack,
-                                }),
-                                "length" => Ok(StreamOutcome {
-                                    status: "truncated".into(),
-                                    usage: used,
-                                    provider_ack,
-                                }),
-                                "content_filter" => {
-                                    Err("服务对本次内容进行了筛选，回复未完成。".into())
-                                }
-                                _ => Err("模型返回了首版暂不支持的响应类型。".into()),
-                            }
-                        }
-                        Chunk::Skip => {}
-                    }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(StreamOutcome{status:"stopped".into(),usage:used,provider_ack}),
+            _ = clock.tick() => {
+                // Heartbeat / empty frames only maintain the connection. The
+                // effective-progress clock decides first-output and stall
+                // timeouts; a slow reasoning route was granted its own budget.
+                if let Some(kind) = progress.tick(std::time::Instant::now(), crate::stream_progress::StreamTick::Transport) {
+                    return Err(match kind {
+                        crate::stream_progress::StreamTimeout::FirstOutput =>
+                            "进入模型流后长时间没有有效输出，请检查网络或模型状态。".into(),
+                        crate::stream_progress::StreamTimeout::Stall =>
+                            "模型输出停滞，已保留已收到的内容。".into(),
+                    });
                 }
             }
-            Some(Err(_)) => return Err("流式连接中断或数据无效，已保留收到的内容。".into()),
-            None => return Err("连接在回复完成前关闭，已保留收到的内容。".into()),
+            frame = stream.next() => {
+                match frame {
+                    Some(Ok(event)) => {
+                        for part in parse_chunk(&event.data)? {
+                            match part {
+                                Chunk::Text(text) => {
+                                    if cancel.is_cancelled() {
+                                        return Ok(StreamOutcome {
+                                            status: "stopped".into(),
+                                            usage: used,
+                                            provider_ack,
+                                        });
+                                    }
+                                    progress.tick(
+                                        std::time::Instant::now(),
+                                        crate::stream_progress::StreamTick::Progress,
+                                    );
+                                    on_text(&text)?;
+                                }
+                                Chunk::Usage { prompt, completion } => {
+                                    used = Some((prompt, completion));
+                                    progress.tick(
+                                        std::time::Instant::now(),
+                                        crate::stream_progress::StreamTick::Progress,
+                                    );
+                                }
+                                Chunk::End(reason) => {
+                                    return match reason.as_str() {
+                                        "stop" => Ok(StreamOutcome {
+                                            status: "complete".into(),
+                                            usage: used,
+                                            provider_ack,
+                                        }),
+                                        "length" => Ok(StreamOutcome {
+                                            status: "truncated".into(),
+                                            usage: used,
+                                            provider_ack,
+                                        }),
+                                        "content_filter" => {
+                                            Err("服务对本次内容进行了筛选，回复未完成。".into())
+                                        }
+                                        _ => Err("模型返回了首版暂不支持的响应类型。".into()),
+                                    }
+                                }
+                                Chunk::Skip => {}
+                            }
+                        }
+                    }
+                    Some(Err(_)) => return Err("流式连接中断或数据无效，已保留收到的内容。".into()),
+                    None => return Err("连接在回复完成前关闭，已保留收到的内容。".into()),
+                }
+            }
         }
     }
 }

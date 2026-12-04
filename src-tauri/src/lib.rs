@@ -30,6 +30,7 @@ mod migrations;
 pub mod models;
 pub mod model_capabilities;
 mod model_specs;
+pub mod stream_progress;
 pub mod plugins;
 pub mod proxy;
 pub mod secrets;

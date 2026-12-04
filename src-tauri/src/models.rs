@@ -146,6 +146,10 @@ pub struct ChatEvent {
     pub user_message_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network_started: Option<bool>,
+    /// Monotonic per-run event sequence. The front end uses it to reject
+    /// duplicated or out-of-order deliveries of the same stream event.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
 }
 pub fn id() -> String {
     uuid::Uuid::new_v4().to_string()

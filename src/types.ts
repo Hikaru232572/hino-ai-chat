@@ -353,6 +353,8 @@ export interface ChatEvent {
   userMessageId?: string | null;
   networkStarted?: boolean | null;
   permission?: ToolPermission | null;
+  /** Monotonic per-run stream sequence; the store uses it to drop duplicates. */
+  seq?: number;
 }
 export interface ContextNotice {
   mode: "known" | "unknown" | "claudeCode";
