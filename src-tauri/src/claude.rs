@@ -258,8 +258,42 @@ impl Db {
         ).map_err(|e| e.to_string())
     }
 
+    /// The history revision this conversation has reached. SDK sessions are
+    /// only reusable while they cover the exact revision they were saved for;
+    /// native turns, in-place retries, edits and withdrawals bump it.
+    pub fn conversation_history_revision(&self, conversation: &str) -> Result<i64, String> {
+        self.conn.query_row(
+            "SELECT revision FROM conversation_history_revisions WHERE conversation_id=?",
+            [conversation],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+        .map(|revision| revision.unwrap_or(0))
+    }
+
+    /// Bump the conversation history revision inside the given transaction.
+    /// Callers that change SDK-visible history (native output committed to
+    /// history, in-place retries, edits, removals) must run the bump and the
+    /// change in the same transaction so a crash cannot mark a new revision
+    /// as covered while the history itself changes.
+    pub fn bump_history_revision(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        conversation: &str,
+    ) -> Result<i64, String> {
+        let next = self.conversation_history_revision(conversation)? + 1;
+        tx.execute(
+            "INSERT INTO conversation_history_revisions(conversation_id,revision) VALUES(?1,?2)
+             ON CONFLICT(conversation_id) DO UPDATE SET revision=excluded.revision",
+            params![conversation, next],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(next)
+    }
+
     /// Take exclusive ownership of a continuation before the SDK starts.
-    pub(crate) fn take_sdk_session(
+    pub fn take_sdk_session(
         &self,
         p: &PreparedContext,
         config_fingerprint: &str,
@@ -267,13 +301,18 @@ impl Db {
         self.validate_context(p).map_err(|e| e.to_string())?;
         let digest = crate::memory::content_digest(&p.wire[0].content);
         let workspace = self.session_workspace(p)?;
+        let history_revision = self.conversation_history_revision(&p.conversation)?;
         let tx = self
             .conn
             .unchecked_transaction()
             .map_err(|e| e.to_string())?;
+        // A session only resumes when it covered the exact history revision of
+        // this conversation. Native turns, in-place retries, edits and
+        // withdrawals bump the revision, forcing resume:false so the turn is
+        // rebuilt from the local records instead of replaying supplier state.
         let saved: Option<String> = if !p.allows_agent_resume() || crate::attachment_agent::available(self, p)? { None } else { tx.query_row(
-            "SELECT session_id FROM agent_sessions WHERE conversation_id=? AND bot_id=? AND persona_digest=? AND privacy_epoch=? AND workspace=? AND config_fingerprint=?",
-            params![p.conversation, p.scope.id(), digest, p.versions.privacy_epoch, workspace, config_fingerprint], |r| r.get(0),
+            "SELECT session_id FROM agent_sessions WHERE conversation_id=? AND bot_id=? AND persona_digest=? AND privacy_epoch=? AND workspace=? AND config_fingerprint=? AND history_revision=?",
+            params![p.conversation, p.scope.id(), digest, p.versions.privacy_epoch, workspace, config_fingerprint, history_revision], |r| r.get(0),
         ).optional().map_err(|e| e.to_string())? };
         tx.execute(
             "DELETE FROM agent_sessions WHERE conversation_id=?",
@@ -288,7 +327,7 @@ impl Db {
         Ok(saved)
     }
 
-    pub(crate) fn register_sdk_context(
+    pub fn register_sdk_context(
         &self,
         p: &PreparedContext,
         session: &str,
@@ -322,7 +361,7 @@ impl Db {
         Ok(())
     }
 
-    pub(crate) fn save_agent_session(
+    pub fn save_agent_session(
         &self,
         p: &PreparedContext,
         session: &str,
@@ -333,9 +372,13 @@ impl Db {
             return self.mark_sdk_context_pending(session);
         }
         let tx = self.conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        // The session only claims the revision it truly covered: read it
+        // inside the same transaction that publishes the session, so a late
+        // completion can never mark a newer revision as covered.
+        let history_revision = self.conversation_history_revision(&p.conversation)?;
         tx.execute(
-            "INSERT INTO agent_sessions(conversation_id,bot_id,session_id,persona_digest,privacy_epoch,workspace,config_fingerprint) VALUES(?,?,?,?,?,?,?)",
-            params![p.conversation, p.scope.id(), session, crate::memory::content_digest(&p.wire[0].content), p.versions.privacy_epoch, self.session_workspace(p)?, config_fingerprint],
+            "INSERT INTO agent_sessions(conversation_id,bot_id,session_id,persona_digest,privacy_epoch,workspace,config_fingerprint,history_revision) VALUES(?,?,?,?,?,?,?,?)",
+            params![p.conversation, p.scope.id(), session, crate::memory::content_digest(&p.wire[0].content), p.versions.privacy_epoch, self.session_workspace(p)?, config_fingerprint, history_revision],
         ).map_err(|e| e.to_string())?;
         tx.execute("UPDATE agent_contexts SET pending_cleanup=0 WHERE session_id=?", [session])
             .map_err(|e| e.to_string())?;

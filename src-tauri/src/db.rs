@@ -10,6 +10,12 @@ fn err(_: rusqlite::Error) -> String {
     "本地数据库操作失败；请保留数据文件并重试。".into()
 }
 impl Db {
+    /// Read-only connection access for tests and audit boundaries. All
+    /// mutations in the app go through the typed Db methods; this accessor
+    /// never grants raw writes by itself.
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
     pub fn memory_store(&self) -> crate::memory::MemoryStore<'_> {
         crate::memory::MemoryStore::new(&self.conn)
     }

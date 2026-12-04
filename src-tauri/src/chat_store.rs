@@ -921,6 +921,9 @@ impl Db {
                 .map_err(|_| "无法重置上一轮模型会话。")?;
             tx.execute("DELETE FROM agent_sessions WHERE conversation_id=?", [&p.conversation])
                 .map_err(|_| "无法重置上一轮模型会话。")?;
+            // In-place retry changes the history the old SDK session covered;
+            // bump the revision so any saved continuation cannot resume.
+            self.bump_history_revision(&tx, &p.conversation)?;
             (retry.assistant_id.clone(), retry.turn_id.clone(), retry.user_id.clone())
         } else {
             let assistant = id();
