@@ -15,7 +15,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use crate::memory::LEGACY_MEMORY_ENABLED;
 
-pub(crate) struct Call {
+pub struct Call {
     pub name: String,
     pub args: Value,
     pub reply: oneshot::Sender<Result<Value, String>>,
@@ -26,7 +26,7 @@ struct Endpoint {
     requests: mpsc::Sender<Call>,
     attachment_tools: bool,
 }
-pub(crate) struct Bridge {
+pub struct Bridge {
     pub config: Value,
     pub requests: mpsc::Receiver<Call>,
     stop: CancellationToken,
@@ -35,6 +35,13 @@ impl Drop for Bridge {
     fn drop(&mut self) {
         self.stop.cancel();
     }
+}
+/// Test-only bridge entry so integration tests can verify the persisted tool
+/// catalogue without a chat runtime.
+pub async fn test_bridge(attachment_tools: bool) -> Bridge {
+    Bridge::start(attachment_tools)
+        .await
+        .expect("test memory MCP must start on loopback")
 }
 impl Bridge {
     pub async fn start(attachment_tools: bool) -> Result<Self, String> {
@@ -148,6 +155,14 @@ async fn handle(
                 "name":"cancel_reminder","description":"取消当前Bot的某个提醒，使用 list_reminders 返回的真实ID；取消后不再触发。",
                 "inputSchema":{"type":"object","properties":{"id":{"type":"string","minLength":1}},"required":["id"],"additionalProperties":false},
                 "annotations":{"readOnlyHint":false,"destructiveHint":true}
+            },{
+                "name":"submit_media_task","description":"按用户明确要求生成或编辑图片、生成视频。operation 取 image.generate/image.edit/video.generate；asset_ids 只填本会话用户已授权的附件 ID；专用模型由宿主从能力快照选择。宿主会先冻结计划并请求用户本次确认（即使当前权限模式允许自动审批），通过后才提交到媒体服务；返回短结果（任务ID与简洁状态），媒体大文件由宿主保存并提供给界面，不通过本工具传输。不得用本工具绕过授权或换模型。",
+                "inputSchema":{"type":"object","properties":{
+                    "operation":{"type":"string","enum":["image.generate","image.edit","video.generate"]},
+                    "asset_ids":{"type":"array","items":{"type":"string"}},
+                    "prompt":{"type":"string","maxLength":2000}
+                },"required":["operation","asset_ids"],"additionalProperties":false},
+                "annotations":{"readOnlyHint":false,"destructiveHint":false}
             }]) else { unreachable!("literal array") };
             if LEGACY_MEMORY_ENABLED {
                 tools.insert(0, json!({
@@ -180,6 +195,13 @@ async fn handle(
                 "get_local_time" | "list_reminders" => &[],
                 "create_reminder" => &["message", "at"],
                 "cancel_reminder" => &["id"],
+                "submit_media_task" => {
+                    if args.get("prompt").is_some() {
+                        &["operation", "asset_ids", "prompt"]
+                    } else {
+                        &["operation", "asset_ids"]
+                    }
+                }
                 crate::attachment_agent::READ | crate::attachment_agent::LIST
                     if state.attachment_tools => &[],
                 _ => return error(id, -32602, "未知工具。"),

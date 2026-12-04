@@ -14,7 +14,7 @@ pub mod claude;
 pub mod claude_sdk;
 mod claude_files;
 mod claude_import;
-mod memory_mcp;
+pub mod memory_mcp;
 mod tool_permission;
 mod weather;
 mod codex_store;
@@ -314,6 +314,9 @@ pub fn run() {
             commands::cancel_chat_privacy,
             commands::chat_model_profile,
             commands::save_chat_model_profile,
+            commands::get_model_capabilities,
+            commands::list_media_jobs,
+            commands::open_media_output,
             commands::save_bot,
             commands::read_bot_avatar,
             commands::bot_conversation_count,

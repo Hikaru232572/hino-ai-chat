@@ -119,6 +119,47 @@ export interface CapabilitySnapshot {
   connectionRevision: number;
   mediaError: string | null;
 }
+export type MediaJobStatus =
+  | "prepared"
+  | "submitting"
+  | "accepted"
+  | "queued"
+  | "running"
+  | "ready"
+  | "downloading"
+  | "committed"
+  | "failed"
+  | "cancelled";
+export interface MediaJob {
+  id: string;
+  botId: string;
+  conversationId: string;
+  messageId: string | null;
+  operationId: string;
+  planId: string;
+  modelRef: string;
+  status: MediaJobStatus;
+  remoteTaskId: string | null;
+  assetPaths: string[];
+  outputPath: string | null;
+  retryCount: number;
+  error: string | null;
+  createdAt: string;
+  updatedAt: string;
+  approvedAtMillis: number;
+}
+export const mediaJobLabels: Record<MediaJobStatus, string> = {
+  prepared: "准备中",
+  submitting: "提交中",
+  accepted: "已受理",
+  queued: "排队中",
+  running: "生成中",
+  ready: "已完成",
+  downloading: "下载中",
+  committed: "已保存",
+  failed: "失败",
+  cancelled: "已取消",
+};
 export interface AgentModelInput {
   id?: string;
   name: string;

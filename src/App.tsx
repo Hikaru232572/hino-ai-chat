@@ -34,13 +34,15 @@ import {
   FolderOpen,
   Paperclip,
   RefreshCw,
+  Images,
 } from "lucide-react";
 import { draftKey, useChat } from "./state/chat";
 import { shouldSend } from "./state/reducer";
 import { MAX_DRAFT_ATTACHMENTS, retryableAttachmentTurn } from "./state/attachments";
 import { useNativeFileDrop } from "./nativeFileDrop";
 import { bridge, desktop } from "./bridge";
-import type { AgentModel, AgentPermissionMode, AttachmentLocation, MagpieStatus } from "./types";
+import type { AgentModel, AgentPermissionMode, AttachmentLocation, MagpieStatus, MediaJob } from "./types";
+import { mediaJobLabels } from "./types";
 import { modelEfforts } from "./components/magpie";
 import Settings from "./components/Settings";
 import {
@@ -410,6 +412,8 @@ export default function App() {
   const [memoryOpen, setMemoryOpen] = useState(false);
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
   const [botEditor, setBotEditor] = useState<string | null>(null);
+  const [mediaJobs, setMediaJobs] = useState<MediaJob[]>([]);
+  const [mediaJobsOpen, setMediaJobsOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [collapsed, setCollapsed] = useState(
     () => window.matchMedia("(max-width: 900px)").matches,
@@ -1250,6 +1254,53 @@ export default function App() {
                   </button>
                 </div>
                 <div className="composer-bottom-right">
+                  <Dropdown.Root open={mediaJobsOpen} onOpenChange={(open) => {
+                    setMediaJobsOpen(open);
+                    if (!open || !desktop || !s.current) return;
+                    void bridge.listMediaJobs(s.current).then(setMediaJobs)
+                      .catch(() => setMediaJobs([]));
+                  }}>
+                    <Dropdown.Trigger
+                      className="composer-model-trigger composer-media-trigger"
+                      aria-label="查看媒体任务"
+                      title="查看媒体任务"
+                    >
+                      <Images size={13} />
+                      <span>媒体任务</span>
+                    </Dropdown.Trigger>
+                    <Dropdown.Portal>
+                      <Dropdown.Content
+                        className="model-dropdown"
+                        side="top"
+                        sideOffset={10}
+                        align="end"
+                      >
+                        <Dropdown.Label className="dropdown-label">
+                          本会话媒体任务
+                        </Dropdown.Label>
+                        {mediaJobs.length === 0 ? (
+                          <Dropdown.Label className="permission-note">暂无媒体任务。</Dropdown.Label>
+                        ) : mediaJobs.map((job) => (
+                          <Dropdown.Item
+                            key={job.id}
+                            className="dropdown-item media-job-item"
+                            disabled={job.status !== "committed" && job.status !== "ready"}
+                            onSelect={() => {
+                              if (s.current && (job.status === "committed" || job.status === "ready")) {
+                                void bridge.openMediaOutput(s.current, job.id);
+                              }
+                            }}
+                          >
+                            <div>
+                              <span>{mediaJobLabels[job.status]}</span>
+                              <small>{job.operationId}{job.error ? ` · ${job.error}` : ""}</small>
+                            </div>
+                            {job.outputPath && <Check size={14} />}
+                          </Dropdown.Item>
+                        ))}
+                      </Dropdown.Content>
+                    </Dropdown.Portal>
+                  </Dropdown.Root>
                   <Dropdown.Root onOpenChange={(open) => {
                     if (!open || !desktop) return;
                     setMagpieLoading(true);

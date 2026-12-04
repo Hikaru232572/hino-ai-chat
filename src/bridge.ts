@@ -8,6 +8,7 @@ import type {
   AttachmentSubmission,
   CapabilitySnapshot,
   ChatEvent,
+  MediaJob,
   Conversation,
   Message,
   Provider,
@@ -218,6 +219,10 @@ export const bridge = {
   testMagpieModel: (modelId: string) => invoke<string>("test_magpie_model", { modelId }),
   getModelCapabilities: (modelId: string) =>
     invoke<CapabilitySnapshot>("get_model_capabilities", { modelId }),
+  listMediaJobs: (conversationId: string) =>
+    invoke<MediaJob[]>("list_media_jobs", { conversationId }),
+  openMediaOutput: (conversationId: string, jobId: string) =>
+    invoke<void>("open_media_output", { conversationId, jobId }),
   saveAgentModel: (input: AgentModelInput) =>
     invoke<AgentModel>("save_agent_model", { input }),
   deleteAgentModel: (modelId: string) =>

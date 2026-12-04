@@ -24,6 +24,7 @@ pub(crate) fn allowed_tools() -> Vec<&'static str> {
         "mcp__hino_memory__list_reminders",
         "mcp__hino_memory__list_chat_attachments",
         "mcp__hino_memory__read_chat_attachment",
+        "mcp__hino_memory__submit_media_task",
     ];
     if LEGACY_MEMORY_ENABLED {
         tools.insert(0, "mcp__hino_memory__search_hino_memory");
@@ -759,6 +760,58 @@ pub(crate) async fn call_tool(
             serde_json::to_value(task).map_err(|e| e.to_string())
         }
         "get_local_time" => Ok(crate::reminders::local_time()),
+        "submit_media_task" => {
+            // Agent intent only: operation, authorized asset ids, a dedicated
+            // media model reference and parameters. The host plans, gates and
+            // executes through the same entries as a direct user call; the
+            // SDK only ever receives the short result and an opaque task ref.
+            let operation = text("operation")?;
+            if !matches!(operation, "image.generate" | "image.edit" | "video.generate") {
+                return Err("不支持的媒体操作。".into());
+            }
+            let approved_assets = call.args["asset_ids"]
+                .as_array()
+                .ok_or("asset_ids 必须是附件 ID 数组。")?;
+            let mut attachments = Vec::new();
+            for asset in approved_assets {
+                let asset_id = asset
+                    .as_str()
+                    .ok_or("asset_ids 必须是字符串数组。")?;
+                let attachment = state.with_db(|db| {
+                    db.attachment_for_ai(&prepared.conversation, asset_id)
+                        .map(|scoped| scoped.metadata)
+                })?;
+                attachments.push(attachment);
+            }
+            let conversation = prepared.conversation.clone();
+            let plan = state.plan_operation(
+                &prepared.model.to_string(),
+                &conversation,
+                operation,
+                attachments,
+            )?;
+            approve_host_write(
+                state,
+                json!({"kind":"media_task","operation":operation,"plan_id":plan.plan_id}),
+                cancel,
+                emit,
+            )
+            .await?;
+            let job = state
+                .submit_media_job(crate::media_jobs::MediaJobRequest {
+                    plan_id: plan.plan_id.clone(),
+                    approval: crate::model_operations::OperationApproval {
+                        confirmed_at_millis: chrono::Utc::now().timestamp_millis(),
+                    },
+                })
+                .await?;
+            Ok(json!({
+                "task_id": job.id,
+                "status": job.status.as_str(),
+                "operation": job.operation_id,
+                "output": job.output_path,
+            }))
+        }
         "create_reminder" => {
             approve_host_write(
                 state,

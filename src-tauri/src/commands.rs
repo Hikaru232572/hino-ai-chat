@@ -5,6 +5,7 @@ use crate::{
 };
 use serde::Serialize;
 use tauri::{ipc::Channel, State};
+use tauri_plugin_opener::OpenerExt;
 
 #[tauri::command]
 pub fn budget_defaults(state: State<AppState>) -> Result<BudgetDefaults, String> {
@@ -452,6 +453,51 @@ pub fn get_model_capabilities(
     model_id: String,
 ) -> Result<crate::model_capabilities::CapabilitySnapshot, String> {
     state.resolve_capabilities(&model_id)
+}
+
+/// List the host-owned media jobs for a conversation, newest first. Only the
+/// conversation owner may see its jobs.
+#[tauri::command]
+pub fn list_media_jobs(
+    state: State<AppState>,
+    conversation_id: String,
+) -> Result<Vec<crate::media_jobs::MediaJob>, String> {
+    state.with_db(|db| {
+        db.conversation_bot(&conversation_id)?;
+        db.media_jobs_for_conversation(&conversation_id)
+    })
+}
+
+/// Read a committed media output file for a conversation job. The file must
+/// belong to this conversation's job and must be committed (or ready for
+/// video), otherwise the caller gets a permission error.
+#[tauri::command]
+pub async fn open_media_output(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    conversation_id: String,
+    job_id: String,
+) -> Result<(), String> {
+    state.with_db(|db| {
+        db.conversation_bot(&conversation_id)?;
+        let job = db.media_job(&job_id)?;
+        if job.conversation_id != conversation_id || !job.status.terminal() || job.output_path.is_none() {
+            return Err("该媒体产物不属于此会话或尚未完成。".into());
+        }
+        let _ = job;
+        Ok::<_, String>(())
+    })?;
+    let path = state.with_db(|db| {
+        let dir = db.media_output_dir()?;
+        let job = db.media_job(&job_id)?;
+        Ok::<_, String>(dir.join(job.output_path.unwrap_or_default()))
+    })?;
+    if !path.is_file() {
+        return Err("媒体产物文件不存在或已被清理。".into());
+    }
+    app.opener()
+        .open_path(path.to_string_lossy().into_owned(), None::<&str>)
+        .map_err(|_| "无法打开媒体产物。".into())
 }
 
 #[cfg(test)]

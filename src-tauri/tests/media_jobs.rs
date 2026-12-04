@@ -264,3 +264,101 @@ async fn unknown_plan_and_stale_approval_are_rejected_before_the_wire() {
 
     let _: Value = json!(null);
 }
+
+#[tokio::test]
+async fn media_jobs_are_scoped_to_their_conversation() {
+    let gateway = Arc::new(Gateway::default());
+    gateway.all_support.store(true, Ordering::SeqCst);
+    let url = serve(gateway.clone()).await;
+    let state = AppState::new(Db::memory());
+    ready_gateway(&state, &url).await;
+
+    let conversation_a = new_conversation(&state);
+    let conversation_b = new_conversation(&state);
+
+    // Submit into A only.
+    let plan = state
+        .plan_operation(
+            "magpie::image::workbuddy/hunyuan-image",
+            &conversation_a,
+            "image.generate",
+            vec![],
+        )
+        .unwrap();
+    let job = state
+        .submit_media_job(MediaJobRequest {
+            plan_id: plan.plan_id.clone(),
+            approval: approval(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(job.status, MediaJobStatus::Committed);
+
+    // B sees no media jobs; A sees exactly its own.
+    assert!(state.list_media_jobs(&conversation_b).unwrap().is_empty());
+    let jobs_a = state.list_media_jobs(&conversation_a).unwrap();
+    assert_eq!(jobs_a.len(), 1);
+    assert_eq!(jobs_a[0].id, job.id);
+    assert_eq!(jobs_a[0].conversation_id, conversation_a);
+}
+
+#[tokio::test]
+async fn sdk_media_tool_is_registered_with_the_expected_shape() {
+    let mut bridge = hino_chat_core::memory_mcp::test_bridge(false).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let server = &bridge.config["mcpServers"]["hino_memory"];
+    let url = server["url"].as_str().unwrap();
+    let auth = server["headers"]["Authorization"].as_str().unwrap();
+    let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+    let response: Value = client
+        .post(url)
+        .header("authorization", auth)
+        .json(&list)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tool = response["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "submit_media_task")
+        .expect("submit_media_task must be registered");
+    assert_eq!(tool["inputSchema"]["properties"]["operation"]["enum"][0], "image.generate");
+
+    // A real call reaches the host and must be answered by the chat runtime.
+    // Here the fixture does not provide a gateway, so the host answers with an
+    // error; that still proves the call is delivered with intact arguments.
+    let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"submit_media_task","arguments":{"operation":"image.generate","asset_ids":[],"prompt":"x"}}});
+    let pending = tokio::spawn({
+        let client = client.clone();
+        let url = url.to_string();
+        let auth = auth.to_string();
+        async move {
+            client
+                .post(&url)
+                .header("authorization", auth)
+                .json(&call)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    });
+    let request = tokio::time::timeout(std::time::Duration::from_secs(10), bridge.requests.recv())
+        .await
+        .expect("tool call must reach the host")
+        .unwrap();
+    assert_eq!(request.name, "submit_media_task");
+    assert_eq!(request.args["operation"], "image.generate");
+    assert_eq!(request.args["asset_ids"], json!([]));
+    // The chat runtime for this fixture is absent: reply with an unavailable
+    // error so the MCP endpoint returns isError=true instead of hanging.
+    let _ = request.reply.send(Err("媒体服务未配置（测试夹具）。".into()));
+    let response = pending.await.unwrap();
+    assert!(response["result"]["isError"].as_bool().unwrap_or(true));
+}

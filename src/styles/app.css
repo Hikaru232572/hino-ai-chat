@@ -2691,6 +2691,23 @@ button.attachment-card-main:hover,
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.composer-media-trigger {
+  gap: 4px;
+  margin-right: 8px;
+}
+.media-job-item > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.media-job-item small {
+  color: var(--muted);
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .model-dropdown {
   max-width: min(380px, calc(100vw - 24px));
   z-index: 80;
