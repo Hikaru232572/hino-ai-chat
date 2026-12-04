@@ -31,6 +31,9 @@ fn endpoint_type_operation(endpoint_type: &str) -> Option<&'static str> {
         "image-generation" => Some(IMAGE_GENERATE),
         "image-edit" => Some(IMAGE_EDIT),
         "openai-video" => Some(VIDEO_GENERATE),
+        "speech-transcription" | "audio-transcription" => Some(SPEECH_TRANSCRIBE),
+        "speech-generation" | "audio-generation" | "text-to-speech" => Some(SPEECH_SYNTHESIZE),
+        "realtime" | "realtime-session" => Some(REALTIME_SESSION),
         _ => None,
     }
 }
@@ -181,7 +184,10 @@ pub(crate) fn resolve_magpie(
         .filter(|t| endpoint_type_operation(t).is_none())
         .map(|t| (*t).to_string())
         .collect();
-    let unknown_kind = !is_chat && kind.as_deref() != Some("image") && kind.as_deref() != Some("video");
+    let unknown_kind = !is_chat
+        && kind.as_deref() != Some("image")
+        && kind.as_deref() != Some("video")
+        && kind.as_deref() != Some("audio");
 
     let mut operations = Vec::new();
     for operation_id in all_operation_ids() {
@@ -231,17 +237,12 @@ pub(crate) fn resolve_magpie(
                     "视频直接理解需要当前模型、传输入口和文件引用同时可用，目录未声明。",
                 ));
             }
-            SPEECH_SYNTHESIZE | SPEECH_TRANSCRIBE | REALTIME_SESSION => {
-                operations.push(unavailable(
-                    operation_id,
-                    "语音操作使用专门发现入口或能力清单补充，当前目录未声明。",
-                ));
-            }
-            IMAGE_GENERATE | IMAGE_EDIT | VIDEO_GENERATE => {
+            IMAGE_GENERATE | IMAGE_EDIT | VIDEO_GENERATE
+            | SPEECH_SYNTHESIZE | SPEECH_TRANSCRIBE | REALTIME_SESSION => {
                 if is_chat {
                     operations.push(unavailable(
                         operation_id,
-                        "聊天模型不承担独立媒体生成，请在媒体操作中选择专用模型。",
+                        "聊天模型不承担独立媒体与语音操作，请选择专用模型。",
                     ));
                     continue;
                 }
@@ -458,13 +459,52 @@ mod tests {
     }
 
     #[test]
-    fn unknown_category_reports_unknown_status() {
-        let mut audio = chat_model();
+    fn audio_model_without_declarations_reports_unavailable_not_fabricated() {
+        let mut audio = image_model();
         audio.kind = Some("audio".into());
         audio.supported_endpoint_types = Vec::new();
         let snapshot = resolve_magpie(&audio, 1, None);
         assert!(!find(&snapshot, SPEECH_SYNTHESIZE).available);
-        assert_eq!(find(&snapshot, SPEECH_SYNTHESIZE).status, OperationState::Unknown);
+        assert_eq!(
+            find(&snapshot, SPEECH_SYNTHESIZE).status,
+            OperationState::Unavailable
+        );
+        assert_eq!(
+            find(&snapshot, SPEECH_TRANSCRIBE).status,
+            OperationState::Unavailable
+        );
+    }
+
+    #[test]
+    fn speech_endpoint_types_map_to_speech_operations() {
+        let mut audio = image_model();
+        audio.kind = Some("audio".into());
+        audio.supported_endpoint_types = vec![
+            "speech-transcription".into(),
+            "speech-generation".into(),
+        ];
+        let snapshot = resolve_magpie(&audio, 1, None);
+        let synthesize = find(&snapshot, SPEECH_SYNTHESIZE);
+        assert!(synthesize.available);
+        assert_eq!(synthesize.status, OperationState::Declared);
+        assert_eq!(synthesize.route, OperationRoute::Media);
+        let transcribe = find(&snapshot, SPEECH_TRANSCRIBE);
+        assert!(transcribe.available);
+        assert_eq!(
+            find(&snapshot, REALTIME_SESSION).status,
+            OperationState::Unavailable
+        );
+    }
+
+    #[test]
+    fn realtime_endpoint_type_maps_to_realtime_session() {
+        let mut audio = image_model();
+        audio.kind = Some("audio".into());
+        audio.supported_endpoint_types = vec!["realtime".into()];
+        let snapshot = resolve_magpie(&audio, 1, None);
+        let realtime = find(&snapshot, REALTIME_SESSION);
+        assert!(realtime.available);
+        assert_eq!(realtime.declared_endpoint_types, vec!["realtime"]);
     }
 
     #[test]
