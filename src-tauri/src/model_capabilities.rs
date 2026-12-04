@@ -164,7 +164,7 @@ fn all_operation_ids() -> &'static [&'static str; 11] {
     ]
 }
 
-fn resolve_magpie(
+pub(crate) fn resolve_magpie(
     model: &MagpieModel,
     connection_revision: i64,
     media_error: Option<String>,
