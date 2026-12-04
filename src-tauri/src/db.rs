@@ -516,6 +516,18 @@ impl Db {
         texts: &[String],
     ) -> Result<String, String> {
         let tx = self.conn.unchecked_transaction().map_err(err)?;
+        // The conversation must belong to this bot, otherwise the native turn
+        // could be written into another Bot's history.
+        let owner: String = tx
+            .query_row(
+                "SELECT bot_id FROM conversations WHERE id=?",
+                [conversation],
+                |row| row.get(0),
+            )
+            .map_err(err)?;
+        if owner != bot {
+            return Err("会话归属校验失败，未提交原生回合。".into());
+        }
         let assistant = id();
         let content = texts.join("\n");
         tx.execute(

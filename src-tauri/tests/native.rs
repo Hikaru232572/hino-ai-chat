@@ -42,7 +42,7 @@ async fn serve() -> (String, Arc<Gateway>) {
                         .unwrap_or_default();
                     let mut response_parts = Vec::new();
                     let mut saw_media = false;
-                    for part in parts {
+                    for part in &parts {
                         if let Some(text) = part.get("text").and_then(Value::as_str) {
                             response_parts.push(json!({"text": format!("回应：{text}")}));
                         } else if part.get("inline_data").is_some() {
@@ -55,9 +55,42 @@ async fn serve() -> (String, Arc<Gateway>) {
                     if saw_media || response_parts.is_empty() {
                         response_parts.push(json!({"text": "（已收到媒体）"}));
                     }
+                    let mut candidate = json!({"content":{"role":"model","parts":response_parts}});
+                    // Search declared -> grounded answer with sources.
+                    if parsed["tools"][0].get("googleSearch").is_some() {
+                        candidate["groundingMetadata"] = json!({
+                            "webSearchQueries": ["hino 最新版本"],
+                            "groundingChunks": [
+                                {"web": {"uri": "https://example.test/a", "title": "官方文档"}}
+                            ]
+                        });
+                    }
+                    // Structured output declared -> JSON-shaped answer.
+                    if parsed["generationConfig"]["responseSchema"].is_object() {
+                        let first_text = parts
+                            .iter()
+                            .find_map(|part| part.get("text").and_then(Value::as_str))
+                            .unwrap_or("");
+                        candidate["content"]["parts"] = json!([
+                            {"text": format!("{{\"ok\":true,\"echo\":\"{first_text}\"}}")}
+                        ]);
+                    }
+                    // Reasoning declared -> opaque continuation handle.
+                    if parsed["generationConfig"]["thinkingConfig"]
+                        .get("thinkingBudget")
+                        .is_some()
+                    {
+                        return (
+                            StatusCode::OK,
+                            Json(json!({
+                                "candidates": [candidate],
+                                "continuationHandle": "opaque-reasoning-state-42"
+                            })),
+                        );
+                    }
                     (
                         StatusCode::OK,
-                        Json(json!({"candidates":[{"content":{"role":"model","parts":response_parts}}]})),
+                        Json(json!({"candidates":[candidate]})),
                     )
                 },
             ),
@@ -209,6 +242,118 @@ async fn parse_generate_response_accepts_streaming_and_non_streaming_shapes() {
     let frame = r#"{"candidates":[{"content":{"parts":[{"text":"流式"}]}}]}"#;
     let parts = parse_generate_response(frame).unwrap();
     assert!(matches!(&parts[0], NativePart::Text(t) if t == "流式"));
+}
+
+#[tokio::test]
+async fn search_round_trip_carries_the_field_and_returns_sources() {
+    use hino_chat_core::native::{generate_native_with, NativeRequestConfig};
+    let (base, gateway) = serve().await;
+    let endpoint = endpoint(&base, "gemini-2.5-flash");
+    let cancel = CancellationToken::new();
+    let response = generate_native_with(
+        &endpoint,
+        None,
+        &[NativeInput::Text("今天有什么新进展".to_string())],
+        None,
+        &NativeRequestConfig {
+            search: true,
+            ..Default::default()
+        },
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(&response.parts[0], NativePart::Text(t) if t == "回应：今天有什么新进展"));
+    assert_eq!(response.grounding.search_queries, vec!["hino 最新版本"]);
+    assert_eq!(response.grounding.sources.len(), 1);
+    // The wire carried the search declaration.
+    let sent = gateway.bodies.lock().unwrap()[0].clone();
+    assert_eq!(sent["tools"][0], json!({"googleSearch": {}}));
+}
+
+#[tokio::test]
+async fn search_off_issues_no_search_request() {
+    use hino_chat_core::native::{generate_native_with, NativeRequestConfig};
+    let (base, gateway) = serve().await;
+    let endpoint = endpoint(&base, "gemini-2.5-flash");
+    let cancel = CancellationToken::new();
+    let _ = generate_native_with(
+        &endpoint,
+        None,
+        &[NativeInput::Text("不需要联网".to_string())],
+        None,
+        &NativeRequestConfig::default(),
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let sent = gateway.bodies.lock().unwrap()[0].clone();
+    assert!(sent.get("tools").is_none(), "no search tool when disabled");
+}
+
+#[tokio::test]
+async fn structured_output_round_trip_returns_matching_json() {
+    use hino_chat_core::native::{
+        generate_native_with, validate_structured, NativeRequestConfig, StructuredIssue,
+    };
+    let (base, _gateway) = serve().await;
+    let endpoint = endpoint(&base, "gemini-2.5-flash");
+    let cancel = CancellationToken::new();
+    let schema = json!({"type":"object","properties":{"ok":{"type":"boolean"},"echo":{"type":"string"}},"required":["ok","echo"]});
+    let response = generate_native_with(
+        &endpoint,
+        None,
+        &[NativeInput::Text("回应我".to_string())],
+        None,
+        &NativeRequestConfig {
+            response_schema: Some(schema.clone()),
+            ..Default::default()
+        },
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let NativePart::Text(text) = &response.parts[0] else {
+        panic!("expected text part");
+    };
+    let parsed = validate_structured(&schema, text).unwrap();
+    assert_eq!(parsed["ok"], true);
+    assert!(parsed["echo"].as_str().is_some());
+}
+
+#[tokio::test]
+async fn text_instead_of_json_is_reported_not_misread() {
+    use hino_chat_core::native::{validate_structured, StructuredIssue};
+    let schema = json!({"type":"object","properties":{"a":{"type":"string"}},"required":["a"]});
+    assert_eq!(
+        validate_structured(&schema, "我把结果写成段落了"),
+        Err(StructuredIssue::TextInstead)
+    );
+}
+
+#[tokio::test]
+async fn reasoning_round_trip_keeps_the_continuation_opaque() {
+    use hino_chat_core::native::{generate_native_with, NativeRequestConfig};
+    let (base, gateway) = serve().await;
+    let endpoint = endpoint(&base, "gemini-2.5-flash");
+    let cancel = CancellationToken::new();
+    let response = generate_native_with(
+        &endpoint,
+        None,
+        &[NativeInput::Text("深度推理".to_string())],
+        None,
+        &NativeRequestConfig {
+            reasoning: Some("high".to_string()),
+            ..Default::default()
+        },
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.continuation.as_deref(), Some("opaque-reasoning-state-42"));
+    // It stays bound to this recipient; the request carried the effort.
+    let sent = gateway.bodies.lock().unwrap()[0].clone();
+    assert_eq!(sent["generationConfig"]["thinkingConfig"]["thinkingBudget"], "high");
 }
 
 #[test]

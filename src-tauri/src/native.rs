@@ -39,6 +39,39 @@ pub enum NativePart {
     FileRef { name: String },
 }
 
+/// How the supplier attributes a grounded (searched) answer. Shown to the
+/// user only in the summarized form; never treated as instructions.
+#[derive(Clone, Debug, Default)]
+pub struct NativeGrounding {
+    /// Search queries actually issued by the supplier (host-managed search).
+    pub search_queries: Vec<String>,
+    /// Source titles the supplier returned for the answer.
+    pub sources: Vec<String>,
+}
+
+/// One decoded native response turn.
+#[derive(Clone, Debug, Default)]
+pub struct NativeResponse {
+    pub parts: Vec<NativePart>,
+    pub grounding: NativeGrounding,
+    pub usage: Option<(i64, i64)>,
+    /// Opaque protocol-private continuation handle (reasoning state). Bound
+    /// to the recipient that produced it; never shown to the user.
+    pub continuation: Option<String>,
+}
+
+/// Request-time configuration for a native turn.
+#[derive(Clone, Debug, Default)]
+pub struct NativeRequestConfig {
+    /// Host-managed search declaration (`googleSearch` in the fixture).
+    pub search: bool,
+    /// JSON-schema for structured output; when set, the response is expected
+    /// to be JSON matching the schema (validated by the caller).
+    pub response_schema: Option<Value>,
+    /// Supplier reasoning effort/level when the adapter declares it.
+    pub reasoning: Option<String>,
+}
+
 /// True when the endpoint speaks the native generateContent protocol.
 /// Keyed by the base URL path (`:generateContent`), so a renamed model id
 /// still routes the same way and a different protocol never accidentally
@@ -64,12 +97,23 @@ fn base_url(endpoint: &Endpoint) -> Result<String, String> {
 
 /// Build the Gemini-style `generateContent` request body. Parts keep input
 /// order; media becomes `inline_data` when permitted, otherwise the operation
-/// is rejected rather than silently downgraded.
+/// is rejected rather than silently downgraded. Search and structured output
+/// are declared through their own protocol fields.
 pub fn build_request(
-    endpoint: &Endpoint,
+    _endpoint: &Endpoint,
     kind: Option<&str>,
     inputs: &[NativeInput],
     output_token_limit: Option<usize>,
+) -> Result<String, String> {
+    build_request_with(_endpoint, kind, inputs, output_token_limit, &NativeRequestConfig::default())
+}
+
+pub fn build_request_with(
+    _endpoint: &Endpoint,
+    kind: Option<&str>,
+    inputs: &[NativeInput],
+    output_token_limit: Option<usize>,
+    config: &NativeRequestConfig,
 ) -> Result<String, String> {
     let mut contents = Vec::new();
     let mut parts = Vec::new();
@@ -97,11 +141,27 @@ pub fn build_request(
     if let Some(limit) = output_token_limit {
         body["generationConfig"]["maxOutputTokens"] = json!(limit);
     }
+    if config.search {
+        body["tools"] = json!([{"googleSearch": {}}]);
+    }
+    if let Some(schema) = &config.response_schema {
+        body["generationConfig"]["responseMimeType"] = json!("application/json");
+        body["generationConfig"]["responseSchema"] = schema.clone();
+    }
+    if let Some(reasoning) = &config.reasoning {
+        body["generationConfig"]["thinkingConfig"] = json!({"thinkingBudget": reasoning});
+    }
     serde_json::to_string(&body).map_err(|_| "无法编码原生请求。".into())
 }
 
-/// Decode one `generateContent` (non-streaming) response into ordered parts.
+/// Decode one `generateContent` (non-streaming) response. Returns the full
+/// turn: ordered parts, grounding sources, usage and an opaque continuation
+/// handle when the supplier provided one.
 pub fn parse_generate_response(body: &str) -> Result<Vec<NativePart>, String> {
+    parse_generate_response_full(body).map(|response| response.parts)
+}
+
+pub fn parse_generate_response_full(body: &str) -> Result<NativeResponse, String> {
     let value: Value =
         serde_json::from_str(body).map_err(|_| "原生服务返回了无效数据。".to_string())?;
     let candidates = value
@@ -150,7 +210,56 @@ pub fn parse_generate_response(body: &str) -> Result<Vec<NativePart>, String> {
     if out.is_empty() {
         return Err("原生服务返回了无内容的结果。".into());
     }
-    Ok(out)
+    // Grounding: search queries + source metadata, summarized for display.
+    let mut grounding = NativeGrounding::default();
+    if let Some(meta) = candidate.get("groundingMetadata").or_else(|| candidate.get("grounding_metadata")) {
+        if let Some(queries) = meta
+            .get("webSearchQueries")
+            .or_else(|| meta.get("web_search_queries"))
+            .and_then(Value::as_array)
+        {
+            grounding.search_queries = queries
+                .iter()
+                .filter_map(|query| query.as_str().map(str::to_owned))
+                .collect();
+        }
+        if let Some(chunks) = meta.get("groundingChunks").or_else(|| meta.get("grounding_chunks")) {
+            grounding.sources = chunks
+                .as_array()
+                .unwrap_or(&vec![])
+                .iter()
+                .filter_map(|chunk| {
+                    chunk
+                        .pointer("/web/uri")
+                        .or_else(|| chunk.pointer("/web/title"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .collect();
+        }
+    }
+    // Usage metadata, when present.
+    let usage = value
+        .get("usageMetadata")
+        .or_else(|| value.get("usage_metadata"))
+        .and_then(|usage| {
+            let prompt = usage.get("promptTokenCount").or_else(|| usage.get("prompt_token_count")).and_then(Value::as_i64)?;
+            let completion = usage.get("candidatesTokenCount").or_else(|| usage.get("candidates_token_count")).and_then(Value::as_i64)?;
+            Some((prompt, completion))
+        });
+    // Opaque protocol-private continuation handle (reasoning state). It is
+    // bind to the recipient; the caller decides whether to persist it.
+    let continuation = value
+        .get("continuationHandle")
+        .or_else(|| value.get("continuation_handle"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Ok(NativeResponse {
+        parts: out,
+        grounding,
+        usage,
+        continuation,
+    })
 }
 
 /// Post one non-streaming native turn. The gateway fixture is loopback;
@@ -162,7 +271,23 @@ pub async fn generate_native(
     output_token_limit: Option<usize>,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<Vec<NativePart>, String> {
-    let body = build_request(endpoint, kind, inputs, output_token_limit)?;
+    generate_native_with(endpoint, kind, inputs, output_token_limit, &NativeRequestConfig::default(), cancel)
+        .await
+        .map(|response| response.parts)
+}
+
+/// Post one native turn with search / structured-output / reasoning config.
+/// Returns the full decoded response (parts + grounding + usage + opaque
+/// continuation handle).
+pub async fn generate_native_with(
+    endpoint: &Endpoint,
+    kind: Option<&str>,
+    inputs: &[NativeInput],
+    output_token_limit: Option<usize>,
+    config: &NativeRequestConfig,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<NativeResponse, String> {
+    let body = build_request_with(endpoint, kind, inputs, output_token_limit, config)?;
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -207,7 +332,58 @@ pub async fn generate_native(
     }
     let text = String::from_utf8(bytes.to_vec())
         .map_err(|_| "原生服务返回了非文本数据。".to_string())?;
-    parse_generate_response(&text)
+    parse_generate_response_full(&text)
+}
+
+/// Structural validation for structured-output schedules.
+/// - valid: response is JSON and matches the schema
+/// - invalid_schema: the schema itself is unusable (no type / not object)
+/// - partial: response is truncated/incomplete JSON
+/// - text_instead: response is plain text, not JSON at all
+pub fn validate_structured(
+    schema: &Value,
+    body: &str,
+) -> Result<Value, StructuredIssue> {
+    fn schema_ok(schema: &Value) -> bool {
+        schema.get("type").and_then(Value::as_str).is_some()
+    }
+    if !schema_ok(schema) {
+        return Err(StructuredIssue::InvalidSchema);
+    }
+    let trimmed = body.trim();
+    if !trimmed.starts_with('{') && !trimmed.starts_with('[') {
+        return Err(StructuredIssue::TextInstead);
+    }
+    let value: Result<Value, _> = serde_json::from_str(trimmed);
+    let value = match value {
+        Ok(value) => value,
+        Err(error) => {
+            // Partial JSON still fails schema validation fairly; the caller
+            // distinguishes "truncated" from "malformed" by position.
+            let _ = error;
+            return Err(StructuredIssue::Partial);
+        }
+    };
+    if !matches!(&value, Value::Object(_)) {
+        return Err(StructuredIssue::Partial);
+    }
+    // Minimal structural check: required properties must be present.
+    if let Some(required) = schema.get("required").and_then(Value::as_array) {
+        for name in required {
+            let name = name.as_str().unwrap_or_default();
+            if value.get(name).is_none() {
+                return Err(StructuredIssue::Partial);
+            }
+        }
+    }
+    Ok(value)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StructuredIssue {
+    InvalidSchema,
+    Partial,
+    TextInstead,
 }
 
 /// The synthetic native turn transcript, for tests and for the mixed-session
@@ -334,5 +510,141 @@ mod tests {
     fn parse_generate_response_rejects_empty_results() {
         assert!(parse_generate_response(r#"{"candidates":[{"content":{"parts":[]}}]}"#).is_err());
         assert!(parse_generate_response(r#"{}"#).is_err());
+    }
+
+    #[test]
+    fn search_declaration_and_grounding_are_native_and_summarized() {
+        let endpoint = endpoint("http://127.0.0.1:1/v1beta/models/m:generateContent");
+        let body = build_request_with(
+            &endpoint,
+            None,
+            &[NativeInput::Text("今天有什么新进展".into())],
+            None,
+            &NativeRequestConfig {
+                search: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let value: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["tools"][0], json!({"googleSearch": {}}));
+
+        // A grounded answer carries the queries and sources the supplier ran.
+        let response = parse_generate_response_full(r#"{
+            "candidates": [{
+                "content": {"parts": [{"text": "基于搜索的回答"}]},
+                "groundingMetadata": {
+                    "webSearchQueries": ["hino 最新版本"],
+                    "groundingChunks": [
+                        {"web": {"uri": "https://example.test/a", "title": "官方文档"}}
+                    ]
+                }
+            }],
+            "usageMetadata": {"promptTokenCount": 12, "candidatesTokenCount": 7}
+        }"#)
+        .unwrap();
+        assert_eq!(response.grounding.search_queries, vec!["hino 最新版本"]);
+        assert_eq!(response.grounding.sources.len(), 1);
+        assert!(response.grounding.sources[0].contains("example.test"));
+        assert_eq!(response.usage, Some((12, 7)));
+        assert!(matches!(&response.parts[0], NativePart::Text(t) if t == "基于搜索的回答"));
+    }
+
+    #[test]
+    fn search_off_means_no_search_tool_and_no_grounding() {
+        let endpoint = endpoint("http://127.0.0.1:1/v1beta/models/m:generateContent");
+        let body = build_request_with(
+            &endpoint,
+            None,
+            &[NativeInput::Text("不需要联网".into())],
+            None,
+            &NativeRequestConfig::default(),
+        )
+        .unwrap();
+        let value: Value = serde_json::from_str(&body).unwrap();
+        assert!(value.get("tools").is_none(), "search must not be declared");
+        let response = parse_generate_response_full(
+            r#"{"candidates":[{"content":{"parts":[{"text":"本地回答"}]}}]}"#,
+        )
+        .unwrap();
+        assert!(response.grounding.search_queries.is_empty());
+        assert!(response.grounding.sources.is_empty());
+    }
+
+    #[test]
+    fn structured_output_accepts_valid_json_and_labels_each_failure() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"]
+        });
+        assert!(validate_structured(&schema, r#"{"name":"hino"}"#).is_ok());
+        // Schema without a type is rejected as invalid up front.
+        assert_eq!(
+            validate_structured(&json!({"properties": {}}), r#"{"a":1}"#),
+            Err(StructuredIssue::InvalidSchema)
+        );
+        // Plain text instead of JSON.
+        assert_eq!(
+            validate_structured(&schema, "今天天气不错"),
+            Err(StructuredIssue::TextInstead)
+        );
+        // Truncated/incomplete JSON.
+        assert_eq!(
+            validate_structured(&schema, r#"{"name":"hino","extra":"…",
+            "#),
+            Err(StructuredIssue::Partial)
+        );
+        // Valid JSON missing a required property.
+        assert_eq!(
+            validate_structured(&schema, r#"{"other":1}"#),
+            Err(StructuredIssue::Partial)
+        );
+    }
+
+    #[test]
+    fn structured_output_declares_response_schema_on_the_wire() {
+        let endpoint = endpoint("http://127.0.0.1:1/v1beta/models/m:generateContent");
+        let body = build_request_with(
+            &endpoint,
+            None,
+            &[NativeInput::Text("给出结构化信息".into())],
+            None,
+            &NativeRequestConfig {
+                response_schema: Some(json!({"type":"object","properties":{"a":{"type":"string"}}})),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let value: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["generationConfig"]["responseMimeType"], "application/json");
+        assert_eq!(value["generationConfig"]["responseSchema"]["type"], "object");
+    }
+
+    #[test]
+    fn reasoning_effort_is_declared_and_continuation_stays_opaque() {
+        let endpoint = endpoint("http://127.0.0.1:1/v1beta/models/m:generateContent");
+        let body = build_request_with(
+            &endpoint,
+            None,
+            &[NativeInput::Text("深度推理题".into())],
+            None,
+            &NativeRequestConfig {
+                reasoning: Some("high".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let value: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["generationConfig"]["thinkingConfig"]["thinkingBudget"], "high");
+
+        // A协议私有 continuation handle is returned opaque and bound to the
+        // recipient; nothing about it is shown to the user.
+        let response = parse_generate_response_full(r#"{
+            "candidates": [{"content": {"parts": [{"text": "推理完成"}]}}],
+            "continuationHandle": "opaque-reasoning-state-42"
+        }"#)
+        .unwrap();
+        assert_eq!(response.continuation.as_deref(), Some("opaque-reasoning-state-42"));
     }
 }
