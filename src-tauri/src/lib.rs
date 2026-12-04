@@ -15,6 +15,7 @@ pub mod claude_sdk;
 mod claude_files;
 mod claude_import;
 pub mod memory_mcp;
+pub mod native;
 mod tool_permission;
 mod weather;
 mod codex_store;

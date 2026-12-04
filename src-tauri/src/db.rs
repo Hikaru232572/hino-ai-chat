@@ -502,6 +502,37 @@ impl Db {
     pub fn delete_conversation(&self, conv: &str) -> Result<(), String> {
         self.delete_conversation_with_memories(conv, false)
     }
+
+    /// Commit a direct-native turn into local history as an assistant message
+    /// and bump the history revision in the same transaction, so any SDK
+    /// continuation that covered the pre-native history cannot resume.
+    /// `texts` are the native output text parts in supplier order; media parts
+    /// are persisted separately by the caller and referenced by asset text.
+    pub fn commit_native_turn(
+        &self,
+        conversation: &str,
+        bot: &str,
+        label: &str,
+        texts: &[String],
+    ) -> Result<String, String> {
+        let tx = self.conn.unchecked_transaction().map_err(err)?;
+        let assistant = id();
+        let content = texts.join("\n");
+        tx.execute(
+            "INSERT INTO messages(id,conversation_id,turn_id,role,content,status,model_label,created_at)
+             VALUES(?1,?2,?1,'assistant',?3,'complete',?4,?5)",
+            params![assistant, conversation, content, label, now()],
+        )
+        .map_err(err)?;
+        tx.execute(
+            "UPDATE conversations SET updated_at=?1 WHERE id=?2",
+            params![now(), conversation],
+        )
+        .map_err(err)?;
+        self.bump_history_revision(&tx, conversation)?;
+        tx.commit().map_err(err)?;
+        Ok(assistant)
+    }
 }
 
 impl Db {
