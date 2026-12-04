@@ -20,7 +20,6 @@ import type {
   Snapshot,
   Theme,
   AgentPermissionMode,
-  AgentRuntime,
   Bot,
   BotInput,
   PendingPrivacyOperation,
@@ -59,7 +58,6 @@ const preview: Snapshot = {
   conversations: [],
   theme: "system",
   agentPermissionMode: "requestApproval",
-  agentRuntime: "sdk",
   lastConversationId: null,
 };
 export const bridge = {
@@ -201,8 +199,6 @@ export const bridge = {
     desktop
       ? invoke<void>("set_agent_permission_mode", { mode })
       : Promise.resolve(),
-  setAgentRuntime: (runtime: AgentRuntime) =>
-    desktop ? invoke<void>("set_agent_runtime", { runtime }) : Promise.resolve(),
   rememberConversation: (botId: string, conversationId: string | null) =>
     desktop
       ? invoke<void>("remember_conversation", { botId, conversationId })

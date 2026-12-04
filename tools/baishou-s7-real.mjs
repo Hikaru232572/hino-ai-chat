@@ -216,7 +216,6 @@ try {
     name: 'S7 fixed Magpie route', provider: 'custom', baseUrl: `${relayUrl}/v1`, modelId: model, apiKey: 'magpie-hino',
   } });
   await invoke('activate_agent_model', { modelId: saved.id });
-  await invoke('set_agent_runtime', { runtime: process.env.HINO_BAISHOU_EVAL_RUNTIME || 'print' });
   const bots = { ...evidence.botIds };
   if (prior && !prior.rows.some(row => row.kind === 'revoked')) {
     assert.equal(model, prior.model);

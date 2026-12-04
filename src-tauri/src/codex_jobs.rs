@@ -186,7 +186,7 @@ async fn run_job(
             .as_ref()
             .map(|r| r.chars().take(12000).collect::<String>());
         let material = json!({"id":job.task.id,"status":status,"task":job.task.task,"result_preview":preview,"full_result_in_task_details":true,"error":error});
-        match crate::claude::task_report(
+        match crate::claude_sdk::task_report(
             &job.persona,
             &job.task.project_path,
             &material.to_string(),

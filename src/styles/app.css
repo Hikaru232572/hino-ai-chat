@@ -1289,14 +1289,6 @@ button.attachment-card-main:hover,
   overflow: auto;
   padding: 4px 2px;
 }
-.runtime-badge {
-  margin-left: 6px;
-  padding: 1px 6px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  font-size: 11px;
-  color: var(--error);
-}
 .codex-reminder {
   max-width: 760px;
   margin: 0 auto 10px;

@@ -293,7 +293,6 @@ pub fn run() {
             commands::remember_conversation,
             commands::set_theme,
             commands::set_agent_permission_mode,
-            commands::set_agent_runtime,
             attachments_commands::choose_attachment_files,
             attachments_commands::import_attachment_paths,
             attachments_commands::import_attachment_bytes,

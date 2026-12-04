@@ -196,7 +196,6 @@ export type AgentPermissionMode =
   | "requestApproval"
   | "assistApproval"
   | "fullAccess";
-export type AgentRuntime = "sdk" | "print";
 export interface Snapshot {
   legacyMemoryEnabled?: boolean;
   bots: Bot[];
@@ -206,7 +205,6 @@ export interface Snapshot {
   conversations: Conversation[];
   theme: Theme;
   agentPermissionMode?: AgentPermissionMode;
-  agentRuntime?: AgentRuntime;
   lastConversationId: string | null;
 }
 export interface Bot {

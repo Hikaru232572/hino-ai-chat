@@ -461,7 +461,7 @@ export default function App() {
         ? "完全访问权限"
         : "请求批准";
   const modeSwitchBusy =
-    !!s.active || s.permissionModeBusy || s.runtimeBusy || modelBusy;
+    !!s.active || s.permissionModeBusy || modelBusy;
   const workspaceLabel = s.workspace
     ? (s.workspace.split(/[\\/]/).filter(Boolean).pop() ?? s.workspace)
     : "默认目录";
@@ -1229,31 +1229,6 @@ export default function App() {
                           </Dropdown.Item>
                         ))}
                         <Dropdown.Separator className="dropdown-separator" />
-                        <Dropdown.Label className="dropdown-label">
-                          运行时（只影响后续回合）
-                        </Dropdown.Label>
-                        <Dropdown.Item
-                          className="dropdown-item permission-option"
-                          disabled={modeSwitchBusy}
-                          onSelect={() => void s.setAgentRuntime("sdk")}
-                        >
-                          <span>内嵌 SDK</span>
-                          {s.agentRuntime === "sdk" && <Check size={15} />}
-                        </Dropdown.Item>
-                        <Dropdown.Item
-                          className="dropdown-item permission-option"
-                          disabled={modeSwitchBusy}
-                          onSelect={() => void s.setAgentRuntime("print")}
-                        >
-                          <span>--print 降级模式</span>
-                          {s.agentRuntime === "print" && <Check size={15} />}
-                        </Dropdown.Item>
-                        <div className="permission-note">
-                          降级模式使用内置 CLI 的 --print 路径：Ask/Plan
-                          卡片不可用，执行中失败不会自动重放。切换只影响后续回合，模型上下文会重新开始，Hino
-                          消息记录保留。
-                        </div>
-                        <Dropdown.Separator className="dropdown-separator" />
                         <div className="permission-note">
                           请求批准按原生规则逐项询问。帮我批准自动执行工作目录编辑与常规文件操作（包含部分移动/删除），其他仍询问。完全访问权限由当前
                           Windows 用户自主执行文件/命令，不是管理员且仍受 CLI
@@ -1361,11 +1336,6 @@ export default function App() {
                       </Dropdown.Content>
                     </Dropdown.Portal>
                   </Dropdown.Root>
-                  {s.agentRuntime === "print" && (
-                    <span className="runtime-badge" title="Ask/Plan 卡片不可用">
-                      降级模式
-                    </span>
-                  )}
                   {s.active ? (
                     <>
                       {s.legacyMemoryEnabled && !attachments.length && mightMemoryControl(draft) && (

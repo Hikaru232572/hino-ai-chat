@@ -112,7 +112,6 @@ pub async fn refresh_model_metadata(
 pub struct Snapshot {
     legacy_memory_enabled: bool,
     agent_permission_mode: crate::tool_permission::AgentPermissionMode,
-    agent_runtime: crate::claude_sdk::AgentRuntime,
     bots: Vec<Bot>,
     last_bot_id: String,
     last_conversations: std::collections::HashMap<String, String>,
@@ -127,7 +126,6 @@ pub fn bootstrap(state: State<AppState>) -> Result<Snapshot, String> {
         Ok(Snapshot {
             legacy_memory_enabled: crate::memory::LEGACY_MEMORY_ENABLED,
             agent_permission_mode: crate::tool_permission::AgentPermissionMode::from_setting(db.setting("agent_permission_mode")?)?,
-            agent_runtime: crate::claude_sdk::AgentRuntime::from_setting(db.setting("agent_runtime")?)?,
             bots: db.bots()?,
             last_bot_id: db.setting("last_bot")?.unwrap_or("hino".into()),
             last_conversations: db.last_conversations()?,
@@ -363,26 +361,6 @@ pub fn set_agent_permission_mode(
     // write together without re-entering with_db's active-request checks.
     let db = state.db.lock().map_err(|_| "本地数据库状态不可用。")?;
     db.as_ref().map_err(Clone::clone)?.set_setting("agent_permission_mode", value.as_str().unwrap())
-}
-
-#[tauri::command]
-pub fn set_agent_runtime(
-    state: State<AppState>,
-    runtime: crate::claude_sdk::AgentRuntime,
-) -> Result<(), String> {
-    let active = state.active.lock().map_err(|_| "请求状态不可用。")?;
-    if active.is_some() {
-        return Err("请等待当前回复结束后再切换运行时。".into());
-    }
-    let value = serde_json::to_value(runtime).map_err(|e| e.to_string())?;
-    let db = state.db.lock().map_err(|_| "本地数据库状态不可用。")?;
-    let db = db.as_ref().map_err(Clone::clone)?;
-    db.set_setting("agent_runtime", value.as_str().unwrap())?;
-    // A fallback only affects later turns. Do not resume across runtimes.
-    db.conn
-        .execute("DELETE FROM agent_sessions", [])
-        .map_err(|e| e.to_string())?;
-    Ok(())
 }
 
 #[tauri::command]

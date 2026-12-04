@@ -30,7 +30,6 @@ const HINO_READ = new Set([
   'mcp__hino_memory__get_codex_task',
   'mcp__hino_memory__get_local_time',
   'mcp__hino_memory__list_reminders',
-  'mcp__hino_memory__approve_tool',
 ]);
 // Rust approves these itself before performing the side effect.
 const HINO_WRITE = new Set([
@@ -254,6 +253,38 @@ async function runTurn() {
   finish(0);
 }
 
+async function runReport() {
+  abortController = new AbortController();
+  const handle = query({
+    prompt: config.prompt,
+    options: {
+      cwd: config.cwd,
+      env: config.env,
+      systemPrompt: config.systemPrompt,
+      settingSources: ['user'],
+      persistSession: false,
+      tools: [],
+      mcpServers: {},
+      strictMcpConfig: true,
+      permissionMode: 'dontAsk',
+      extraArgs: { 'disable-slash-commands': null },
+      abortController,
+    },
+  });
+  let report;
+  for await (const message of handle) {
+    if (message.type === 'result') {
+      if (message.subtype !== 'success' || message.is_error || message.permission_denials?.length) {
+        throw new Error((message.errors ?? []).join('\n') || message.result || '人格汇报失败。');
+      }
+      report = message.result;
+    }
+  }
+  if (!report?.trim()) throw new Error('内嵌 Agent 退出，未返回人格汇报。');
+  emit({ type: 'report_result', text: report });
+  finish(0);
+}
+
 function start(line) {
   if (started) return;
   started = true;
@@ -265,7 +296,7 @@ function start(line) {
     finish(1);
     return;
   }
-  if (parsed?.type !== 'start' && parsed?.type !== 'probe') {
+  if (!['start', 'probe', 'report'].includes(parsed?.type)) {
     emit({ type: 'error', message: 'Agent 桥缺少启动配置。' });
     finish(1);
     return;
@@ -276,6 +307,11 @@ function start(line) {
   secrets = [apiKey, auth, auth.startsWith('Bearer ') ? auth.slice(7) : auth];
   if (config.type === 'probe') {
     void runProbe().catch((error) => {
+      emit({ type: 'error', message: redact(error?.message || error) });
+      finish(1);
+    });
+  } else if (config.type === 'report') {
+    void runReport().catch((error) => {
       emit({ type: 'error', message: redact(error?.message || error) });
       finish(1);
     });

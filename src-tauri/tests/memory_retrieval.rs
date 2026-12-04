@@ -738,7 +738,7 @@ fn schema3_upgrade_preserves_memory_and_rebuilds_only_derivatives_with_rollback(
             assert_eq!(
                 c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                     .unwrap(),
-                26
+                27
             );
         }
         let backups: Vec<_> = std::fs::read_dir(dir.path())

@@ -13,14 +13,6 @@ pub enum AgentPermissionMode {
 }
 
 impl AgentPermissionMode {
-    pub(crate) fn cli_mode(self) -> &'static str {
-        match self {
-            Self::RequestApproval => "default",
-            Self::AssistApproval => "acceptEdits",
-            Self::FullAccess => "bypassPermissions",
-        }
-    }
-
     /// SDK turns stay in an interactive mode so Ask/Plan cards are never skipped.
     /// Full access is enforced by the host callback, not bypassPermissions.
     pub(crate) fn sdk_mode(self) -> &'static str {

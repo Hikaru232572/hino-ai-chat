@@ -4,7 +4,7 @@ use rusqlite::{types::ValueRef, Connection, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-pub(crate) const CURRENT_SCHEMA: i64 = 26;
+pub(crate) const CURRENT_SCHEMA: i64 = 27;
 fn db_error(_: rusqlite::Error) -> String {
     "数据库升级失败；已回滚，请保留原数据和备份。".into()
 }
@@ -345,6 +345,10 @@ fn migrate(c: &Connection, version: i64, path: Option<&Path>) -> Result<(), Stri
             .map_err(db_error)?;
     }
     before.verify(&tx)?;
+    if version < 27 {
+        tx.execute_batch(include_str!("../migrations/027_embedded_sdk.sql"))
+            .map_err(db_error)?;
+    }
     integrity(&tx)?;
     if version == 1 {
         let invalid: i64 = tx

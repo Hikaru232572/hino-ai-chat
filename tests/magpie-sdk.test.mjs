@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { once } from "node:events";
+import { createInterface } from "node:readline";
 const resources = path.resolve("src-tauri/resources/agent-sdk");
 const node = path.join(
   resources,
@@ -52,8 +53,8 @@ function stream(response, content, model) {
         index: 0,
         content_block: {
           type: "tool_use",
-          id: "toolu_fixture",
-          name: "mcp__hino_magpie_probe__ping",
+          id: content.id ?? "toolu_fixture",
+          name: content.name ?? "mcp__hino_magpie_probe__ping",
           input: {},
         },
       }),
@@ -62,7 +63,7 @@ function stream(response, content, model) {
       event("content_block_delta", {
         type: "content_block_delta",
         index: 0,
-        delta: { type: "input_json_delta", partial_json: "{}" },
+        delta: { type: "input_json_delta", partial_json: JSON.stringify(content.input ?? {}) },
       }),
     );
   } else {
@@ -96,10 +97,10 @@ function stream(response, content, model) {
   );
   response.end(event("message_stop", { type: "message_stop" }));
 }
-function toolResult(body) {
+function toolResult(body, id = "toolu_fixture") {
   for (const message of body.messages ?? []) {
     for (const block of Array.isArray(message.content) ? message.content : []) {
-      if (block.type === "tool_result" && block.tool_use_id === "toolu_fixture")
+      if (block.type === "tool_result" && block.tool_use_id === id)
         return block.content;
     }
   }
@@ -107,6 +108,7 @@ function toolResult(body) {
 async function runProbe(mode) {
   const workspace = mkdtempSync(path.join(tmpdir(), "hino-magpie-sdk-"));
   const requests = [];
+  const toolUse = typeof mode === "object" ? mode.toolUse : null;
   let child;
   const server = createServer(async (req, res) => {
     const chunks = [];
@@ -122,7 +124,7 @@ async function runProbe(mode) {
       res.writeHead(404).end();
       return;
     }
-    if (mode === "text" || mode === "memory-disabled") {
+    if (mode === "text" || mode === "memory-disabled" || mode === "report") {
       stream(
         res,
         { type: "text", text: "plain text only" },
@@ -132,7 +134,10 @@ async function runProbe(mode) {
     }
     const result = toolResult(body);
     if (result === undefined) {
-      stream(res, { type: "tool_use" }, String(body.model));
+      const next = toolUse?.name === "ExitPlanMode" && !toolResult(body, "toolu_enter_plan")
+        ? { name: "EnterPlanMode", id: "toolu_enter_plan" }
+        : toolUse;
+      stream(res, { type: "tool_use", ...next }, String(body.model));
       return;
     }
     const text = typeof result === "string" ? result : JSON.stringify(result);
@@ -171,7 +176,7 @@ async function runProbe(mode) {
       CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: "1",
     });
     let input = { type: "probe", cwd: workspace, model: "group/example-route", effort: "low", env };
-    if (mode === "memory-disabled") {
+    if (mode === "memory-disabled" || toolUse) {
       const autoMemoryDirectory = path.join(workspace, "old-auto-memory");
       mkdirSync(autoMemoryDirectory);
       writeFileSync(path.join(autoMemoryDirectory, "MEMORY.md"), "# SYNTHETIC_NATIVE_MEMORY_SENTINEL\n");
@@ -188,8 +193,11 @@ async function runProbe(mode) {
         plugins: [],
         allowedTools: [],
         permissionMode: "default",
-        fullAccess: false,
+        fullAccess: mode.fullAccess ?? false,
       };
+    }
+    if (mode === "report") {
+      input = { type: "report", cwd: workspace, prompt: "SYNTHETIC_TASK", systemPrompt: "SYNTHETIC_REPORT_PERSONA", env };
     }
     child = spawn(node, [bridge], {
       cwd: workspace,
@@ -205,10 +213,17 @@ async function runProbe(mode) {
     child.stderr.setEncoding("utf8").on("data", (chunk) => {
       stderr += chunk;
     });
-    child.stdin.write(
-      `${JSON.stringify(input)}\n`,
-    );
-    const exit = once(child, "exit");
+    const output = createInterface({ input: child.stdout });
+    output.on("line", (line) => {
+      const event = JSON.parse(line);
+      if (event.type === "permission_request" && toolUse) {
+        child.stdin.write(JSON.stringify({
+          type: "decision", requestId: event.requestId, ...mode.decision,
+        }) + "\n");
+      }
+    });
+    child.stdin.write(JSON.stringify(input) + "\n");
+    const exit = once(child, "close");
     let timer;
     try {
       await Promise.race([
@@ -233,7 +248,9 @@ async function runProbe(mode) {
       .split(/\r?\n/)
       .filter(Boolean)
       .map((line) => JSON.parse(line));
-    return { requests, events, stderr };
+    const writtenPath = path.join(workspace, "approval-fixture.txt");
+    const written = existsSync(writtenPath) ? readFileSync(writtenPath, "utf8") : null;
+    return { requests, events, stderr, written };
   } finally {
     child?.kill();
     server.closeAllConnections();
@@ -268,6 +285,58 @@ describe.skipIf(missing.length > 0)(
       expect(events, stderr).toContainEqual(
         expect.objectContaining({ type: "probe_result", passed: false }),
       );
+    }, 40_000);
+    it("uses the bundled SDK for tool-free task reports", async () => {
+      const { requests, events, stderr } = await runProbe("report");
+      expect(events, stderr).toEqual([{ type: "report_result", text: "plain text only" }]);
+      const call = requests.find((entry) => entry.url.startsWith("/v1/messages"));
+      expect(JSON.stringify(call.body.messages)).toContain("SYNTHETIC_TASK");
+      expect(JSON.stringify(call.body.system)).toContain("SYNTHETIC_REPORT_PERSONA");
+      expect(call.body.tools ?? []).toEqual([]);
+    }, 40_000);
+    it.each([true, false])("honors the native write approval decision (allow=%s)", async (allow) => {
+      const { requests, events, stderr, written } = await runProbe({
+        toolUse: { name: "Write", input: { file_path: "approval-fixture.txt", content: "synthetic content" } },
+        decision: { allow, ...(allow ? {} : { reason: "SYNTHETIC_USER_DENIAL" }) },
+      });
+      expect(events, stderr).toContainEqual(expect.objectContaining({
+        type: "permission_request", kind: "tool", toolName: "Write",
+      }));
+      expect(written).toBe(allow ? "synthetic content" : null);
+      if (!allow) expect(JSON.stringify(requests)).toContain("SYNTHETIC_USER_DENIAL");
+    }, 40_000);
+    it("returns the selected Ask answer even in full access", async () => {
+      const question = "Which route?";
+      const questions = [{
+        question, header: "Route", multiSelect: false,
+        options: [
+          { label: "North", description: "Use the north route" },
+          { label: "South", description: "Use the south route" },
+        ],
+      }];
+      const { requests, events, stderr } = await runProbe({
+        toolUse: { name: "AskUserQuestion", input: { questions } },
+        fullAccess: true,
+        decision: { allow: true, answers: { [question]: "South" } },
+      });
+      expect(events, stderr).toContainEqual(expect.objectContaining({
+        type: "permission_request", kind: "ask", questions,
+      }));
+      expect(requests.some(({ body }) => JSON.stringify(toolResult(body))?.includes("South"))).toBe(true);
+    }, 40_000);
+    it("shows the plan body and returns the user's decision in full access", async () => {
+      const plan = "Review the local fixture and summarize the findings.";
+      const { requests, events, stderr } = await runProbe({
+        toolUse: { name: "ExitPlanMode", input: { plan } },
+        fullAccess: true,
+        decision: { allow: false, reason: "SYNTHETIC_PLAN_DENIAL" },
+      });
+      const permissions = events.filter(({ type }) => type === "permission_request");
+      const results = requests.map(({ body }) => toolResult(body)).filter(Boolean);
+      expect(permissions, JSON.stringify(results) || stderr).toContainEqual(expect.objectContaining({
+        type: "permission_request", kind: "plan", plan,
+      }));
+      expect(JSON.stringify(requests)).toContain("SYNTHETIC_PLAN_DENIAL");
     }, 40_000);
     it("keeps a legacy native memory file out of a bundled SDK turn", async () => {
       const { requests, events, stderr } = await runProbe("memory-disabled");

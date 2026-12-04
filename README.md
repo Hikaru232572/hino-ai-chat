@@ -50,6 +50,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/run-dev.ps1 -Lane loca
 
 需要恢复旧功能时，使用 `npm run tauri -- build --features legacy-memory` 构建，并用该构建打开原数据目录。旧记忆使用原有设置和授权，待处理任务按旧机制恢复。默认构建可随时替换回来，数据库版本相同。
 
+升级后会自动使用内嵌 SDK。应用会移除旧的运行时偏好，首次续聊时从本地聊天记录重建模型上下文。聊天记录、附件和记忆数据继续保存在本地。
+
 ## 自动测试
 
 准备好上述依赖后，运行以下命令。前端构建会生成 Rust 测试所需的前端资源和第三方许可清单。

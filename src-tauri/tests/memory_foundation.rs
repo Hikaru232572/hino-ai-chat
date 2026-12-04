@@ -71,7 +71,7 @@ fn migration_preserves_v2_rows_and_key_blobs_and_optional_profiles() {
     assert_eq!(
         c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        26
+        27
     );
     for (t, old) in tables.iter().zip(&before) {
         let mut current = rows(&c, t);

@@ -48,7 +48,7 @@ export default function MagpieSettings() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const modeSwitchBusy = useChat(
-    (s) => !!s.active || s.permissionModeBusy || s.runtimeBusy,
+    (s) => !!s.active || s.permissionModeBusy,
   );
   const active = models.find(
     (model) => model.active && model.provider === "magpie",

@@ -461,7 +461,7 @@ mod tests {
         };
         let result = crate::claude::call_tool(
             &state, &followup, &call, &tokio_util::sync::CancellationToken::new(),
-            &mut |_| Ok(()), false,
+            &mut |_| Ok(()),
         ).await.unwrap();
         assert_eq!(result["task"].as_str(), Some(task.task.as_str()));
         state.with_db(|db| {

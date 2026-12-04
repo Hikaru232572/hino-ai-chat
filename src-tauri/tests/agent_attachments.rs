@@ -184,7 +184,7 @@ fn seed_attachment(
 }
 
 #[tokio::test]
-async fn saved_attachment_reaches_both_bundled_runtimes_after_reopen() {
+async fn saved_attachment_reaches_sdk_after_reopen() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("chat.sqlite");
     let observed = Arc::new(Observed {
@@ -232,14 +232,7 @@ async fn saved_attachment_reaches_both_bundled_runtimes_after_reopen() {
     .unwrap();
     drop(db);
     let mut history_allowed = false;
-    for (runtime, allow_history, revoked) in [
-        ("sdk", false, false),
-        ("print", false, false),
-        ("sdk", true, false),
-        ("print", true, false),
-        ("sdk", true, true),
-        ("print", true, true),
-    ] {
+    for (allow_history, revoked) in [(false, false), (true, false), (true, true)] {
         let db = Db::open(&path).unwrap();
         assert_eq!(
             db.messages(&conversation, None).unwrap()[0].attachments[0].id,
@@ -263,7 +256,6 @@ async fn saved_attachment_reaches_both_bundled_runtimes_after_reopen() {
         observed
             .source_revoked
             .store(!allow_history || revoked, Ordering::SeqCst);
-        db.set_setting("agent_runtime", runtime).unwrap();
         let state = AppState::new(Ok(db));
         let mut events = Vec::new();
         let result = tokio::time::timeout(
@@ -294,15 +286,15 @@ async fn saved_attachment_reaches_both_bundled_runtimes_after_reopen() {
             .collect();
         assert!(
             result.is_ok_and(|done| done.is_ok()),
-            "{runtime}: {history:?}"
+            "{history:?}"
         );
         assert_eq!(
             events.last().unwrap().kind,
             "finished",
-            "{runtime}: {history:?}"
+            "{history:?}"
         );
     }
-    assert_eq!(*observed.successful_reads.lock().unwrap(), 2);
+    assert_eq!(*observed.successful_reads.lock().unwrap(), 1);
     assert!(observed
         .leases
         .lock()

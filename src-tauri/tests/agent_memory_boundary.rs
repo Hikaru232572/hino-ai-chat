@@ -27,6 +27,7 @@ struct Upstream {
     reject: std::sync::atomic::AtomicBool,
     reply: Mutex<Option<String>>,
     expected_key: String,
+    extracted_fact: Option<&'static str>,
 }
 
 async fn respond(
@@ -35,6 +36,10 @@ async fn respond(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
+    if let Some(fact) = upstream.extracted_fact.filter(|_| body["max_tokens"] == 450 && body["stream"].is_null()) {
+        assert!(!headers.contains_key("x-api-key"), "keyless extraction sends no credential");
+        return Json(json!({"content":[{"type":"text","text":json!([fact]).to_string()}]})).into_response();
+    }
     assert_eq!(headers["x-api-key"], upstream.expected_key);
     upstream
         .seen
@@ -95,8 +100,74 @@ async fn respond(
         .into_response()
 }
 
+#[cfg(not(feature = "legacy-memory"))]
+#[tokio::test]
+async fn sdk_rebuilds_unversioned_context_and_resumes_after_reopen() {
+    use hino_chat_core::chat::send_events;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let upstream = Arc::new(Upstream {
+        expected_key: "synthetic-provider-key".into(),
+        ..Default::default()
+    });
+    let app = Router::new().route("/v1/messages", post(respond)).with_state(upstream.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("chat.sqlite");
+    let db = Db::open(&path).unwrap();
+    let entry = db.save_agent_model(AgentModelInput {
+        id: None, name: "Fixture".into(), provider: "custom".into(),
+        base_url: url, model_id: MODEL.into(), api_key: Some(upstream.expected_key.clone()),
+    }).unwrap();
+    db.activate_agent_model(&entry.id).unwrap();
+    let conversation = db.new_conversation(None).unwrap().id;
+    let (assistant, _, _, _) = db.start_turn(&conversation, "claude-code", "OLD_CHAT_RECORD").unwrap();
+    db.finish(&assistant, "OLD_ASSISTANT_REPLY", "complete", None).unwrap();
+    db.set_setting("agent_runtime", "print").unwrap();
+    drop(db);
+    let sql = rusqlite::Connection::open(&path).unwrap();
+    sql.pragma_update(None, "user_version", 26).unwrap();
+    let old_session = uuid::Uuid::new_v4().to_string();
+    sql.execute(
+        "INSERT INTO agent_contexts(session_id,conversation_id,bot_id,persona_digest,privacy_epoch,workspace,config_root) VALUES(?1,?2,'hino','old',0,?3,?4)",
+        rusqlite::params![old_session, conversation, temp.path().join("claude-workspace").to_string_lossy(), temp.path().join("claude-config").to_string_lossy()],
+    ).unwrap();
+    sql.execute(
+        "INSERT INTO agent_sessions(conversation_id,bot_id,session_id,persona_digest,privacy_epoch,workspace,config_fingerprint) VALUES(?1,'hino',?2,'old',0,?3,'old')",
+        rusqlite::params![conversation, old_session, temp.path().join("claude-workspace").to_string_lossy()],
+    ).unwrap();
+
+    let mut sdk_session = None;
+    for text in ["FIRST_SDK_TURN", "AFTER_RESTART"] {
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.setting("agent_runtime").unwrap(), None);
+        if sdk_session.is_none() {
+            let pending: bool = sql.query_row("SELECT pending_cleanup FROM agent_contexts WHERE session_id=?", [&old_session], |row| row.get(0)).unwrap();
+            assert!(pending);
+        }
+        let state = AppState::new(Ok(db));
+        let mut events = Vec::new();
+        tokio::time::timeout(Duration::from_secs(35), send_events(
+            &state, &conversation, "claude-code", text, None,
+            &mut |event| { events.push(event); Ok(()) },
+            |_, _| async { reqwest::Client::builder().no_proxy().build().map_err(|e| e.to_string()) },
+        )).await.unwrap().unwrap();
+        let terminal = events.last().unwrap();
+        assert_eq!(terminal.kind, "finished", "{:?}", terminal.error);
+        let session: String = sql.query_row("SELECT session_id FROM agent_sessions WHERE conversation_id=?", [&conversation], |row| row.get(0)).unwrap();
+        assert_ne!(session, old_session);
+        assert_eq!(sdk_session.get_or_insert(session.clone()), &session);
+        let calls = upstream.seen.lock().unwrap();
+        let wire = calls.iter().find(|(_, body)| body["messages"].to_string().contains(text)).unwrap().1["messages"].to_string();
+        assert!(wire.contains("OLD_CHAT_RECORD") && wire.contains("OLD_ASSISTANT_REPLY"));
+        assert!(wire.contains("FIRST_SDK_TURN"));
+    }
+    server.abort();
+}
+
 #[cfg(feature = "legacy-memory")]
-async fn verify_runtime(runtime: &str, configured_model: &str, key: Option<&str>, magpie: bool) {
+async fn verify_sdk(configured_model: &str, key: Option<&str>, magpie: bool) {
     use axum::routing::get;
     use hino_chat_core::chat::send_events;
 
@@ -140,7 +211,6 @@ async fn verify_runtime(runtime: &str, configured_model: &str, key: Option<&str>
         })
         .unwrap();
     db.activate_agent_model(&entry.id).unwrap();
-    db.set_setting("agent_runtime", runtime).unwrap();
     let conversation = db.new_conversation(None).unwrap().id;
     let (previous, _, _, _) = db.start_turn(&conversation, "claude-code", LEGACY).unwrap();
     db.finish(&previous, "local previous reply", "complete", None)
@@ -214,7 +284,7 @@ async fn verify_runtime(runtime: &str, configured_model: &str, key: Option<&str>
                 .iter()
                 .map(|(path, _)| path.clone())
                 .collect();
-            panic!("{runtime}/{text}: {error}; events={kinds:?}; upstream={paths:?}")
+            panic!("{text}: {error}; events={kinds:?}; upstream={paths:?}")
         })
         .unwrap();
         let wire = upstream.seen.lock().unwrap();
@@ -225,14 +295,14 @@ async fn verify_runtime(runtime: &str, configured_model: &str, key: Option<&str>
         let terminal = events.last().unwrap();
         assert!(
             !calls.is_empty(),
-            "{runtime}/{text}: {} {:?}; outbound paths: {:?}",
+            "{text}: {} {:?}; outbound paths: {:?}",
             terminal.kind,
             terminal.error,
             wire.iter().map(|(path, _)| path).collect::<Vec<_>>()
         );
         assert!(wire.iter().all(|(path, _)| path == "/v1/messages"));
         if !redirect {
-            assert_eq!(terminal.kind, "finished", "{runtime}: {:?}", terminal.error);
+            assert_eq!(terminal.kind, "finished", "{:?}", terminal.error);
             assert_eq!(calls[0].1.to_string().contains(LEGACY), authorize);
         }
     }
@@ -266,80 +336,77 @@ async fn paused_memory_keeps_the_current_conversation_and_hides_recall_from_the_
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     let app = Router::new().route("/v1/messages", post(respond)).with_state(upstream.clone());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    for runtime in ["sdk", "print"] {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("chat.sqlite");
-        upstream.seen.lock().unwrap().clear();
-        let db = Db::open(&path).unwrap();
-        db.set_setting("agent_runtime", runtime).unwrap();
-        let entry = db.save_agent_model(AgentModelInput {
-            id: None,
-            name: format!("Local {runtime}"),
-            provider: "custom".into(),
-            base_url: base_url.clone(),
-            model_id: MODEL.into(),
-            api_key: None,
-        }).unwrap();
-        db.activate_agent_model(&entry.id).unwrap();
-        let bot = db.save_bot(BotInput {
-            id: None,
-            name: "测试人物".into(),
-            persona: "SYNTHETIC_PERSONA".into(),
-            avatar: AvatarChange::Keep,
-        }).unwrap();
-        let grant = db.memory_chat_authorization(&bot.id, "claude-code").unwrap();
-        db.set_memory_chat_authorization(&bot.id, "claude-code", Some(&grant.confirmation)).unwrap();
-        let store = db.memory_store();
-        let scope = store.scope(&bot.id).unwrap();
-        let memory = store.apply_user_mutation(&scope, UserMutation::Add {
-            operation_id: hino_chat_core::models::id(),
-            draft: MemoryDraft::fact("琥珀灯塔 PRIVATE_LEGACY_MEMORY", vec![]),
-        }).unwrap().affected_ids.remove(0);
-        let other = db.new_bot_conversation(&bot.id, None).unwrap().id;
-        let (assistant, _, _, _) = db.start_turn(&other, "claude-code", "琥珀灯塔 OTHER_CONVERSATION").unwrap();
-        db.finish(&assistant, "另一段对话", "complete", None).unwrap();
-        let conversation = db.new_bot_conversation(&bot.id, None).unwrap().id;
-        let state = AppState::new(Ok(db));
-        for input in ["记住：琥珀灯塔 ACTIVE_CONVERSATION", "你还记得琥珀灯塔吗？"] {
-            let events = Arc::new(Mutex::new(Vec::new()));
-            let capture = events.clone();
-            let channel = Channel::new(move |event| {
-                capture.lock().unwrap().push(event.deserialize::<Value>().unwrap());
-                Ok(())
-            });
-            tokio::time::timeout(Duration::from_secs(25), send(
-                &state, conversation.clone(), "claude-code".into(), input.into(), None,
-                Default::default(), channel,
-            )).await.unwrap().unwrap();
-            let events = events.lock().unwrap();
-            let terminal = events.last().unwrap();
-            assert_eq!(terminal["kind"], "finished", "{runtime}: {terminal}");
-            assert_eq!(terminal["status"], "complete");
-        }
-        {
-            let calls = upstream.seen.lock().unwrap();
-            assert_eq!(calls.len(), 2, "{runtime}: unexpected upstream requests");
-            let payload = calls[1].1.to_string();
-            assert!(payload.contains("ACTIVE_CONVERSATION"), "{runtime}: previous turn missing");
-            assert!(payload.contains("synthetic reply"));
-            assert!(payload.contains("SYNTHETIC_PERSONA"));
-            assert!(!payload.contains("PRIVATE_LEGACY_MEMORY"));
-            assert!(!payload.contains("OTHER_CONVERSATION"));
-            assert!(!payload.contains("search_hino_memory"));
-            assert!(payload.contains("mcp__hino_memory__get_local_time"));
-        }
-        drop(state);
-        let db = Db::open(&path).unwrap();
-        let messages = db.messages(&conversation, None).unwrap();
-        assert_eq!(messages.len(), 4);
-        assert_eq!(messages[3].content, "synthetic reply");
-        let store = db.memory_store();
-        let scope = store.scope(&bot.id).unwrap();
-        assert_eq!(store.inspect(&scope, &memory).unwrap().content, "琥珀灯塔 PRIVATE_LEGACY_MEMORY");
-        let sql = rusqlite::Connection::open(&path).unwrap();
-        let deliveries: i64 = sql.query_row("SELECT count(*) FROM memory_remote_deliveries", [], |row| row.get(0)).unwrap();
-        assert_eq!(deliveries, 0);
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("chat.sqlite");
+    upstream.seen.lock().unwrap().clear();
+    let db = Db::open(&path).unwrap();
+    let entry = db.save_agent_model(AgentModelInput {
+        id: None,
+        name: "Local SDK".into(),
+        provider: "custom".into(),
+        base_url: base_url.clone(),
+        model_id: MODEL.into(),
+        api_key: None,
+    }).unwrap();
+    db.activate_agent_model(&entry.id).unwrap();
+    let bot = db.save_bot(BotInput {
+        id: None,
+        name: "测试人物".into(),
+        persona: "SYNTHETIC_PERSONA".into(),
+        avatar: AvatarChange::Keep,
+    }).unwrap();
+    let grant = db.memory_chat_authorization(&bot.id, "claude-code").unwrap();
+    db.set_memory_chat_authorization(&bot.id, "claude-code", Some(&grant.confirmation)).unwrap();
+    let store = db.memory_store();
+    let scope = store.scope(&bot.id).unwrap();
+    let memory = store.apply_user_mutation(&scope, UserMutation::Add {
+        operation_id: hino_chat_core::models::id(),
+        draft: MemoryDraft::fact("琥珀灯塔 PRIVATE_LEGACY_MEMORY", vec![]),
+    }).unwrap().affected_ids.remove(0);
+    let other = db.new_bot_conversation(&bot.id, None).unwrap().id;
+    let (assistant, _, _, _) = db.start_turn(&other, "claude-code", "琥珀灯塔 OTHER_CONVERSATION").unwrap();
+    db.finish(&assistant, "另一段对话", "complete", None).unwrap();
+    let conversation = db.new_bot_conversation(&bot.id, None).unwrap().id;
+    let state = AppState::new(Ok(db));
+    for input in ["记住：琥珀灯塔 ACTIVE_CONVERSATION", "你还记得琥珀灯塔吗？"] {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let capture = events.clone();
+        let channel = Channel::new(move |event| {
+            capture.lock().unwrap().push(event.deserialize::<Value>().unwrap());
+            Ok(())
+        });
+        tokio::time::timeout(Duration::from_secs(25), send(
+            &state, conversation.clone(), "claude-code".into(), input.into(), None,
+            Default::default(), channel,
+        )).await.unwrap().unwrap();
+        let events = events.lock().unwrap();
+        let terminal = events.last().unwrap();
+        assert_eq!(terminal["kind"], "finished", "{terminal}");
+        assert_eq!(terminal["status"], "complete");
     }
+    {
+        let calls = upstream.seen.lock().unwrap();
+        assert_eq!(calls.len(), 2, "unexpected upstream requests");
+        let payload = calls[1].1.to_string();
+        assert!(payload.contains("ACTIVE_CONVERSATION"), "previous turn missing");
+        assert!(payload.contains("synthetic reply"));
+        assert!(payload.contains("SYNTHETIC_PERSONA"));
+        assert!(!payload.contains("PRIVATE_LEGACY_MEMORY"));
+        assert!(!payload.contains("OTHER_CONVERSATION"));
+        assert!(!payload.contains("search_hino_memory"));
+        assert!(payload.contains("mcp__hino_memory__get_local_time"));
+    }
+    drop(state);
+    let db = Db::open(&path).unwrap();
+    let messages = db.messages(&conversation, None).unwrap();
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[3].content, "synthetic reply");
+    let store = db.memory_store();
+    let scope = store.scope(&bot.id).unwrap();
+    assert_eq!(store.inspect(&scope, &memory).unwrap().content, "琥珀灯塔 PRIVATE_LEGACY_MEMORY");
+    let sql = rusqlite::Connection::open(&path).unwrap();
+    let deliveries: i64 = sql.query_row("SELECT count(*) FROM memory_remote_deliveries", [], |row| row.get(0)).unwrap();
+    assert_eq!(deliveries, 0);
     server.abort();
 }
 
@@ -358,6 +425,7 @@ async fn baishou_recall_only_changes_the_current_outbound_turn() {
     const QUERY: &str = "The synthetic amethyst telescope tracks the rings of Saturn at a coastal observatory.";
     const A_SECRET: &str = "SYNTHETIC_A_LANTERN";
     const B_SECRET: &str = "SYNTHETIC_B_COMPASS";
+    const EXTRACTED: &str = "The synthetic amber lighthouse keeps the copper field compass in locker TERN-X7.";
 
     async fn turn(
         state: &AppState,
@@ -393,6 +461,7 @@ async fn baishou_recall_only_changes_the_current_outbound_turn() {
 
     let upstream = Arc::new(Upstream {
         expected_key: "hino-local-no-key".into(),
+        extracted_fact: Some(EXTRACTED),
         ..Default::default()
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -425,6 +494,7 @@ async fn baishou_recall_only_changes_the_current_outbound_turn() {
     let b = bot("Synthetic B");
     let empty = bot("Synthetic no-hit");
     let unmapped = bot("Synthetic unmapped");
+    let writer = bot("Synthetic fact writer");
     let stored_a = host.store(&a.id, &format!("{QUERY} Reference label {A_SECRET}."), None)
         .await.unwrap();
     host.store(&b.id, &format!("{QUERY} {B_SECRET}"), None).await.unwrap();
@@ -439,52 +509,70 @@ async fn baishou_recall_only_changes_the_current_outbound_turn() {
     let no_match = new_conversation(&empty.id);
     let no_vault = new_conversation(&unmapped.id);
     let unavailable = new_conversation(&a.id);
+    let seed = new_conversation(&writer.id);
+    let fact_followup = new_conversation(&writer.id);
     let off = AppState::new(Ok(Db::open(&path).unwrap()));
     let on = AppState::new(Ok(db)).with_baishou_recall(host.clone());
+    let write = AppState::new(Ok(Db::open(&path).unwrap())).with_baishou_write(host.clone());
 
-    for runtime in ["sdk", "print"] {
-        let (warmup, off_a, on_a, on_b) = on.with_db(|db| {
-            db.set_setting("agent_runtime", runtime)?;
-            Ok((db.new_bot_conversation(&a.id, None)?.id,
-                db.new_bot_conversation(&a.id, None)?.id,
-                db.new_bot_conversation(&a.id, None)?.id,
-                db.new_bot_conversation(&b.id, None)?.id))
-        }).unwrap();
-        turn(&off, &upstream, &warmup, "SYNTHETIC_TIMING_WARMUP").await;
-        let recall_started = std::time::Instant::now();
-        assert!(host.memory_recall(&a.id, QUERY).await.is_some());
-        let recall_elapsed = recall_started.elapsed();
-        let (disabled, off_delta) = turn(&off, &upstream, &off_a, QUERY).await;
-        assert!(!disabled.to_string().contains(HEADER));
-        assert!(!disabled.to_string().contains(A_SECRET));
-        let (enabled, on_delta) = turn(&on, &upstream, &on_a, QUERY).await;
-        let rows = enabled.as_array().unwrap();
-        let reference = rows[rows.len() - 2]["content"].as_str().unwrap();
-        assert!(reference.starts_with(HEADER));
-        assert_eq!(reference.matches(A_SECRET).count(), 1);
-        assert!(reference.chars().count() <= 400);
-        assert!(!enabled.to_string().contains(B_SECRET));
-        assert_eq!(rows.last().unwrap()["role"], "user");
-        assert!(rows.last().unwrap()["content"].to_string().contains(QUERY));
-        assert!(!on.with_db(|db| db.messages(&on_a, None)).unwrap().iter()
-            .any(|message| message.content.contains(HEADER) || message.content.contains(A_SECRET)));
+    turn(&write, &upstream, &seed, EXTRACTED).await;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let records = host.list(&writer.id).await.unwrap();
+            if records["records"].as_array().unwrap().iter().any(|record| {
+                record["tags"].as_array().unwrap().iter().any(|tag| {
+                    tag.as_str().is_some_and(|tag| tag.starts_with("src:fact:"))
+                }) && record["content"].as_str().unwrap().contains(EXTRACTED)
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }).await.expect("SDK turn's extracted fact is stored by BaiShou");
+    let (messages, _) = turn(&on, &upstream, &fact_followup,
+        "Where does the synthetic amber lighthouse keep the copper field compass?").await;
+    assert!(messages.to_string().contains("TERN-X7"));
 
-        let (other, _) = turn(&on, &upstream, &on_b, QUERY).await;
-        assert!(other.to_string().contains(B_SECRET));
-        assert!(!other.to_string().contains(A_SECRET));
-        let (repeated, _) = turn(&on, &upstream, &on_a, QUERY).await;
-        let repeated = repeated.as_array().unwrap();
-        assert!(repeated[repeated.len() - 2]["content"].as_str().unwrap().starts_with(HEADER));
-        assert_eq!(repeated.iter().filter(|row| row["content"].to_string().contains(HEADER)).count(), 1);
-        let (followup, _) = turn(&off, &upstream, &on_a, "SYNTHETIC_SWITCH_OFF_NEXT").await;
-        assert!(!followup.to_string().contains(HEADER));
-        assert!(!followup.to_string().contains(A_SECRET));
-        println!("{runtime} warm first delta off={off_delta:?} on={on_delta:?}; recall alone={recall_elapsed:?}; reference={} chars", reference.chars().count());
-        println!("{runtime} messages off roles={:?}, on roles={:?}, hit={:?}",
-            disabled.as_array().unwrap().iter().map(|row| row["role"].as_str().unwrap()).collect::<Vec<_>>(),
-            rows.iter().map(|row| row["role"].as_str().unwrap()).collect::<Vec<_>>(),
-            reference.chars().take(55).collect::<String>());
-    }
+    let (warmup, off_a, on_a, on_b) = on.with_db(|db| {
+        Ok((db.new_bot_conversation(&a.id, None)?.id,
+            db.new_bot_conversation(&a.id, None)?.id,
+            db.new_bot_conversation(&a.id, None)?.id,
+            db.new_bot_conversation(&b.id, None)?.id))
+    }).unwrap();
+    turn(&off, &upstream, &warmup, "SYNTHETIC_TIMING_WARMUP").await;
+    let recall_started = std::time::Instant::now();
+    assert!(host.memory_recall(&a.id, QUERY).await.is_some());
+    let recall_elapsed = recall_started.elapsed();
+    let (disabled, off_delta) = turn(&off, &upstream, &off_a, QUERY).await;
+    assert!(!disabled.to_string().contains(HEADER));
+    assert!(!disabled.to_string().contains(A_SECRET));
+    let (enabled, on_delta) = turn(&on, &upstream, &on_a, QUERY).await;
+    let rows = enabled.as_array().unwrap();
+    let reference = rows[rows.len() - 2]["content"].as_str().unwrap();
+    assert!(reference.starts_with(HEADER));
+    assert_eq!(reference.matches(A_SECRET).count(), 1);
+    assert!(reference.chars().count() <= 400);
+    assert!(!enabled.to_string().contains(B_SECRET));
+    assert_eq!(rows.last().unwrap()["role"], "user");
+    assert!(rows.last().unwrap()["content"].to_string().contains(QUERY));
+    assert!(!on.with_db(|db| db.messages(&on_a, None)).unwrap().iter()
+        .any(|message| message.content.contains(HEADER) || message.content.contains(A_SECRET)));
+
+    let (other, _) = turn(&on, &upstream, &on_b, QUERY).await;
+    assert!(other.to_string().contains(B_SECRET));
+    assert!(!other.to_string().contains(A_SECRET));
+    let (repeated, _) = turn(&on, &upstream, &on_a, QUERY).await;
+    let repeated = repeated.as_array().unwrap();
+    assert!(repeated[repeated.len() - 2]["content"].as_str().unwrap().starts_with(HEADER));
+    assert_eq!(repeated.iter().filter(|row| row["content"].to_string().contains(HEADER)).count(), 1);
+    let (followup, _) = turn(&off, &upstream, &on_a, "SYNTHETIC_SWITCH_OFF_NEXT").await;
+    assert!(!followup.to_string().contains(HEADER));
+    assert!(!followup.to_string().contains(A_SECRET));
+    println!("warm first delta off={off_delta:?} on={on_delta:?}; recall alone={recall_elapsed:?}; reference={} chars", reference.chars().count());
+    println!("messages off roles={:?}, on roles={:?}, hit={:?}",
+        disabled.as_array().unwrap().iter().map(|row| row["role"].as_str().unwrap()).collect::<Vec<_>>(),
+        rows.iter().map(|row| row["role"].as_str().unwrap()).collect::<Vec<_>>(),
+        reference.chars().take(55).collect::<String>());
     let map_before = std::fs::read(data_root.join("bot-vaults.json")).unwrap();
     let (miss, _) = turn(&on, &upstream, &no_match, QUERY).await;
     assert!(!miss.to_string().contains(HEADER));
@@ -629,7 +717,6 @@ async fn baishou_writes_only_completed_turns_in_the_background() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("chat.sqlite");
     let db = Db::open(&path).unwrap();
-    db.set_setting("agent_runtime", "print").unwrap();
     let entry = db
         .save_agent_model(AgentModelInput {
             id: None,
@@ -1099,7 +1186,6 @@ async fn baishou_pending_writes_survive_process_death_and_graceful_exit() {
     };
     let queue = config.data_root.join("pending-writes.json");
     let db = Db::open(&root.join("chat.sqlite")).unwrap();
-    db.set_setting("agent_runtime", "print").unwrap();
     let model = db
         .save_agent_model(AgentModelInput {
             id: None,
@@ -1239,24 +1325,18 @@ async fn baishou_pending_writes_survive_process_death_and_graceful_exit() {
 #[cfg(feature = "legacy-memory")]
 #[tokio::test]
 async fn bundled_sdk_respects_legacy_history_authorization_and_redirect_boundary() {
-    verify_runtime("sdk", MODEL, Some("synthetic-provider-key"), false).await;
+    verify_sdk(MODEL, Some("synthetic-provider-key"), false).await;
 }
 
-#[cfg(feature = "legacy-memory")]
-#[tokio::test]
-async fn bundled_cli_respects_legacy_history_authorization_and_redirect_boundary() {
-    verify_runtime("print", MODEL, Some("synthetic-provider-key"), false).await;
-}
 
 #[cfg(feature = "legacy-memory")]
 #[tokio::test]
 async fn bundled_agent_accepts_the_configured_sonnet_alias() {
-    verify_runtime("sdk", "sonnet", None, false).await;
-    verify_runtime("print", "sonnet", None, false).await;
+    verify_sdk("sonnet", None, false).await;
 }
 
 #[cfg(feature = "legacy-memory")]
 #[tokio::test]
 async fn loopback_magpie_chat_respects_history_grant_and_redirect_boundary() {
-    verify_runtime("sdk", MODEL, Some(hino_chat_core::magpie::CLIENT_KEY), true).await;
+    verify_sdk(MODEL, Some(hino_chat_core::magpie::CLIENT_KEY), true).await;
 }

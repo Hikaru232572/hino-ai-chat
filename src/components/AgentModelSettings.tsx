@@ -59,7 +59,7 @@ export default function AgentModelSettings() {
 
 function AgentApiSettings() {
   const [models, setModels] = useState<AgentModel[]>([]);
-  const modeSwitchBusy = useChat((s) => !!s.active || s.permissionModeBusy || s.runtimeBusy);
+  const modeSwitchBusy = useChat((s) => !!s.active || s.permissionModeBusy);
   const [input, setInput] = useState<AgentModelInput>(blank);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");

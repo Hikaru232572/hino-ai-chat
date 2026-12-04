@@ -10,7 +10,6 @@ import type {
   Provider,
   Theme,
   AgentPermissionMode,
-  AgentRuntime,
   ContextNotice,
   ContextIssue,
   ControlOperation,
@@ -71,9 +70,7 @@ interface State {
   selectedModel: string;
   theme: Theme;
   agentPermissionMode: AgentPermissionMode;
-  agentRuntime: AgentRuntime;
   legacyMemoryEnabled: boolean;
-  runtimeBusy: boolean;
   active: Active | null;
   navVersion: number;
   mutationVersion: number;
@@ -117,7 +114,6 @@ interface State {
   retryAttachmentTurn: (userId: string) => Promise<void>;
   setTheme: (theme: Theme) => void;
   setAgentPermissionMode: (mode: AgentPermissionMode) => Promise<void>;
-  setAgentRuntime: (runtime: AgentRuntime) => Promise<void>;
   setWorkspace: (path: string | null) => Promise<boolean>;
   refresh: () => Promise<void>;
   send: (compatibilityBinding?: string, retryTurnId?: string) => Promise<void>;
@@ -319,9 +315,7 @@ export const useChat = create<State>((set, get) => ({
   selectedModel: CLAUDE_CODE_MODEL_ID,
   theme: "system",
   agentPermissionMode: "requestApproval",
-  agentRuntime: "sdk",
   legacyMemoryEnabled: false,
-  runtimeBusy: false,
   active: null,
   navVersion: 0,
   mutationVersion: 0,
@@ -352,7 +346,6 @@ export const useChat = create<State>((set, get) => ({
         error: null,
         selectedModel: CLAUDE_CODE_MODEL_ID,
         agentPermissionMode: data.agentPermissionMode ?? "requestApproval",
-        agentRuntime: data.agentRuntime ?? "sdk",
         legacyMemoryEnabled: data.legacyMemoryEnabled === true,
       });
       await get().enterBot(
@@ -550,23 +543,6 @@ export const useChat = create<State>((set, get) => ({
       set({ error: String(e) });
     } finally {
       set({ permissionModeBusy: false });
-    }
-  },
-  setAgentRuntime: async (runtime) => {
-    if (
-      get().active ||
-      get().runtimeBusy ||
-      get().agentRuntime === runtime
-    )
-      return;
-    set({ runtimeBusy: true, error: null });
-    try {
-      await bridge.setAgentRuntime(runtime);
-      set({ agentRuntime: runtime });
-    } catch (e) {
-      set({ error: String(e) });
-    } finally {
-      set({ runtimeBusy: false });
     }
   },
   setWorkspace: async (path) => {

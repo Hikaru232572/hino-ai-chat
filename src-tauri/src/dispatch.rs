@@ -362,24 +362,15 @@ impl RequestDispatcher {
         })?;
         if prepared.model == crate::claude::MODEL {
             let model = agent_model.ok_or("缺少本轮 Agent 模型配置。")?;
-            let runtime = state.with_db(|db| {
-                crate::claude_sdk::AgentRuntime::from_setting(db.setting("agent_runtime")?)
-            })?;
             let mut egress = crate::agent_egress::AgentEgress::listen().await?;
             let local_url = egress.url.clone();
             let local_token = egress.token.clone();
             let transport_cancel = cancel.child_token();
             let submitted_prompt = reference.map(|_| std::sync::OnceLock::new());
-            let agent = async {
-                match runtime {
-                    crate::claude_sdk::AgentRuntime::Sdk => {
-                        crate::claude_sdk::dispatch(state, prepared, model, (&local_url, &local_token), &transport_cancel, submitted_prompt.as_ref(), on_event).await
-                    }
-                    crate::claude_sdk::AgentRuntime::Print => {
-                        crate::claude::dispatch(state, prepared, model, (&local_url, &local_token), &transport_cancel, submitted_prompt.as_ref(), on_event).await
-                    }
-                }
-            };
+            let agent = crate::claude_sdk::dispatch(
+                state, prepared, model, (&local_url, &local_token), &transport_cancel,
+                submitted_prompt.as_ref(), on_event,
+            );
             tokio::pin!(agent);
             return tokio::select! {
                 biased;
