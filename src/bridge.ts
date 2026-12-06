@@ -9,8 +9,6 @@ import type {
   CapabilitySnapshot,
   ChatEvent,
   MediaJob,
-  MediaRouteOption,
-  OperationPlan,
   InteractiveOperation,
   InteractiveRoute,
   RealtimeEvent,
@@ -227,11 +225,6 @@ export const bridge = {
     invoke<CapabilitySnapshot>("get_model_capabilities", { modelId }),
   getMagpieModelCapabilities: (modelId: string, connectionRevision: number) =>
     invoke<CapabilitySnapshot>("get_magpie_model_capabilities", { modelId, connectionRevision }),
-  mediaRouteOptions: () => invoke<MediaRouteOption[]>("media_route_options"),
-  planMediaOperation: (conversationId: string, modelRef: string, operationId: string, prompt: string, assetIds: string[]) =>
-    invoke<OperationPlan>("plan_media_operation", { conversationId, modelRef, operationId, prompt, assetIds }),
-  submitMediaOperation: (conversationId: string, planId: string) =>
-    invoke<MediaJob>("submit_media_operation", { conversationId, planId }),
   stopMediaOperation: (conversationId: string, jobId: string) =>
     invoke<MediaJob>("stop_media_operation", { conversationId, jobId }),
   interactiveModelRoutes: () => invoke<InteractiveRoute[]>("interactive_model_routes"),

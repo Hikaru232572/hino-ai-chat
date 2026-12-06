@@ -41,7 +41,7 @@ import { MAX_DRAFT_ATTACHMENTS, retryableAttachmentTurn } from "./state/attachme
 import { useNativeFileDrop } from "./nativeFileDrop";
 import { bridge, desktop } from "./bridge";
 import type { AgentModel, AgentPermissionMode, AttachmentLocation, MagpieStatus } from "./types";
-import { MediaOperations } from "./components/MediaOperations";
+import { MediaJobCards, useConversationMediaJobs } from "./components/MediaJobCards";
 import { InteractiveModelOperations } from "./components/InteractiveModelOperations";
 import { NativeMessageParts } from "./components/NativeMessageParts";
 import { RealtimeOperations } from "./components/RealtimeOperations";
@@ -58,6 +58,7 @@ import BotAvatar from "./components/BotAvatar";
 import hinoIcon from "./assets/hino-icon.png";
 
 const devLane = import.meta.env.DEV && (import.meta.env.VITE_HINO_DEV_LANE || "dev");
+const showExperimentalControls = import.meta.env.DEV && import.meta.env.VITE_HINO_EXPERIMENTAL_CONTROLS === "1";
 import BotEditor from "./components/BotEditor";
 import ContextNotice from "./components/ContextNotice";
 import MemoryPanel from "./components/MemoryPanel";
@@ -444,6 +445,7 @@ export default function App() {
   const sidebarCloseButton = useRef<HTMLButtonElement>(null);
   const initialized = useRef<Promise<void> | null>(null);
   const messages = s.current ? (s.messages[s.current] ?? []) : [];
+  const media = useConversationMediaJobs(desktop ? s.current : null, s.active?.conversationId === s.current);
   const scope = draftKey(s.currentBotId, s.current);
   const draft = s.drafts[scope] ?? "";
   const attachmentDraft = s.attachmentDrafts[scope];
@@ -1036,6 +1038,7 @@ export default function App() {
                           <span className="thinking-label">正在思考</span>
                         </div>
                       ) : null}
+                      <MediaJobCards jobs={media.jobs.filter((job) => job.messageId === m.id)} onChange={media.refresh} />
                     </div>}
                     {m.role === "assistant" && (
                       <div className="message-actions">
@@ -1085,6 +1088,7 @@ export default function App() {
                     )}
                   </article>
                 ))}
+                <MediaJobCards jobs={media.jobs.filter((job) => !job.messageId)} onChange={media.refresh} />
               </div>
             )}
           </div>
@@ -1264,21 +1268,14 @@ export default function App() {
                   </button>
                 </div>
                 <div className="composer-bottom-right">
-                  {desktop && s.current && (
-                    <MediaOperations
-                      key={s.current}
-                      conversationId={s.current}
-                      attachments={messages.flatMap((message) => message.attachments ?? [])}
-                    />
-                  )}
-                  {desktop && s.current && (
+                  {showExperimentalControls && desktop && s.current && (
                     <InteractiveModelOperations
                       key={s.current}
                       conversationId={s.current}
                       attachments={messages.flatMap((message) => message.attachments ?? [])}
                     />
                   )}
-                  {desktop && s.current && <RealtimeOperations key={s.current} conversationId={s.current} />}
+                  {showExperimentalControls && desktop && s.current && <RealtimeOperations key={s.current} conversationId={s.current} />}
                   <Dropdown.Root onOpenChange={(open) => {
                     if (!open || !desktop) return;
                     setMagpieLoading(true);

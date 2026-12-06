@@ -98,7 +98,21 @@ pub fn resolve_tool_permission(
     answers: Option<serde_json::Value>,
     reason: Option<String>,
 ) -> Result<(), String> {
-    resolve(&state, &request_id, &permission_id, allow, answers, reason)
+    state.resolve_tool_permission(&request_id, &permission_id, allow, answers, reason)
+}
+
+impl AppState {
+    /// Resolve a pending user decision for this exact chat turn.
+    pub fn resolve_tool_permission(
+        &self,
+        request_id: &str,
+        permission_id: &str,
+        allow: bool,
+        answers: Option<serde_json::Value>,
+        reason: Option<String>,
+    ) -> Result<(), String> {
+        resolve(self, request_id, permission_id, allow, answers, reason)
+    }
 }
 
 fn resolve(

@@ -6,6 +6,8 @@ Hino 是一款 Windows x64 个人 AI 助手。它使用 Tauri、React、Rust 和
 
 双击桌面的「Hino 正式版」，或运行本机发布目录 `D:\hino-ai-chat-main\stable\hino-ai-chat.exe`。该目录的 `SOURCE-REVISION.txt` 记录已部署版本。日常聊天、记忆、设置和插件使用 `%LOCALAPPDATA%\hino-ai-chat`。
 
+配置 Magpie 并选择支持工具调用的聊天模型后，可直接在输入框提出生图、改图或生成视频的要求。Hino 会展示选定的媒体模型、接收方、提示词与附件，经本次确认后提交。任务状态和产物会显示在对应的聊天回复下方。
+
 ## 聊天附件
 
 在输入框选择「添加附件」、从 Explorer 拖入文件，或粘贴截图。支持纯附件发送，也可以与文字一起发送。点击附件卡片预览，PDF 可翻页，XLSX 可切换工作表。
@@ -35,6 +37,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/run-dev.ps1 -Lane loca
 在「设置 → 全局模型」填写自己的 Anthropic Messages 兼容端点、模型和 API Key。使用 `npm run tauri -- build` 构建 Windows 安装包。该命令会按同一套锁文件准备 Agent SDK、Office、PDF 和 BaiShou 运行件。
 
 开发版的 SQLite 和附件数据在 `.local/profiles/local/data`，WebView 配置在 `.local/profiles/local/webview`。附件文件和 SQLite 记录共同组成会话数据，备份时应保留整个数据目录。
+
+需验证原生模型或实时语音时，可在隔离开发实例中设置 `VITE_HINO_EXPERIMENTAL_CONTROLS=1` 显示试验入口，并用 `HINO_MODEL_OPERATIONS` 启用对应操作。
 
 ## BaiShou 记忆
 

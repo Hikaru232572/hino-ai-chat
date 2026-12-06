@@ -120,10 +120,8 @@ pub fn run() {
                         eprintln!("媒体任务恢复失败：{error}");
                         return;
                     }
-                    if state.media_operations_enabled() {
-                        if let Err(error) = state.run_media_jobs(&state.media_shutdown).await {
-                            eprintln!("媒体任务轮询停止：{error}");
-                        }
+                    if let Err(error) = state.run_media_jobs(&state.media_shutdown).await {
+                        eprintln!("媒体任务轮询停止：{error}");
                     }
                 });
             }

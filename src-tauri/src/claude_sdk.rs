@@ -580,7 +580,7 @@ pub async fn dispatch(
     }
     let settings = crate::claude::auto_memory_settings(state, prepared)?;
     let attachment_tools = state.with_db(|db| crate::attachment_agent::available(db, prepared))?;
-    let mut bridge = crate::memory_mcp::Bridge::start(attachment_tools, state.media_operations_enabled()).await?;
+    let mut bridge = crate::memory_mcp::Bridge::start(attachment_tools, true).await?;
     let mut attachments = crate::attachment_agent::AttachmentTurn::new();
     let mut secrets = turn_secrets(&model.api_key, &bridge.config)?;
     secrets.push(local.1.to_string());

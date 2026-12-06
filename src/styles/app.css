@@ -2691,10 +2691,6 @@ button.attachment-card-main:hover,
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.composer-media-trigger {
-  gap: 4px;
-  margin-right: 8px;
-}
 .media-job-item > div {
   display: flex;
   flex-direction: column;
@@ -3534,9 +3530,11 @@ button {
   padding: 0;
 }
 .media-operation-jobs li {
-  display: grid;
-  gap: 6px;
-  margin-bottom: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-block: 8px;
   overflow-wrap: anywhere;
 }
 .media-operations .media-asset-option {

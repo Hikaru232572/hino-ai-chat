@@ -381,13 +381,10 @@ impl AppState {
     }
 
     pub(crate) fn operation_enabled(&self, operation: &str) -> bool {
-        cfg!(debug_assertions) && std::env::var("HINO_MODEL_OPERATIONS").is_ok_and(|value| {
+        MEDIA_OPERATIONS.contains(&operation)
+            || cfg!(debug_assertions) && std::env::var("HINO_MODEL_OPERATIONS").is_ok_and(|value| {
             value.split(',').any(|enabled| enabled.trim() == operation)
         })
-    }
-
-    pub(crate) fn media_operations_enabled(&self) -> bool {
-        MEDIA_OPERATIONS.iter().any(|operation| self.operation_enabled(operation))
     }
 
     pub(crate) fn desktop_capabilities(&self, mut snapshot: CapabilitySnapshot) -> CapabilitySnapshot {

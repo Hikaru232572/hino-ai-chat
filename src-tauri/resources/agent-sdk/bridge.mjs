@@ -36,6 +36,7 @@ const HINO_WRITE = new Set([
   'mcp__hino_memory__delegate_codex',
   'mcp__hino_memory__create_reminder',
   'mcp__hino_memory__cancel_reminder',
+  'mcp__hino_memory__submit_media_task',
 ]);
 // Claude Code acceptEdits semantics: auto-approve file edits only.
 const HINO_EDIT = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);

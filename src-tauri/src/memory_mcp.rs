@@ -80,7 +80,7 @@ impl Bridge {
                 }
             }
         });
-        if attachment_tools {
+        if attachment_tools || media_tools {
             config["mcpServers"]["hino_memory"]["alwaysLoad"] = json!(true);
         }
         Ok(Self {

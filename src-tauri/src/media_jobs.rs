@@ -182,13 +182,14 @@ struct GuardFailure {
 
 impl AppState {
     pub async fn submit_media_job(&self, request: MediaJobRequest) -> Result<MediaJob, String> {
-        self.submit_media_job_cancellable(request, &CancellationToken::new())
+        self.submit_media_job_cancellable(request, None, &CancellationToken::new())
             .await
     }
 
-    pub async fn submit_media_job_cancellable(
+    pub(crate) async fn submit_media_job_cancellable(
         &self,
         request: MediaJobRequest,
+        message_id: Option<&str>,
         external_cancel: &CancellationToken,
     ) -> Result<MediaJob, String> {
         let record = self.approved_media_plan(&request.plan_id, &request.approval)?;
@@ -216,7 +217,7 @@ impl AppState {
                 id: job_id,
                 bot_id: db.conversation_bot(conversation)?,
                 conversation_id: conversation.to_string(),
-                message_id: None,
+                message_id: message_id.map(str::to_owned),
                 operation_id: plan.operation_id.clone(),
                 plan_id: plan.plan_id.clone(),
                 model_ref: plan.model_id.clone(),

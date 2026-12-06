@@ -8,10 +8,11 @@ use axum::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use hino_chat_core::{
-    chat::AppState,
+    chat::{send_events, AppState},
     db::Db,
     magpie_state::MagpieGatewayInput,
     media_jobs::{MediaJobRequest, MediaJobStatus},
+    models::AgentModelInput,
 };
 use serde_json::{json, Value};
 use std::sync::{
@@ -24,6 +25,43 @@ const IMAGE_MODEL: &str = "magpie::image::workbuddy/hunyuan-image";
 const VIDEO_MODEL: &str = "magpie::video::workbuddy/kling-video";
 const PNG: &[u8] = include_bytes!("../icons/16x16.png");
 const MP4: &[u8] = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom";
+
+async fn chat_model(Json(body): Json<Value>) -> impl axum::response::IntoResponse {
+    let tool = "mcp__hino_memory__submit_media_task";
+    let messages = body["messages"].as_array().unwrap();
+    let tool_finished = messages.iter().any(|message| {
+        message["content"].as_array().is_some_and(|parts| parts.iter().any(|part| {
+            part["type"] == "tool_result" && part["tool_use_id"] == "toolu_media_fixture"
+        }))
+    });
+    let (block, delta, reason) = if !tool_finished && body["tools"].as_array()
+        .is_some_and(|tools| tools.iter().any(|entry| entry["name"] == tool))
+    {
+        let video = messages.iter().any(|message| {
+            message["role"] == "user" && message["content"].to_string().contains("短视频")
+        });
+        let action = if video { "video.generate" } else { "image.generate" };
+        (
+            json!({"type":"tool_use","id":"toolu_media_fixture","name":tool,"input":{}}),
+            json!({"type":"input_json_delta","partial_json":json!({"operation":action,"prompt":"合成蓝色圆形","asset_ids":[]}).to_string()}),
+            "tool_use",
+        )
+    } else {
+        (json!({"type":"text","text":""}), json!({"type":"text_delta","text":"合成测试回复。"}), "end_turn")
+    };
+    let mut stream = String::new();
+    for (kind, event) in [
+        ("message_start", json!({"type":"message_start","message":{"id":"msg_media_fixture","type":"message","role":"assistant","model":"preview-chat","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":20,"output_tokens":1}}})),
+        ("content_block_start", json!({"type":"content_block_start","index":0,"content_block":block})),
+        ("content_block_delta", json!({"type":"content_block_delta","index":0,"delta":delta})),
+        ("content_block_stop", json!({"type":"content_block_stop","index":0})),
+        ("message_delta", json!({"type":"message_delta","delta":{"stop_reason":reason,"stop_sequence":null},"usage":{"output_tokens":20}})),
+        ("message_stop", json!({"type":"message_stop"})),
+    ] {
+        stream.push_str(&format!("event: {kind}\ndata: {event}\n\n"));
+    }
+    ([(header::CONTENT_TYPE, "text/event-stream")], stream)
+}
 
 #[derive(Default)]
 struct Gateway {
@@ -45,6 +83,8 @@ struct Gateway {
 
 async fn serve(gateway: Arc<Gateway>) -> String {
     let router = Router::new()
+        .route("/v1/messages", post(chat_model))
+        .route("/v1/messages/count_tokens", post(|| async { Json(json!({"input_tokens":20})) }))
         .route("/api/hello", get(|| async { Json(json!({"name":"magpie","version":"0.1.5532"})) }))
         .route("/v1/models", get(|| async {
             Json(json!({"data":[
@@ -106,6 +146,70 @@ async fn serve(gateway: Arc<Gateway>) -> String {
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     format!("http://{address}")
+}
+
+#[tokio::test]
+async fn chat_media_requires_one_host_confirmation_before_submitting() {
+    let gateway = Arc::new(Gateway::default());
+    let url = serve(gateway.clone()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Db::open(&tmp.path().join("chat.sqlite")).unwrap();
+    let chat = db.save_agent_model(AgentModelInput {
+        id: None, name: "Synthetic chat".into(), provider: "custom".into(),
+        base_url: format!("{url}/v1"), model_id: "preview-chat".into(), api_key: None,
+    }).unwrap();
+    db.activate_agent_model(&chat.id).unwrap();
+    let state = AppState::new(Ok(db));
+    ready(&state, &url).await;
+    for (prompt, expected, allow) in [
+        ("画一个蓝色圆形", "image.generate", false),
+        ("画一个蓝色圆形", "image.generate", true),
+        ("生成一个蓝色圆形短视频", "video.generate", true),
+    ] {
+        let conversation = new_conversation(&state);
+        let before_images = gateway.image_requests.lock().unwrap().len();
+        let before_videos = gateway.videos.load(Ordering::SeqCst);
+        let mut permissions = 0;
+        let mut finished = None;
+        let mut terminal = None;
+        tokio::time::timeout(std::time::Duration::from_secs(35), send_events(
+            &state, &conversation, "claude-code", prompt, None,
+            &mut |event| {
+                if let Some(permission) = event.permission {
+                    permissions += 1;
+                    let action = serde_json::to_value(&permission).unwrap();
+                    assert_eq!(action["action"]["kind"], "media_task");
+                    assert_eq!(action["action"]["plan"]["operationId"], expected);
+                    assert_eq!(gateway.image_requests.lock().unwrap().len(), before_images);
+                    assert_eq!(gateway.videos.load(Ordering::SeqCst), before_videos);
+                    state.resolve_tool_permission(&event.request_id, &permission.id, allow, None, None)?;
+                }
+                if event.kind == "finished" {
+                    finished = Some(event.message_id);
+                    terminal = Some((event.status, event.error));
+                }
+                Ok(())
+            },
+            |_, _| async { reqwest::Client::builder().no_proxy().build().map_err(|error| error.to_string()) },
+        )).await.unwrap().unwrap();
+        assert_eq!(permissions, 1, "{prompt}: {terminal:?}");
+        let jobs = state.list_media_jobs(&conversation).unwrap();
+        if allow {
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].message_id, finished);
+            if expected == "video.generate" {
+                assert_eq!(gateway.videos.load(Ordering::SeqCst), before_videos + 1);
+                let committed = state.poll_media_job(&jobs[0].id).await.unwrap();
+                assert_eq!(committed.status, MediaJobStatus::Committed);
+            } else {
+                assert_eq!(gateway.image_requests.lock().unwrap().len(), before_images + 1);
+                assert_eq!(jobs[0].status, MediaJobStatus::Committed);
+            }
+        } else {
+            assert!(jobs.is_empty());
+            assert_eq!(gateway.image_requests.lock().unwrap().len(), before_images);
+        }
+    }
 }
 
 async fn ready(state: &AppState, url: &str) {
