@@ -4,7 +4,8 @@ use crate::{
     models::*,
 };
 use serde::Serialize;
-use tauri::{ipc::Channel, State};
+use tauri::{ipc::Channel, AppHandle, Manager, State};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use tauri_plugin_opener::OpenerExt;
 
 #[tauri::command]
@@ -236,6 +237,9 @@ pub async fn test_agent_model(
     if model.magpie.is_some() {
         return Err("请在 Magpie 设置中运行 Agent 能力测试。".into());
     }
+    if crate::native::is_native_url(&model.base_url) {
+        return Err("此连接仅用于原生操作。".into());
+    }
     let result = crate::agent_models::probe(&model).await;
     if result.is_ok() {
         state.with_db(|db| db.mark_agent_model_verified(&model_id))?;
@@ -452,7 +456,131 @@ pub fn get_model_capabilities(
     state: State<AppState>,
     model_id: String,
 ) -> Result<crate::model_capabilities::CapabilitySnapshot, String> {
-    state.resolve_capabilities(&model_id)
+    state.resolve_capabilities(&model_id).map(|snapshot| state.desktop_capabilities(snapshot))
+}
+
+#[tauri::command]
+pub fn get_magpie_model_capabilities(
+    state: State<'_, AppState>,
+    model_id: String,
+    connection_revision: i64,
+) -> Result<crate::model_capabilities::CapabilitySnapshot, String> {
+    let snapshot = state.resolve_magpie_entry(&model_id, None)?;
+    if snapshot.connection_revision != connection_revision {
+        return Err("Magpie 连接已变化，请刷新目录。".into());
+    }
+    Ok(state.desktop_capabilities(snapshot))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaRouteOption {
+    model_ref: String,
+    model_name: String,
+    operation_id: String,
+}
+
+#[tauri::command]
+pub fn media_route_options(state: State<'_, AppState>) -> Result<Vec<MediaRouteOption>, String> {
+    media_routes(&state)
+}
+
+fn media_routes(state: &AppState) -> Result<Vec<MediaRouteOption>, String> {
+    use crate::model_capabilities::{resolve_magpie, MEDIA_OPERATIONS};
+    let status = state.magpie_status()?;
+    let mut routes = Vec::new();
+    for model in &status.models {
+        let Some(kind) = &model.kind else { continue };
+        let snapshot = resolve_magpie(model, status.connection_revision, None);
+        for operation in snapshot.operations {
+            if operation.available && MEDIA_OPERATIONS.contains(&operation.operation_id.as_str())
+                && state.operation_enabled(&operation.operation_id)
+            {
+                routes.push(MediaRouteOption {
+                    model_ref: format!("magpie::{kind}::{}", model.id),
+                    model_name: model.name.clone(),
+                    operation_id: operation.operation_id,
+                });
+            }
+        }
+    }
+    Ok(routes)
+}
+
+impl AppState {
+    pub(crate) fn select_media_operation_model(
+        &self,
+        operation: &str,
+        requested_model: Option<&str>,
+    ) -> Result<String, String> {
+        media_routes(self)?.into_iter()
+            .find(|route| route.operation_id == operation
+                && requested_model.is_none_or(|model| model == route.model_ref))
+            .map(|route| route.model_ref)
+            .ok_or("当前目录没有符合要求的专用媒体模型，请先刷新。".into())
+    }
+}
+
+pub(crate) async fn confirm_operation(app: &AppHandle, title: &str, summary: String) -> Result<(), String> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let mut dialog = app.dialog().message(summary).title(title).buttons(MessageDialogButtons::OkCancel);
+    if let Some(window) = app.get_webview_window("main") {
+        dialog = dialog.parent(&window);
+    }
+    dialog.show(move |allowed| { let _ = send.send(allowed); });
+    if receive.await.unwrap_or(false) {
+        Ok(())
+    } else {
+        Err("已取消本次操作。".into())
+    }
+}
+
+#[tauri::command]
+pub fn plan_media_operation(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    model_ref: String,
+    operation_id: String,
+    prompt: String,
+    asset_ids: Vec<String>,
+) -> Result<crate::model_operations::OperationPlan, String> {
+    if !state.operation_enabled(&operation_id) {
+        return Err("当前环境未启用此媒体操作。".into());
+    }
+    state.plan_operation(&model_ref, &conversation_id, &operation_id, &prompt, asset_ids)
+}
+
+#[tauri::command]
+pub async fn submit_media_operation(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    conversation_id: String,
+    plan_id: String,
+) -> Result<crate::media_jobs::MediaJob, String> {
+    let plan = state.media_plan(&plan_id, &conversation_id)?;
+    if !state.operation_enabled(&plan.operation_id) {
+        return Err("当前环境未启用此媒体操作。".into());
+    }
+    let assets = plan.approved_assets.iter().map(|asset| asset.name.as_str()).collect::<Vec<_>>();
+    confirm_operation(&app, "确认本次媒体请求", format!(
+        "操作：{}\n模型：{}\n接收方：{}\n附件：{}\n\n{}\n\n供应商可能对本次请求计费。",
+        plan.operation_id, plan.model_id, plan.recipient,
+        if assets.is_empty() { "无".into() } else { assets.join("、") }, plan.prompt,
+    )).await?;
+    let approval = state.confirm_media_plan(&plan_id, &conversation_id)?;
+    state.submit_media_job(crate::media_jobs::MediaJobRequest { plan_id, approval }).await
+}
+
+#[tauri::command]
+pub fn stop_media_operation(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    job_id: String,
+) -> Result<crate::media_jobs::MediaJob, String> {
+    if state.get_media_job(&job_id)?.conversation_id != conversation_id {
+        return Err("该媒体任务不属于此会话。".into());
+    }
+    state.stop_media_job(&job_id)
 }
 
 /// List the host-owned media jobs for a conversation, newest first. Only the
@@ -478,23 +606,7 @@ pub async fn open_media_output(
     conversation_id: String,
     job_id: String,
 ) -> Result<(), String> {
-    state.with_db(|db| {
-        db.conversation_bot(&conversation_id)?;
-        let job = db.media_job(&job_id)?;
-        if job.conversation_id != conversation_id || !job.status.terminal() || job.output_path.is_none() {
-            return Err("该媒体产物不属于此会话或尚未完成。".into());
-        }
-        let _ = job;
-        Ok::<_, String>(())
-    })?;
-    let path = state.with_db(|db| {
-        let dir = db.media_output_dir()?;
-        let job = db.media_job(&job_id)?;
-        Ok::<_, String>(dir.join(job.output_path.unwrap_or_default()))
-    })?;
-    if !path.is_file() {
-        return Err("媒体产物文件不存在或已被清理。".into());
-    }
+    let path = state.media_output_path(&conversation_id, &job_id)?;
     app.opener()
         .open_path(path.to_string_lossy().into_owned(), None::<&str>)
         .map_err(|_| "无法打开媒体产物。".into())

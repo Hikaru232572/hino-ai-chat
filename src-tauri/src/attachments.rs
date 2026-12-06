@@ -74,6 +74,9 @@ fn file_kind(name: &str) -> Result<FileKind, String> {
         "png" => ("png", "image/png", 8 * MIB),
         "jpg" | "jpeg" => ("jpg", "image/jpeg", 8 * MIB),
         "webp" => ("webp", "image/webp", 8 * MIB),
+        "wav" => ("wav", "audio/wav", 20 * MIB),
+        "mp3" => ("mp3", "audio/mpeg", 20 * MIB),
+        "mp4" => ("mp4", "video/mp4", 20 * MIB),
         "pdf" => ("pdf", PDF, 64 * MIB),
         "txt" => ("txt", "text/plain", 8 * MIB),
         "md" | "markdown" => ("md", "text/markdown", 8 * MIB),
@@ -82,7 +85,7 @@ fn file_kind(name: &str) -> Result<FileKind, String> {
         "xlsx" => ("xlsx", XLSX, 32 * MIB),
         _ => {
             return Err(
-                "请选择 PNG、JPEG、WebP、PDF、Markdown、TXT、CSV、Word 或 Excel 文件。".into(),
+                "请选择支持的图片、音频、视频或文档文件。".into(),
             )
         }
     };
@@ -109,7 +112,7 @@ fn storage_key_valid(value: &str) -> bool {
         is_id(id)
             && matches!(
                 ext,
-                "png" | "jpg" | "webp" | "pdf" | "md" | "txt" | "csv" | "docx" | "xlsx"
+                "png" | "jpg" | "webp" | "wav" | "mp3" | "mp4" | "pdf" | "md" | "txt" | "csv" | "docx" | "xlsx"
             )
     })
 }
@@ -141,6 +144,8 @@ fn validate_file(file: &mut File, kind: FileKind, size: u64) -> Result<(), Strin
         "png" => prefix.starts_with(b"\x89PNG\r\n\x1a\n") && prefix.get(12..16) == Some(b"IHDR"),
         "jpg" => prefix.starts_with(b"\xff\xd8\xff"),
         "webp" => prefix.starts_with(b"RIFF") && prefix.get(8..12) == Some(b"WEBP"),
+        "wav" | "mp3" => valid_audio_header(kind.media_type, prefix),
+        "mp4" => prefix.get(4..8) == Some(b"ftyp"),
         "pdf" => prefix.windows(5).any(|chunk| chunk == b"%PDF-"),
         "docx" | "xlsx" => {
             file.seek(SeekFrom::Start(0)).map_err(file_error)?;
@@ -164,6 +169,15 @@ fn validate_file(file: &mut File, kind: FileKind, size: u64) -> Result<(), Strin
         }
     };
     valid.then_some(()).ok_or_else(|| BAD_FORMAT.into())
+}
+
+pub(crate) fn valid_audio_header(media_type: &str, prefix: &[u8]) -> bool {
+    match media_type {
+        "audio/wav" => prefix.starts_with(b"RIFF") && prefix.get(8..12) == Some(b"WAVE"),
+        "audio/mpeg" => prefix.starts_with(b"ID3")
+            || matches!(prefix.get(..2), Some([0xff, second]) if second & 0xe0 == 0xe0),
+        _ => false,
+    }
 }
 
 pub(crate) struct StagedAttachment {

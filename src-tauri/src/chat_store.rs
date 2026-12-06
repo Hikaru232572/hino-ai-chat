@@ -455,6 +455,8 @@ impl Db {
             .map_err(|_| ContextError::Stale)?;
         let store = self.memory_store();
         let scope = store.scope(&bot.id).map_err(privacy_error)?;
+        let history_revision = self.conversation_history_revision(conv)
+            .map_err(|_| ContextError::Stale)?;
         let mut persona = (bot.id != "hino").then(|| WireMessage {
             role: "system".into(),
             content: format!("你扮演的人物名称是「{}」。\n\n{}", bot.name, bot.persona),
@@ -484,6 +486,7 @@ impl Db {
             }
             return Ok(ContextInput {
                 versions: store.versions(&scope).map_err(privacy_error)?,
+                history_revision,
                 scope,
                 conversation: conv.into(), model: model.into(), config, profile, persona,
                 current: text.into(), turns: vec![], references: vec![], memories: vec![],
@@ -588,7 +591,7 @@ impl Db {
         }
         if !LEGACY_MEMORY_ENABLED {
             return Ok(ContextInput {
-                versions, scope, conversation: conv.into(), model: model.into(), config, profile,
+                versions, history_revision, scope, conversation: conv.into(), model: model.into(), config, profile,
                 persona, current: text.into(), turns: grouped, references: vec![], memories: vec![],
                 excerpts: vec![], filtered_turns: filtered, recall_notes,
             });
@@ -707,6 +710,7 @@ impl Db {
             model: model.into(),
             config,
             versions,
+            history_revision,
             profile,
             persona,
             current: text.into(),
@@ -736,6 +740,8 @@ impl Db {
         }
         if self.conversation_bot(&p.conversation).ok().as_deref() != Some(p.scope.id())
             || store.versions(&p.scope).map_err(privacy_error)? != p.versions
+            || self.conversation_history_revision(&p.conversation).map_err(|_| ContextError::Stale)?
+                != p.expected_history_revision()
             || self.profile_config(&p.model)?.1 != p.config
         {
             return Err(ContextError::Stale);
@@ -882,7 +888,6 @@ impl Db {
         p: &PreparedContext,
         label: &str,
     ) -> Result<(String, String, String), String> {
-        self.validate_context(p).map_err(|e| e.to_string())?;
         let submission = &p.attachment_submission;
         submission.validate()?;
         if !submission.ids.is_empty() && (!p.replayable || p.model != crate::claude::MODEL) {
@@ -892,6 +897,7 @@ impl Db {
             .conn
             .unchecked_transaction()
             .map_err(|_| "本地数据库事务失败。")?;
+        self.validate_context(p).map_err(|e| e.to_string())?;
         let attachments = self.submission_attachments(&p.conversation, p.scope.id(), submission)?;
         let retry = submission.retry_user_id.as_deref().map(|user| {
             self.load_retry_turn(&p.conversation, user)
@@ -914,6 +920,7 @@ impl Db {
             for statement in [
                 "DELETE FROM message_context_links WHERE assistant_message_id=?",
                 "DELETE FROM attachment_dependencies WHERE message_id=?",
+                "DELETE FROM native_message_outputs WHERE message_id=?",
             ] {
                 tx.execute(statement, [&retry.assistant_id]).map_err(|_| "无法重置上一轮回复的来源。")?;
             }

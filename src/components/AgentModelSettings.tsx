@@ -263,7 +263,7 @@ function AgentApiSettings() {
       )}
       <footer className="form-footer agent-model-actions">
         <div>
-          {input.id && !current?.active && (
+          {input.id && current?.agentCompatible && !current.active && (
             <button
               type="button"
               className="text-button"
@@ -284,7 +284,7 @@ function AgentApiSettings() {
               设为当前
             </button>
           )}
-          {input.id && (
+          {input.id && current?.agentCompatible && (
             <button
               type="button"
               className="text-button"

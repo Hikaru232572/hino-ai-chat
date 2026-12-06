@@ -25,6 +25,7 @@ struct Endpoint {
     token: String,
     requests: mpsc::Sender<Call>,
     attachment_tools: bool,
+    media_tools: bool,
 }
 pub struct Bridge {
     pub config: Value,
@@ -39,12 +40,12 @@ impl Drop for Bridge {
 /// Test-only bridge entry so integration tests can verify the persisted tool
 /// catalogue without a chat runtime.
 pub async fn test_bridge(attachment_tools: bool) -> Bridge {
-    Bridge::start(attachment_tools)
+    Bridge::start(attachment_tools, true)
         .await
         .expect("test memory MCP must start on loopback")
 }
 impl Bridge {
-    pub async fn start(attachment_tools: bool) -> Result<Self, String> {
+    pub async fn start(attachment_tools: bool, media_tools: bool) -> Result<Self, String> {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .map_err(|e| format!("无法启动记忆 MCP：{e}"))?;
@@ -55,6 +56,7 @@ impl Bridge {
             token: token.clone(),
             requests: tx,
             attachment_tools,
+            media_tools,
         };
         let router = Router::new()
             .route("/mcp", post(handle))
@@ -156,14 +158,18 @@ async fn handle(
                 "inputSchema":{"type":"object","properties":{"id":{"type":"string","minLength":1}},"required":["id"],"additionalProperties":false},
                 "annotations":{"readOnlyHint":false,"destructiveHint":true}
             },{
-                "name":"submit_media_task","description":"按用户明确要求生成或编辑图片、生成视频。operation 取 image.generate/image.edit/video.generate；asset_ids 只填本会话用户已授权的附件 ID；专用模型由宿主从能力快照选择。宿主会先冻结计划并请求用户本次确认（即使当前权限模式允许自动审批），通过后才提交到媒体服务；返回短结果（任务ID与简洁状态），媒体大文件由宿主保存并提供给界面，不通过本工具传输。不得用本工具绕过授权或换模型。",
+                "name":"submit_media_task","description":"按用户明确要求生成或编辑图片、生成视频。可省略 model_ref 让宿主选择有声明的媒体模型；显式指定时仅接受 Magpie 目录的专用模型引用。宿主会展示发送计划并请求逐次确认。",
                 "inputSchema":{"type":"object","properties":{
                     "operation":{"type":"string","enum":["image.generate","image.edit","video.generate"]},
                     "asset_ids":{"type":"array","items":{"type":"string"}},
-                    "prompt":{"type":"string","maxLength":2000}
-                },"required":["operation","asset_ids"],"additionalProperties":false},
+                    "prompt":{"type":"string","minLength":1,"maxLength":2000},
+                    "model_ref":{"type":"string"}
+                },"required":["operation","asset_ids","prompt"],"additionalProperties":false},
                 "annotations":{"readOnlyHint":false,"destructiveHint":false}
             }]) else { unreachable!("literal array") };
+            if !state.media_tools {
+                tools.retain(|tool| tool["name"] != "submit_media_task");
+            }
             if LEGACY_MEMORY_ENABLED {
                 tools.insert(0, json!({
                     "name":"search_hino_memory",
@@ -195,11 +201,11 @@ async fn handle(
                 "get_local_time" | "list_reminders" => &[],
                 "create_reminder" => &["message", "at"],
                 "cancel_reminder" => &["id"],
-                "submit_media_task" => {
-                    if args.get("prompt").is_some() {
-                        &["operation", "asset_ids", "prompt"]
+                "submit_media_task" if state.media_tools => {
+                    if args.get("model_ref").is_some() {
+                        &["operation", "asset_ids", "prompt", "model_ref"]
                     } else {
-                        &["operation", "asset_ids"]
+                        &["operation", "asset_ids", "prompt"]
                     }
                 }
                 crate::attachment_agent::READ | crate::attachment_agent::LIST
@@ -250,7 +256,7 @@ mod tests {
 
     #[tokio::test]
     async fn endpoint_requires_auth_rejects_browser_origin_and_accepts_only_query() {
-        let mut bridge = Bridge::start(false).await.unwrap();
+        let mut bridge = Bridge::start(false, false).await.unwrap();
         let server = &bridge.config["mcpServers"]["hino_memory"];
         let url = server["url"].as_str().unwrap();
         let auth = server["headers"]["Authorization"].as_str().unwrap();
@@ -285,6 +291,7 @@ mod tests {
         let names: Vec<_> = response["result"]["tools"].as_array().unwrap()
             .iter().map(|tool| tool["name"].as_str().unwrap()).collect();
         assert!(names.contains(&"get_local_time"));
+        assert!(!names.contains(&"submit_media_task"));
         assert_eq!(names.contains(&"search_hino_memory"), LEGACY_MEMORY_ENABLED);
         let mut call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_hino_memory","arguments":{"query":"Nono","bot_id":"other"}}});
         let response: Value = client

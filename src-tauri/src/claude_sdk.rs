@@ -40,6 +40,27 @@ mod closure_tests {
         assert!(!error.contains("fake-key-secret"));
         assert!(!error.contains("fake-mcp-secret"));
     }
+
+    #[test]
+    fn sdk_uses_nonempty_reasoning_and_tool_arguments_as_progress() {
+        for delta in [
+            json!({"type":"text_delta","text":"answer"}),
+            json!({"type":"thinking_delta","thinking":"internal reasoning"}),
+            json!({"type":"input_json_delta","partial_json":"{\"query\":"}),
+        ] {
+            assert!(sdk_delta_is_progress(&json!({
+                "type":"stream_event", "event":{"type":"content_block_delta","delta":delta}
+            })));
+        }
+        for event in [
+            json!({"type":"message_start","message":{"usage":{"output_tokens":1}}}),
+            json!({"type":"content_block_start","content_block":{"type":"tool_use"}}),
+            json!({"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":" "}}),
+            json!({"type":"content_block_delta","delta":{"type":"signature_delta","signature":"state"}}),
+        ] {
+            assert!(!sdk_delta_is_progress(&json!({"type":"stream_event","event":event})));
+        }
+    }
 }
 
 pub(crate) fn config_root(db: &crate::db::Db) -> Result<PathBuf, String> {
@@ -494,6 +515,20 @@ pub(crate) async fn task_report(
     }
 }
 
+fn sdk_delta_is_progress(message: &Value) -> bool {
+    if message["type"] != "stream_event" || message["event"]["type"] != "content_block_delta" {
+        return false;
+    }
+    let delta = &message["event"]["delta"];
+    let field = match delta["type"].as_str() {
+        Some("text_delta") => "text",
+        Some("thinking_delta") => "thinking",
+        Some("input_json_delta") => "partial_json",
+        _ => return false,
+    };
+    delta[field].as_str().is_some_and(|text| !text.trim().is_empty())
+}
+
 pub async fn dispatch(
     state: &AppState,
     prepared: &PreparedContext,
@@ -545,7 +580,7 @@ pub async fn dispatch(
     }
     let settings = crate::claude::auto_memory_settings(state, prepared)?;
     let attachment_tools = state.with_db(|db| crate::attachment_agent::available(db, prepared))?;
-    let mut bridge = crate::memory_mcp::Bridge::start(attachment_tools).await?;
+    let mut bridge = crate::memory_mcp::Bridge::start(attachment_tools, state.media_operations_enabled()).await?;
     let mut attachments = crate::attachment_agent::AttachmentTurn::new();
     let mut secrets = turn_secrets(&model.api_key, &bridge.config)?;
     secrets.push(local.1.to_string());
@@ -680,6 +715,8 @@ pub async fn dispatch(
                 }
                 value = rx.recv() => match value {
                     Some(value) => value,
+                    None if output.result.is_none() => break Err("内嵌 Agent 未返回最终结果，未保留旧 session。".into()),
+                    None if !output.has_answer => break Err("内嵌 Agent 未返回回复正文。".into()),
                     None => break Ok("complete".to_string()),
                 },
             };
@@ -750,11 +787,15 @@ pub async fn dispatch(
                     }
                     let activity = crate::claude::tool_activity(message);
                     let part = output.push(message.clone()).map_err(|e| redact(&e, &secrets))?;
-                    if !part.is_empty() {
+                    if sdk_delta_is_progress(message)
+                        || (message["type"] == "assistant" && !part.trim().is_empty())
+                    {
                         progress.tick(
                             std::time::Instant::now(),
                             crate::stream_progress::StreamTick::Progress,
                         );
+                    }
+                    if !part.is_empty() {
                         state.with_db(|db| {
                             db.validate_context(prepared).map_err(|e| e.to_string())
                         })?;
@@ -832,9 +873,6 @@ pub async fn dispatch(
     let session = registered.ok_or("内嵌 Agent 未返回会话标识。")?;
     if result["session_id"].as_str() != Some(session.as_str()) {
         return Err("内嵌 Agent 返回的会话标识不匹配。".into());
-    }
-    if output.text.is_empty() {
-        return Err("内嵌 Agent 未返回回复正文。".into());
     }
     state.with_db(|db| {
         if attachment_tools || crate::memory::remote::contains_credential(&output.text) {

@@ -49,7 +49,12 @@ impl MagpieModel {
     /// Whether this entry may be used as the chat Agent model. Media and
     /// unknown categories are routed independently and never enter chat.
     pub fn is_chat(&self) -> bool {
-        self.kind.as_deref().is_none_or(|kind| kind == "chat")
+        match self.kind.as_deref() {
+            Some(kind) => kind == "chat",
+            None => !self.supported_endpoint_types.iter().any(|kind| {
+                crate::model_capabilities::endpoint_type_operation(kind).is_some()
+            }),
+        }
     }
 }
 

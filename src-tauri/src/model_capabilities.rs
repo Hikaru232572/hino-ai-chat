@@ -6,7 +6,7 @@
 //! returns credentials, never invents verification, and never opens an
 //! operation from a model name. Catalog evidence is only the *declared*
 //! status; runtime verification happens separately and updates the snapshot.
-use crate::{agent_models::RuntimeModel, chat::AppState, magpie::MagpieModel};
+use crate::{chat::AppState, magpie::MagpieModel, models::AgentModelEntry};
 use serde::Serialize;
 use std::collections::BTreeSet;
 
@@ -23,10 +23,17 @@ pub const REALTIME_SESSION: &str = "realtime.session";
 pub const FILE_UNDERSTAND: &str = "file.understand";
 pub const SEARCH_NATIVE: &str = "search.native";
 pub const TOOL_CALL: &str = "tool.call";
+pub const NATIVE_GENERATE: &str = "native.generate";
+pub const CHAT_STRUCTURED: &str = "chat.structured";
+pub const EXTERNAL_MCP: &str = "mcp.external";
+pub const NATIVE_IMAGE_OUTPUT: &str = "native.imageOutput";
+pub const NATIVE_REASONING: &str = "native.reasoning";
+
+pub(crate) const MEDIA_OPERATIONS: [&str; 3] = [IMAGE_GENERATE, IMAGE_EDIT, VIDEO_GENERATE];
 
 /// Catalog endpoint type -> the single operation it enables (mirrors the
 /// front-end mapping and is the only place a new endpoint type is recognized).
-fn endpoint_type_operation(endpoint_type: &str) -> Option<&'static str> {
+pub(crate) fn endpoint_type_operation(endpoint_type: &str) -> Option<&'static str> {
     match endpoint_type {
         "image-generation" => Some(IMAGE_GENERATE),
         "image-edit" => Some(IMAGE_EDIT),
@@ -58,6 +65,8 @@ pub enum OperationState {
 pub enum OperationRoute {
     Agent,
     Media,
+    Native,
+    Speech,
     None,
 }
 
@@ -143,7 +152,11 @@ fn available_media(operation_id: &str, types: &[String]) -> OperationCapability 
         operation_id: operation_id.to_string(),
         available: true,
         status: OperationState::Declared,
-        route: OperationRoute::Media,
+        route: if matches!(operation_id, SPEECH_SYNTHESIZE | SPEECH_TRANSCRIBE | REALTIME_SESSION) {
+            OperationRoute::Speech
+        } else {
+            OperationRoute::Media
+        },
         origin: OperationOrigin::Provider,
         reason: None,
         declared_endpoint_types: types.to_vec(),
@@ -213,11 +226,12 @@ pub(crate) fn resolve_magpie(
                 }
             }
             TOOL_CALL => {
-                if is_chat {
-                    operations.push(available_agent(TOOL_CALL));
-                } else {
-                    operations.push(unavailable(TOOL_CALL, "仅聊天模型可参与工具调用。"));
-                }
+                operations.push(match (is_chat, model.routing_group, model.tool_call) {
+                    (false, _, _) => unavailable(TOOL_CALL, "仅聊天模型可参与工具调用。"),
+                    (_, _, Some(false)) => unavailable(TOOL_CALL, "此目录条目未开放工具调用。"),
+                    (true, false, Some(true)) => available_agent(TOOL_CALL),
+                    _ => unknown(TOOL_CALL, "当前接收方的工具调用能力尚未确认。"),
+                });
             }
             FILE_UNDERSTAND => {
                 operations.push(unavailable(
@@ -289,7 +303,25 @@ pub(crate) fn resolve_magpie(
     }
 }
 
-fn resolve_manual(model: &RuntimeModel) -> CapabilitySnapshot {
+fn resolve_manual(model: &AgentModelEntry) -> CapabilitySnapshot {
+    if model.provider == "custom" && crate::native::is_native_url(&model.base_url) {
+        let operations = [
+            NATIVE_GENERATE, CHAT_STRUCTURED, SEARCH_NATIVE, "image.understand", "audio.understand",
+            VIDEO_UNDERSTAND, FILE_UNDERSTAND, NATIVE_IMAGE_OUTPUT, NATIVE_REASONING,
+        ].into_iter().map(|operation| {
+            let mut capability = available_agent(operation);
+            capability.route = OperationRoute::Native;
+            capability
+        }).collect();
+        return CapabilitySnapshot {
+            model_id: model.model_id.clone(),
+            kind: Some("native".into()),
+            is_chat: false,
+            operations,
+            connection_revision: 0,
+            media_error: None,
+        };
+    }
     // Manual (non-Magpie) connections: the model name is weak evidence only.
     // We never open media or native routes from a name; only the Agent chat
     // path and tool-call route are available, marked declared-not-verified.
@@ -297,7 +329,8 @@ fn resolve_manual(model: &RuntimeModel) -> CapabilitySnapshot {
         .iter()
         .map(|operation_id| match *operation_id {
             CHAT_GENERATE => available_agent(CHAT_GENERATE),
-            TOOL_CALL => available_agent(TOOL_CALL),
+            TOOL_CALL if model.verified => available_agent(TOOL_CALL),
+            TOOL_CALL => unknown(TOOL_CALL, "当前连接的工具调用能力尚未确认。"),
             FILE_UNDERSTAND => unavailable(
                 FILE_UNDERSTAND,
                 "直连连接未验证文件理解能力，请先在模型设置中验证。",
@@ -306,7 +339,7 @@ fn resolve_manual(model: &RuntimeModel) -> CapabilitySnapshot {
         })
         .collect::<Vec<_>>();
     CapabilitySnapshot {
-        model_id: model.model.clone(),
+        model_id: model.model_id.clone(),
         kind: None,
         is_chat: true,
         operations,
@@ -323,25 +356,53 @@ impl AppState {
     /// the connection revision that the caller must re-validate before any
     /// operation actually ships.
     pub fn resolve_capabilities(&self, model_id: &str) -> Result<CapabilitySnapshot, String> {
-        let model = self.with_db(|db| db.agent_model_config(model_id))?;
-        if model.magpie.is_some() {
-            let status = self.magpie_status()?;
-            let url = status
-                .url
-                .clone()
-                .ok_or("Magpie 未返回网关地址，请先测试连接。")?;
-            let config = self.with_db(|db| db.magpie_config())?;
-            let metadata = self
-                .with_db(|db| db.magpie_model_metadata(&url, &model.model))?
-                .ok_or("该模型已不在此 Magpie 目录中，请刷新后重试。")?;
-            Ok(resolve_magpie(
-                &metadata,
-                config.revision,
-                status.media_error.clone(),
-            ))
+        let model = self.with_db(|db| db.agent_models())?.into_iter()
+            .find(|entry| entry.id == model_id)
+            .ok_or("模型不存在，请刷新。")?;
+        if model.provider == "magpie" {
+            self.resolve_magpie_entry(&model.model_id, Some(&model.base_url))
         } else {
             Ok(resolve_manual(&model))
         }
+    }
+
+    pub(crate) fn resolve_magpie_entry(
+        &self,
+        model_id: &str,
+        saved_url: Option<&str>,
+    ) -> Result<CapabilitySnapshot, String> {
+        let status = self.magpie_status()?;
+        if saved_url.is_some() && saved_url != status.url.as_deref() {
+            return Err("Magpie 网关地址已变化，请重新选择模型。".into());
+        }
+        let model = status.models.iter().find(|model| model.id == model_id)
+            .ok_or("该模型已不在此 Magpie 目录中，请刷新后重试。")?;
+        Ok(resolve_magpie(model, status.connection_revision, status.media_error))
+    }
+
+    pub(crate) fn operation_enabled(&self, operation: &str) -> bool {
+        cfg!(debug_assertions) && std::env::var("HINO_MODEL_OPERATIONS").is_ok_and(|value| {
+            value.split(',').any(|enabled| enabled.trim() == operation)
+        })
+    }
+
+    pub(crate) fn media_operations_enabled(&self) -> bool {
+        MEDIA_OPERATIONS.iter().any(|operation| self.operation_enabled(operation))
+    }
+
+    pub(crate) fn desktop_capabilities(&self, mut snapshot: CapabilitySnapshot) -> CapabilitySnapshot {
+        for operation in &mut snapshot.operations {
+            if matches!(operation.route, OperationRoute::Media | OperationRoute::Native | OperationRoute::Speech)
+                && (!self.operation_enabled(&operation.operation_id)
+                    || operation.route == OperationRoute::Native && !self.operation_enabled(NATIVE_GENERATE)
+                    || operation.operation_id == REALTIME_SESSION && !crate::realtime_operations::enabled(self))
+            {
+                operation.available = false;
+                operation.status = OperationState::Restricted;
+                operation.reason = Some("此实验性操作未在当前运行环境启用。".into());
+            }
+        }
+        snapshot
     }
 }
 
@@ -487,7 +548,7 @@ mod tests {
         let synthesize = find(&snapshot, SPEECH_SYNTHESIZE);
         assert!(synthesize.available);
         assert_eq!(synthesize.status, OperationState::Declared);
-        assert_eq!(synthesize.route, OperationRoute::Media);
+        assert_eq!(synthesize.route, OperationRoute::Speech);
         let transcribe = find(&snapshot, SPEECH_TRANSCRIBE);
         assert!(transcribe.available);
         assert_eq!(

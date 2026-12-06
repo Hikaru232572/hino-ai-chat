@@ -104,6 +104,7 @@ async fn respond(
 #[tokio::test]
 async fn sdk_rebuilds_unversioned_context_and_resumes_after_reopen() {
     use hino_chat_core::chat::send_events;
+    const CONFIGURED: &str = "compat/hy4-mirror";
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -118,7 +119,7 @@ async fn sdk_rebuilds_unversioned_context_and_resumes_after_reopen() {
     let db = Db::open(&path).unwrap();
     let entry = db.save_agent_model(AgentModelInput {
         id: None, name: "Fixture".into(), provider: "custom".into(),
-        base_url: url, model_id: MODEL.into(), api_key: Some(upstream.expected_key.clone()),
+        base_url: url, model_id: CONFIGURED.into(), api_key: Some(upstream.expected_key.clone()),
     }).unwrap();
     db.activate_agent_model(&entry.id).unwrap();
     let conversation = db.new_conversation(None).unwrap().id;
@@ -159,10 +160,30 @@ async fn sdk_rebuilds_unversioned_context_and_resumes_after_reopen() {
         assert_ne!(session, old_session);
         assert_eq!(sdk_session.get_or_insert(session.clone()), &session);
         let calls = upstream.seen.lock().unwrap();
+        assert!(calls.iter().all(|(_, body)| body["model"] == CONFIGURED));
         let wire = calls.iter().find(|(_, body)| body["messages"].to_string().contains(text)).unwrap().1["messages"].to_string();
         assert!(wire.contains("OLD_CHAT_RECORD") && wire.contains("OLD_ASSISTANT_REPLY"));
         assert!(wire.contains("FIRST_SDK_TURN"));
     }
+
+    let db = Db::open(&path).unwrap();
+    db.commit_native_turn(&conversation, "hino", "native fixture", "NATIVE_USER", &["NATIVE_REPLY".into()]).unwrap();
+    let state = AppState::new(Ok(db));
+    let mut events = Vec::new();
+    tokio::time::timeout(Duration::from_secs(35), send_events(
+        &state, &conversation, "claude-code", "AFTER_NATIVE", None,
+        &mut |event| { events.push(event); Ok(()) },
+        |_, _| async { reqwest::Client::builder().no_proxy().build().map_err(|e| e.to_string()) },
+    )).await.unwrap().unwrap();
+    assert_eq!(events.last().unwrap().kind, "finished", "{:?}", events.last().unwrap().error);
+    let rebuilt_session: String = sql.query_row(
+        "SELECT session_id FROM agent_sessions WHERE conversation_id=?", [&conversation], |row| row.get(0),
+    ).unwrap();
+    assert_ne!(Some(rebuilt_session), sdk_session);
+    let calls = upstream.seen.lock().unwrap();
+    let wire = calls.iter().find(|(_, body)| body["messages"].to_string().contains("AFTER_NATIVE"))
+        .unwrap().1["messages"].to_string();
+    assert!(wire.contains("NATIVE_USER") && wire.contains("NATIVE_REPLY"), "mixed history omitted the native turn: {wire}");
     server.abort();
 }
 

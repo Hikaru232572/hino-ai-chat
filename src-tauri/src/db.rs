@@ -446,10 +446,16 @@ impl Db {
         Ok(())
     }
     pub fn messages(&self, conv: &str, before: Option<&str>) -> Result<Vec<Message>, String> {
-        let mut st=self.conn.prepare("SELECT id,conversation_id,turn_id,role,content,status,model_label,created_at,error FROM messages WHERE conversation_id=?1 AND seq<coalesce((SELECT seq FROM messages WHERE id=?2 AND conversation_id=?1),9223372036854775807) ORDER BY seq DESC LIMIT 50").map_err(err)?;
-        let mut rows = st
+        let mut st=self.conn.prepare(
+            "SELECT m.id,m.conversation_id,m.turn_id,m.role,m.content,m.status,m.model_label,m.created_at,m.error,
+                    n.parts_json,n.metadata_json
+             FROM messages m LEFT JOIN native_message_outputs n ON n.message_id=m.id
+             WHERE m.conversation_id=?1 AND m.seq<coalesce((SELECT seq FROM messages WHERE id=?2 AND conversation_id=?1),9223372036854775807)
+             ORDER BY m.seq DESC LIMIT 50"
+        ).map_err(err)?;
+        let rows = st
             .query_map(params![conv, before], |r| {
-                Ok(Message {
+                let message = Message {
                     id: r.get(0)?,
                     conversation_id: r.get(1)?,
                     turn_id: r.get(2)?,
@@ -460,14 +466,26 @@ impl Db {
                     created_at: r.get(7)?,
                     error: r.get(8)?,
                     attachments: vec![],
-                })
+                    parts: None,
+                    native_metadata: None,
+                };
+                Ok((message, r.get::<_, Option<String>>(9)?, r.get::<_, Option<String>>(10)?))
             })
             .map_err(err)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(err)?;
-        rows.reverse();
-        self.populate_message_attachments(&mut rows)?;
-        Ok(rows)
+        let mut messages = Vec::with_capacity(rows.len());
+        for (mut message, parts, metadata) in rows.into_iter().rev() {
+            if let Some((parts, metadata)) = parts.zip(metadata) {
+                if self.native_output_available(conv, &message.id).unwrap_or(false) {
+                    message.parts = serde_json::from_str(&parts).ok();
+                    message.native_metadata = serde_json::from_str(&metadata).ok();
+                }
+            }
+            messages.push(message);
+        }
+        self.populate_message_attachments(&mut messages)?;
+        Ok(messages)
     }
     pub fn start_turn(
         &self,
@@ -503,224 +521,408 @@ impl Db {
         self.delete_conversation_with_memories(conv, false)
     }
 
-    /// Commit a direct-native turn into local history as an assistant message
-    /// and bump the history revision in the same transaction, so any SDK
-    /// continuation that covered the pre-native history cannot resume.
-    /// `texts` are the native output text parts in supplier order; media parts
-    /// are persisted separately by the caller and referenced by asset text.
+    /// Commit an authorized native turn's text projection into local history.
     pub fn commit_native_turn(
         &self,
         conversation: &str,
         bot: &str,
         label: &str,
+        user_text: &str,
         texts: &[String],
     ) -> Result<String, String> {
+        self.commit_native_turn_with_assets(conversation, bot, label, user_text, texts, &[])
+    }
+
+    /// Keep attachment provenance with the turn and recheck it before
+    /// publishing text, in the same transaction as the history revision.
+    pub fn commit_native_turn_with_assets(
+        &self,
+        conversation: &str,
+        bot: &str,
+        label: &str,
+        user_text: &str,
+        texts: &[String],
+        asset_ids: &[String],
+    ) -> Result<String, String> {
+        self.commit_native_messages(
+            conversation, bot, label, user_text, asset_ids, &texts.join("\n"),
+            NativeTurnStatus::Complete, None,
+        )
+    }
+
+    pub fn commit_native_turn_with_output(
+        &self,
+        conversation: &str,
+        bot: &str,
+        label: &str,
+        user_text: &str,
+        asset_ids: &[String],
+        output: &NativeOutput,
+    ) -> Result<String, String> {
+        let validated = NativeProjection::from_output(output)?;
+        self.commit_native_messages(
+            conversation, bot, label, user_text, asset_ids, &validated.text,
+            output.status, Some(&validated),
+        )
+    }
+
+    fn commit_native_messages(
+        &self,
+        conversation: &str,
+        bot: &str,
+        label: &str,
+        user_text: &str,
+        asset_ids: &[String],
+        content: &str,
+        status: NativeTurnStatus,
+        output: Option<&NativeProjection<'_>>,
+    ) -> Result<String, String> {
+        let submission = crate::attachments::AttachmentSubmission {
+            ids: asset_ids.to_vec(),
+            ..Default::default()
+        };
+        submission.validate()?;
         let tx = self.conn.unchecked_transaction().map_err(err)?;
-        // The conversation must belong to this bot, otherwise the native turn
-        // could be written into another Bot's history.
-        let owner: String = tx
-            .query_row(
-                "SELECT bot_id FROM conversations WHERE id=?",
-                [conversation],
-                |row| row.get(0),
-            )
-            .map_err(err)?;
-        if owner != bot {
+        if self.conversation_bot(conversation)? != bot {
             return Err("会话归属校验失败，未提交原生回合。".into());
         }
+
+        let store = self.memory_store();
+        let scope = store.scope(bot).map_err(|e| e.to_string())?;
+        let restrictions = store.chat_restrictions(&scope).map_err(|e| e.to_string())?;
+        if !restrictions.holds.is_empty() {
+            return Err("会话存在待处理的隐私限制，未提交原生回合。".into());
+        }
+        let turn = id();
+        let user = id();
         let assistant = id();
-        let content = texts.join("\n");
+        let status = match status {
+            NativeTurnStatus::Complete => "complete",
+            NativeTurnStatus::Stopped => "stopped",
+            NativeTurnStatus::Truncated => "truncated",
+        };
+        let timestamp = now();
+        let title: String = user_text.trim().chars().take(28).collect();
         tx.execute(
-            "INSERT INTO messages(id,conversation_id,turn_id,role,content,status,model_label,created_at)
-             VALUES(?1,?2,?1,'assistant',?3,'complete',?4,?5)",
-            params![assistant, conversation, content, label, now()],
+            "UPDATE conversations SET updated_at=?1,
+             title=CASE WHEN ?3<>'' AND NOT EXISTS(SELECT 1 FROM messages WHERE conversation_id=?2)
+                        THEN ?3 ELSE title END WHERE id=?2",
+            params![timestamp, conversation, title],
         )
         .map_err(err)?;
+        for (mid, role, text, status) in [
+            (&user, "user", user_text, "complete"),
+            (&assistant, "assistant", content, status),
+        ] {
+            tx.execute(
+                "INSERT INTO messages(id,conversation_id,turn_id,role,content,status,model_label,created_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                 params![mid, conversation, turn, role, text, status, label, timestamp],
+            )
+            .map_err(err)?;
+            if crate::memory::remote::contains_credential(text)
+                || restrictions.contains_protected_text(text).map_err(|e| e.to_string())?
+            {
+                tx.execute(
+                    "INSERT INTO message_ai_state(message_id,bot_id,ai_allowed,evidence_allowed) VALUES(?,?,0,0)",
+                    params![mid, bot],
+                ).map_err(err)?;
+            }
+        }
         tx.execute(
-            "UPDATE conversations SET updated_at=?1 WHERE id=?2",
-            params![now(), conversation],
-        )
-        .map_err(err)?;
+            "INSERT INTO message_context_links(bot_id,assistant_message_id,kind,source_ref,source_version)
+             VALUES(?1,?2,'message',?3,1)",
+            params![bot, assistant, user],
+        ).map_err(err)?;
+        self.attach_user_message(&tx, bot, conversation, &user, &submission)?;
+        self.inherit_attachment_dependencies(&tx, bot, conversation, &user, &assistant, &[])?;
+        if let Some(output) = output {
+            tx.execute(
+                "INSERT INTO native_message_outputs(message_id,parts_json,metadata_json) VALUES(?,?,?)",
+                params![assistant, output.parts_json, output.metadata_json],
+            ).map_err(err)?;
+            for asset in &output.assets {
+                tx.execute(
+                    "INSERT INTO native_message_assets(id,message_id,media_type,bytes) VALUES(?,?,?,?)",
+                    params![asset.id, assistant, asset.media_type, asset.bytes],
+                ).map_err(err)?;
+            }
+        }
         self.bump_history_revision(&tx, conversation)?;
         tx.commit().map_err(err)?;
         Ok(assistant)
     }
-}
 
-impl Db {
-    pub fn insert_media_job(
-        &self,
-        job: &crate::media_jobs::MediaJob,
-        payload_hash: &str,
-    ) -> Result<(), String> {
-        self.conn
-            .execute(
-                "INSERT INTO media_jobs(id,bot_id,conversation_id,message_id,operation_id,plan_id,model_ref,recipient,payload_hash,status,remote_task_id,asset_paths,output_path,retry_count,error,created_at,updated_at)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,NULL,?15,?16)",
-                params![
-                    job.id,
-                    job.bot_id,
-                    job.conversation_id,
-                    job.message_id,
-                    job.operation_id,
-                    job.plan_id,
-                    job.model_ref,
-                    "media",
-                    payload_hash,
-                    job.status.as_str(),
-                    job.remote_task_id,
-                    serde_json::to_string(&job.asset_paths).unwrap_or_else(|_| "[]".into()),
-                    job.output_path,
-                    job.retry_count as i64,
-                    job.created_at,
-                    job.updated_at,
-                ],
-            )
-            .map_err(err)?;
-        Ok(())
+    pub(crate) fn native_output_available(&self, conversation: &str, message: &str) -> Result<bool, String> {
+        let allowed: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages a
+               JOIN messages u ON u.conversation_id=a.conversation_id AND u.turn_id=a.turn_id AND u.role='user'
+               LEFT JOIN message_ai_state ast ON ast.message_id=a.id
+               LEFT JOIN message_ai_state ust ON ust.message_id=u.id
+               WHERE a.id=?1 AND a.conversation_id=?2 AND a.role='assistant'
+                 AND a.status IN ('complete','stopped','truncated')
+                 AND coalesce(ast.ai_allowed,1)=1 AND coalesce(ast.privacy_cancelled,0)=0
+                 AND coalesce(ust.ai_allowed,1)=1 AND coalesce(ust.privacy_cancelled,0)=0)",
+            params![message, conversation], |row| row.get(0),
+        ).map_err(err)?;
+        if !allowed || !self.attachment_sources_valid(conversation, message)? {
+            return Ok(false);
+        }
+        let bot = self.conversation_bot(conversation)?;
+        let store = self.memory_store();
+        let scope = store.scope(&bot).map_err(|e| e.to_string())?;
+        let restrictions = store.checked_chat_restrictions(&scope, conversation, None).map_err(|e| e.to_string())?;
+        Ok(restrictions.holds.is_empty() && !restrictions.messages.contains(message))
     }
 
-    pub fn update_media_job_status(
+    pub fn native_message_asset(
         &self,
-        job_id: &str,
-        status: crate::media_jobs::MediaJobStatus,
+        conversation: &str,
+        message: &str,
+        asset: &str,
+    ) -> Result<NativeMessageAsset, String> {
+        let unavailable = "该原生产物不可用，可能已撤回或不属于当前会话。";
+        let tx = self.conn.unchecked_transaction().map_err(err)?;
+        if !self.native_output_available(conversation, message)? {
+            return Err(unavailable.into());
+        }
+        let output = tx.query_row(
+            "SELECT media_type,bytes FROM native_message_assets
+             WHERE id=?1 AND message_id=?2 AND length(bytes)<=?3",
+            params![asset, message, NATIVE_ASSET_LIMIT as i64],
+            |row| Ok(NativeMessageAsset { media_type: row.get(0)?, bytes: row.get(1)? }),
+        ).optional().map_err(err)?.ok_or(unavailable)?;
+        tx.commit().map_err(err)?;
+        Ok(output)
+    }
+}
+
+const NATIVE_ASSET_LIMIT: usize = 16 * 1024 * 1024;
+const NATIVE_OUTPUT_LIMIT: usize = 32 * 1024 * 1024;
+const NATIVE_PART_LIMIT: usize = 256;
+
+struct NativeAsset<'a> {
+    id: String,
+    media_type: &'a str,
+    bytes: &'a [u8],
+}
+
+struct NativeProjection<'a> {
+    text: String,
+    parts_json: String,
+    metadata_json: String,
+    assets: Vec<NativeAsset<'a>>,
+}
+
+impl<'a> NativeProjection<'a> {
+    fn from_output(output: &'a NativeOutput) -> Result<Self, String> {
+        if output.parts.is_empty() || output.parts.len() > NATIVE_PART_LIMIT {
+            return Err("原生响应分段缺失或超过上限。".into());
+        }
+        let mut assets = Vec::new();
+        let mut parts = Vec::with_capacity(output.parts.len());
+        let mut texts = Vec::new();
+        let mut total = 0_usize;
+        for part in &output.parts {
+            let size = match part {
+                NativeOutputPart::Text(text) => text.len(),
+                NativeOutputPart::Image { bytes, .. } | NativeOutputPart::Audio { bytes, .. } => bytes.len(),
+            };
+            total = total.saturating_add(size);
+            if total > NATIVE_OUTPUT_LIMIT {
+                return Err("原生产物超过保存上限。".into());
+            }
+            let (media_type, bytes, image) = match part {
+                NativeOutputPart::Text(text) => {
+                    texts.push(text.as_str());
+                    parts.push(MessagePart::Text { text: text.clone() });
+                    continue;
+                }
+                NativeOutputPart::Image { media_type, bytes } => (media_type, bytes, true),
+                NativeOutputPart::Audio { media_type, bytes } => (media_type, bytes, false),
+            };
+            let valid = if image {
+                crate::media_gateway::MediaFormat::sniff(bytes).is_some_and(|format| {
+                    format != crate::media_gateway::MediaFormat::Mp4 && format.content_type() == media_type
+                })
+            } else {
+                crate::attachments::valid_audio_header(media_type, bytes)
+            };
+            if bytes.len() > NATIVE_ASSET_LIMIT || !valid {
+                return Err("原生产物超过大小限制或媒体类型无效。".into());
+            }
+            let asset_id = id();
+            let byte_size = bytes.len() as u64;
+            parts.push(if image {
+                MessagePart::Image { asset_id: asset_id.clone(), media_type: media_type.clone(), byte_size }
+            } else {
+                MessagePart::Audio { asset_id: asset_id.clone(), media_type: media_type.clone(), byte_size }
+            });
+            assets.push(NativeAsset { id: asset_id, media_type, bytes });
+        }
+        let mut text = texts.join("\n");
+        if text.trim().is_empty() {
+            if assets.is_empty() {
+                return Err("原生服务没有返回可保存的内容。".into());
+            }
+            text = "（原生模型生成了媒体产物。）".into();
+        }
+
+        let clean_label = |text: &str| -> Option<String> {
+            if crate::memory::remote::contains_credential(text) {
+                return None;
+            }
+            let clean = text.chars().filter(|ch| !ch.is_control()).take(300).collect::<String>();
+            (!clean.trim().is_empty()).then_some(clean)
+        };
+        let metadata = NativeMessageMetadata {
+            search_queries: output.metadata.search_queries.iter()
+                .filter_map(|text| clean_label(text)).take(20).collect(),
+            sources: output.metadata.sources.iter().filter_map(|source| {
+                if source.url.len() > 2048 || crate::memory::remote::contains_credential(&source.url) {
+                    return None;
+                }
+                let url = reqwest::Url::parse(&source.url).ok()?;
+                if url.scheme() != "https" || url.host().is_none()
+                    || !url.username().is_empty() || url.password().is_some()
+                {
+                    return None;
+                }
+                Some(NativeSource { url: url.into(), title: source.title.as_deref().and_then(clean_label) })
+            }).take(20).collect(),
+            usage: output.metadata.usage.filter(|usage| usage.input_tokens >= 0 && usage.output_tokens >= 0),
+            structured: output.metadata.structured,
+        };
+        let parts_json = serde_json::to_string(&parts).map_err(|_| "无法保存原生内容。")?;
+        let metadata_json = serde_json::to_string(&metadata).map_err(|_| "无法保存原生元数据。")?;
+        Ok(Self { text, parts_json, metadata_json, assets })
+    }
+}
+
+use crate::media_jobs::{MediaJob, MediaJobStatus, StoredMediaJob};
+use crate::model_operations::MediaBinding;
+
+const MEDIA_JOB_COLUMNS: &str =
+    "id,bot_id,conversation_id,message_id,operation_id,plan_id,model_ref,status,remote_task_id,
+     asset_paths,output_path,retry_count,error,created_at,updated_at,approved_at_millis,authorization";
+
+impl Db {
+    /// Claim a newly approved action before transport. The unique bound-plan
+    /// index coordinates concurrent callers and independent DB connections.
+    pub(crate) fn claim_media_job(
+        &self,
+        job: &MediaJob,
+        binding: &MediaBinding,
+        payload_hash: &str,
+    ) -> Result<(MediaJob, bool), String> {
+        let authorization = serde_json::to_string(binding).map_err(|_| "无法保存媒体任务授权。")?;
+        let asset_paths = serde_json::to_string(&job.asset_paths).map_err(|_| "无法保存媒体任务附件。")?;
+        let inserted = self.conn.execute(
+            "INSERT INTO media_jobs(id,bot_id,conversation_id,message_id,operation_id,plan_id,
+                 model_ref,recipient,payload_hash,status,asset_paths,created_at,updated_at,
+                 approved_at_millis,authorization)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12,?13,?14)
+             ON CONFLICT DO NOTHING",
+            params![
+                job.id, job.bot_id, job.conversation_id, job.message_id, job.operation_id,
+                job.plan_id, job.model_ref, binding.recipient, payload_hash, job.status.as_str(),
+                asset_paths, job.created_at, job.approved_at_millis, authorization,
+            ],
+        ).map_err(err)?;
+        if inserted == 1 {
+            return Ok((job.clone(), true));
+        }
+        let existing = self.media_job_for_plan(&job.plan_id)?
+            .ok_or("无法保存媒体任务。")?;
+        Ok((existing, false))
+    }
+
+    pub(crate) fn media_job_for_plan(&self, plan_id: &str) -> Result<Option<MediaJob>, String> {
+        self.conn.query_row(
+            &format!("SELECT {MEDIA_JOB_COLUMNS} FROM media_jobs WHERE plan_id=? AND authorization IS NOT NULL"),
+            [plan_id],
+            media_job_row,
+        ).optional().map(|row| row.map(|stored| stored.job)).map_err(err)
+    }
+
+    pub(crate) fn transition_media_job(
+        &self,
+        job: &MediaJob,
+        status: MediaJobStatus,
         remote_task_id: Option<&str>,
         output_path: Option<&str>,
         error: Option<&str>,
-    ) -> Result<(), String> {
-        self.conn
-            .execute(
-                "UPDATE media_jobs SET status=?,remote_task_id=COALESCE(?,remote_task_id),
-                     output_path=COALESCE(?,output_path),error=COALESCE(?,error),updated_at=?
-                 WHERE id=?",
-                params![
-                    status.as_str(),
-                    remote_task_id,
-                    output_path,
-                    error,
-                    crate::models::now(),
-                    job_id
-                ],
-            )
-            .map_err(err)?;
-        Ok(())
+    ) -> Result<bool, String> {
+        self.conn.execute(
+            "UPDATE media_jobs SET status=?,remote_task_id=COALESCE(?,remote_task_id),
+                 output_path=COALESCE(?,output_path),error=?,updated_at=? WHERE id=? AND status=?",
+            params![status.as_str(), remote_task_id, output_path, error, now(), job.id, job.status.as_str()],
+        ).map(|count| count == 1).map_err(err)
     }
 
-    pub fn media_job(&self, job_id: &str) -> Result<crate::media_jobs::MediaJob, String> {
-        self.conn
-            .query_row(
-                "SELECT id,bot_id,conversation_id,message_id,operation_id,plan_id,model_ref,status,remote_task_id,asset_paths,output_path,retry_count,error,created_at,updated_at
-                 FROM media_jobs WHERE id=?",
-                [job_id],
-                |row| media_job_row(row),
-            )
-            .map_err(err)
+    pub fn media_job(&self, job_id: &str) -> Result<MediaJob, String> {
+        self.stored_media_job(job_id).map(|stored| stored.job)
     }
 
-    pub fn media_jobs_for_conversation(
-        &self,
-        conversation_id: &str,
-    ) -> Result<Vec<crate::media_jobs::MediaJob>, String> {
-        let mut statement = self
-            .conn
-            .prepare(
-                "SELECT id,bot_id,conversation_id,message_id,operation_id,plan_id,model_ref,status,remote_task_id,asset_paths,output_path,retry_count,error,created_at,updated_at
-                 FROM media_jobs WHERE conversation_id=? ORDER BY created_at,
-                 rowid",
-            )
-            .map_err(err)?;
-        let rows = statement
-            .query_map([conversation_id], |row| media_job_row(row))
-            .map_err(err)?;
+    pub(crate) fn stored_media_job(&self, job_id: &str) -> Result<StoredMediaJob, String> {
+        self.conn.query_row(
+            &format!("SELECT {MEDIA_JOB_COLUMNS} FROM media_jobs WHERE id=?"),
+            [job_id],
+            media_job_row,
+        ).map_err(err)
+    }
+
+    pub fn media_jobs_for_conversation(&self, conversation_id: &str) -> Result<Vec<MediaJob>, String> {
+        let mut statement = self.conn.prepare(&format!(
+            "SELECT {MEDIA_JOB_COLUMNS} FROM media_jobs WHERE conversation_id=? ORDER BY rowid DESC"
+        )).map_err(err)?;
+        let rows = statement.query_map([conversation_id], media_job_row).map_err(err)?;
+        rows.map(|row| row.map(|stored| stored.job)).collect::<Result<Vec<_>, _>>().map_err(err)
+    }
+
+    pub(crate) fn pending_media_jobs(&self) -> Result<Vec<StoredMediaJob>, String> {
+        let mut statement = self.conn.prepare(&format!(
+            "SELECT {MEDIA_JOB_COLUMNS} FROM media_jobs
+             WHERE status IN ('prepared','submitting','accepted','queued','running','ready','downloading')
+             ORDER BY rowid"
+        )).map_err(err)?;
+        let rows = statement.query_map([], media_job_row).map_err(err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(err)
-    }
-
-    pub fn pending_media_jobs(&self) -> Result<Vec<crate::media_jobs::MediaJob>, String> {
-        let mut statement = self
-            .conn
-            .prepare(
-                "SELECT id,bot_id,conversation_id,message_id,operation_id,plan_id,model_ref,status,remote_task_id,asset_paths,output_path,retry_count,error,created_at,updated_at
-                 FROM media_jobs WHERE status IN ('prepared','submitting','accepted','queued','running','downloading')",
-            )
-            .map_err(err)?;
-        let rows = statement
-            .query_map([], |row| media_job_row(row))
-            .map_err(err)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(err)
-    }
-
-    /// Return an existing committed/in-flight job with the same inputs so a
-    /// duplicate submission never POSTs twice.
-    pub fn find_media_job_by_hash(
-        &self,
-        conversation_id: &str,
-        payload_hash: &str,
-    ) -> Result<Option<crate::media_jobs::MediaJob>, String> {
-        self.conn
-            .query_row(
-                "SELECT id,bot_id,conversation_id,message_id,operation_id,plan_id,model_ref,status,remote_task_id,asset_paths,output_path,retry_count,error,created_at,updated_at
-                 FROM media_jobs WHERE conversation_id=? AND payload_hash=?
-                 AND status NOT IN ('cancelled') ORDER BY created_at DESC LIMIT 1",
-                params![conversation_id, payload_hash],
-                |row| media_job_row(row),
-            )
-            .optional()
-            .map_err(err)
-    }
-
-    pub fn commit_media_job(
-        &self,
-        job_id: &str,
-        status: crate::media_jobs::MediaJobStatus,
-        output_path: &str,
-    ) -> Result<(), String> {
-        self.update_media_job_status(job_id, status, None, Some(output_path), None)?;
-        Ok(())
     }
 }
 
-fn media_job_row(
-    row: &rusqlite::Row<'_>,
-) -> rusqlite::Result<crate::media_jobs::MediaJob> {
-    macro_rules! status {
-        ($value:expr) => {
-            match $value.as_str() {
-                "prepared" => crate::media_jobs::MediaJobStatus::Prepared,
-                "submitting" => crate::media_jobs::MediaJobStatus::Submitting,
-                "accepted" => crate::media_jobs::MediaJobStatus::Accepted,
-                "queued" => crate::media_jobs::MediaJobStatus::Queued,
-                "running" => crate::media_jobs::MediaJobStatus::Running,
-                "ready" => crate::media_jobs::MediaJobStatus::Ready,
-                "downloading" => crate::media_jobs::MediaJobStatus::Downloading,
-                "committed" => crate::media_jobs::MediaJobStatus::Committed,
-                "failed" => crate::media_jobs::MediaJobStatus::Failed,
-                "cancelled" => crate::media_jobs::MediaJobStatus::Cancelled,
-                _ => crate::media_jobs::MediaJobStatus::Failed,
-            }
-        };
+fn media_job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMediaJob> {
+    fn decode<T: serde::de::DeserializeOwned>(field: usize, json: &str) -> rusqlite::Result<T> {
+        serde_json::from_str(json).map_err(|error| rusqlite::Error::FromSqlConversionFailure(
+            field, rusqlite::types::Type::Text, Box::new(error),
+        ))
     }
+
     let raw: String = row.get(7)?;
-    let status = status!(raw);
-    Ok(crate::media_jobs::MediaJob {
-        id: row.get(0)?,
-        bot_id: row.get(1)?,
-        conversation_id: row.get(2)?,
-        message_id: row.get(3)?,
-        operation_id: row.get(4)?,
-        plan_id: row.get(5)?,
-        model_ref: row.get(6)?,
-        status,
-        remote_task_id: row.get(8)?,
-        asset_paths: serde_json::from_str(&row.get::<_, String>(9)?).unwrap_or_default(),
-        output_path: row.get(10)?,
-        retry_count: row.get::<_, i64>(11)?.max(0) as u32,
-        error: row.get(12)?,
-        created_at: row.get(13)?,
-        updated_at: row.get(14)?,
-        approved_at_millis: 0,
+    let binding = row.get::<_, Option<String>>(16)?
+        .map(|json| decode(16, &json)).transpose()?;
+    Ok(StoredMediaJob {
+        job: MediaJob {
+            id: row.get(0)?,
+            bot_id: row.get(1)?,
+            conversation_id: row.get(2)?,
+            message_id: row.get(3)?,
+            operation_id: row.get(4)?,
+            plan_id: row.get(5)?,
+            model_ref: row.get(6)?,
+            status: MediaJobStatus::from_db(&raw),
+            remote_task_id: row.get(8)?,
+            asset_paths: decode(9, &row.get::<_, String>(9)?)?,
+            output_path: row.get(10)?,
+            retry_count: row.get::<_, i64>(11)?.max(0) as u32,
+            error: row.get(12)?,
+            created_at: row.get(13)?,
+            updated_at: row.get(14)?,
+            approved_at_millis: row.get(15)?,
+        },
+        binding,
     })
 }
-
 #[cfg(test)]
 mod attachment_contract_tests {
     use super::*;

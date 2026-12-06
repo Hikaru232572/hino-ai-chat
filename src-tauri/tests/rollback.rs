@@ -7,6 +7,9 @@
 use hino_chat_core::db::Db;
 use rusqlite::Connection;
 
+const STORAGE_KEY: &str = "00000000-0000-4000-8000-000000000001.md";
+const ATTACHMENT_BYTES: &[u8] = b"synthetic md";
+
 /// Build a genuine schema-27 database with a synthetic attachment row,
 /// mirroring the historical state before this branch's migrations locked in.
 fn schema27_with_attachment(root: &std::path::Path) -> std::path::PathBuf {
@@ -53,11 +56,14 @@ fn schema27_with_attachment(root: &std::path::Path) -> std::path::PathBuf {
     // Synthetic attachment row (mirrors what 024 defines).
     c.execute(
         "INSERT INTO attachments(id,bot_id,draft_id,name,media_type,byte_size,storage_key,created_at)
-         VALUES('att-1','hino','draft-1','合成备忘.md','text/markdown',12,'att-1.md',0)",
-        [],
+         VALUES('att-1','hino','draft-1','合成备忘.md','text/markdown',?1,?2,0)",
+        rusqlite::params![ATTACHMENT_BYTES.len() as i64, STORAGE_KEY],
     )
     .unwrap();
     drop(c);
+    let attachments = root.join("attachments");
+    std::fs::create_dir_all(&attachments).unwrap();
+    std::fs::write(attachments.join(STORAGE_KEY), ATTACHMENT_BYTES).unwrap();
     path
 }
 
@@ -65,18 +71,20 @@ fn schema27_with_attachment(root: &std::path::Path) -> std::path::PathBuf {
 fn schema27_copy_upgrades_to_current_with_verified_backup_and_restore() {
     let dir = tempfile::tempdir().unwrap();
     let path = schema27_with_attachment(dir.path());
-    // Open with the current build: upgrades 27 -> 29.
+    // Open with the current build: upgrades 27 -> 31.
     drop(Db::open(&path).unwrap());
     let c = Connection::open(&path).unwrap();
     assert_eq!(
         c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(),
-        29
+        31
     );
     // The attachment survived.
     let count: i64 = c
         .query_row("SELECT count(*) FROM attachments WHERE id='att-1'", [], |r| r.get(0))
         .unwrap();
     assert_eq!(count, 1);
+    let stored_asset = dir.path().join("attachments").join(STORAGE_KEY);
+    assert_eq!(std::fs::read(&stored_asset).unwrap(), ATTACHMENT_BYTES);
     drop(c);
 
     // The pre-upgrade backup exists and restores to schema 27 with the same
@@ -87,8 +95,11 @@ fn schema27_copy_upgrades_to_current_with_verified_backup_and_restore() {
         .filter(|entry| entry.file_name().to_string_lossy().contains("v27-backup"))
         .collect();
     assert_eq!(backups.len(), 1, "exactly one v27 snapshot backup");
-    let restored = dir.path().join("restored.sqlite");
+    let restored_dir = dir.path().join("restored-profile");
+    let restored = restored_dir.join("chat.sqlite");
+    std::fs::create_dir_all(restored_dir.join("attachments")).unwrap();
     std::fs::copy(backups[0].path(), &restored).unwrap();
+    std::fs::copy(stored_asset, restored_dir.join("attachments").join(STORAGE_KEY)).unwrap();
     let old = Connection::open(restored).unwrap();
     assert_eq!(
         old.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(),
@@ -98,6 +109,7 @@ fn schema27_copy_upgrades_to_current_with_verified_backup_and_restore() {
         .query_row("SELECT count(*) FROM attachments WHERE id='att-1'", [], |r| r.get(0))
         .unwrap();
     assert_eq!(count, 1, "restored backup keeps the attachment");
+    assert_eq!(std::fs::read(restored_dir.join("attachments").join(STORAGE_KEY)).unwrap(), ATTACHMENT_BYTES);
     assert!(old.prepare("SELECT * FROM media_jobs").is_err(), "v27 snapshot has no media_jobs");
 }
 
@@ -106,8 +118,7 @@ fn a_future_schema_is_rejected_by_this_build_like_an_old_build_would_reject_ours
     let dir = tempfile::tempdir().unwrap();
     let path = schema27_with_attachment(dir.path());
     drop(Db::open(&path).unwrap());
-    // Simulate a *newer* build having bumped the schema beyond 29 (the same
-    // check an older build would hit on our 29 when the next version ships).
+    // Simulate a newer schema than either build supports.
     let c = Connection::open(&path).unwrap();
     c.pragma_update(None, "user_version", 99).unwrap();
     drop(c);
@@ -140,5 +151,39 @@ fn reopening_at_current_schema_is_cheap_and_data_stays() {
         .count();
     assert_eq!(backups, 1, "no duplicate backup on reopen at the same schema");
     let c = Connection::open(&path).unwrap();
-    assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 29);
+    assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 31);
+}
+
+#[test]
+fn schema29_media_upgrade_keeps_remote_ids_and_retires_unbound_video_results() {
+    use hino_chat_core::{chat::AppState, media_jobs::MediaJobStatus};
+    let dir = tempfile::tempdir().unwrap();
+    let path = schema27_with_attachment(dir.path());
+    let old = Connection::open(&path).unwrap();
+    old.execute_batch(include_str!("../migrations/028_conversation_history_revisions.sql")).unwrap();
+    old.execute_batch(include_str!("../migrations/029_media_jobs.sql")).unwrap();
+    old.execute_batch(
+        "INSERT INTO conversations(id,title,updated_at,bot_id) VALUES('conv','合成会话','now','hino');
+         INSERT INTO media_jobs(id,bot_id,conversation_id,operation_id,plan_id,model_ref,recipient,
+                                payload_hash,status,remote_task_id,output_path,created_at,updated_at)
+            VALUES('legacy-video','hino','conv','video.generate','p','m','media','h','committed',
+                   'remote-1','video-task:remote-1','now','now'),
+                  ('legacy-image','hino','conv','image.generate','q','m','media','i','committed',
+                   NULL,'legacy-image.png','now','now');
+         PRAGMA user_version=29;",
+    ).unwrap();
+    drop(old);
+
+    let current = AppState::new(Db::open(&path));
+    let interrupted = current.get_media_job("legacy-video").unwrap();
+    assert_eq!(interrupted.status, MediaJobStatus::StoppedLocally);
+    assert_eq!(interrupted.remote_task_id.as_deref(), Some("remote-1"));
+    assert_eq!(interrupted.output_path, None);
+    assert_eq!(current.recover_media_jobs().unwrap(), 0);
+    let image = current.get_media_job("legacy-image").unwrap();
+    assert_eq!(image.status, MediaJobStatus::Committed);
+    assert_eq!(image.output_path.as_deref(), Some("legacy-image.png"));
+    assert!(std::fs::read_dir(dir.path()).unwrap().any(|entry| {
+        entry.unwrap().file_name().to_string_lossy().contains("v29-backup")
+    }));
 }

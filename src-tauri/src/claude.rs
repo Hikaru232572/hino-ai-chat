@@ -24,7 +24,6 @@ pub(crate) fn allowed_tools() -> Vec<&'static str> {
         "mcp__hino_memory__list_reminders",
         "mcp__hino_memory__list_chat_attachments",
         "mcp__hino_memory__read_chat_attachment",
-        "mcp__hino_memory__submit_media_task",
     ];
     if LEGACY_MEMORY_ENABLED {
         tools.insert(0, "mcp__hino_memory__search_hino_memory");
@@ -283,14 +282,12 @@ impl Db {
         tx: &rusqlite::Transaction<'_>,
         conversation: &str,
     ) -> Result<i64, String> {
-        let next = self.conversation_history_revision(conversation)? + 1;
-        tx.execute(
-            "INSERT INTO conversation_history_revisions(conversation_id,revision) VALUES(?1,?2)
-             ON CONFLICT(conversation_id) DO UPDATE SET revision=excluded.revision",
-            params![conversation, next],
+        tx.query_row(
+            "INSERT INTO conversation_history_revisions(conversation_id,revision) VALUES(?1,1)
+             ON CONFLICT(conversation_id) DO UPDATE SET revision=revision + 1 RETURNING revision",
+            [conversation], |row| row.get(0),
         )
-        .map_err(|e| e.to_string())?;
-        Ok(next)
+        .map_err(|e| e.to_string())
     }
 
     /// Take exclusive ownership of a continuation before the SDK starts.
@@ -299,14 +296,14 @@ impl Db {
         p: &PreparedContext,
         config_fingerprint: &str,
     ) -> Result<Option<String>, String> {
-        self.validate_context(p).map_err(|e| e.to_string())?;
-        let digest = crate::memory::content_digest(&p.wire[0].content);
-        let workspace = self.session_workspace(p)?;
-        let history_revision = self.conversation_history_revision(&p.conversation)?;
         let tx = self
             .conn
             .unchecked_transaction()
             .map_err(|e| e.to_string())?;
+        self.validate_context(p).map_err(|e| e.to_string())?;
+        let digest = crate::memory::content_digest(&p.wire[0].content);
+        let workspace = self.session_workspace(p)?;
+        let history_revision = p.expected_history_revision();
         // A session only resumes when it covered the exact history revision of
         // this conversation. Native turns, in-place retries, edits and
         // withdrawals bump the revision, forcing resume:false so the turn is
@@ -316,14 +313,15 @@ impl Db {
             params![p.conversation, p.scope.id(), digest, p.versions.privacy_epoch, workspace, config_fingerprint, history_revision], |r| r.get(0),
         ).optional().map_err(|e| e.to_string())? };
         tx.execute(
+            "UPDATE agent_contexts SET pending_cleanup=1 WHERE session_id IN
+             (SELECT session_id FROM agent_sessions WHERE conversation_id=?)",
+            [&p.conversation],
+        ).map_err(|e| e.to_string())?;
+        tx.execute(
             "DELETE FROM agent_sessions WHERE conversation_id=?",
             [&p.conversation],
         )
         .map_err(|e| e.to_string())?;
-        if let Some(session) = &saved {
-            tx.execute("UPDATE agent_contexts SET pending_cleanup=1 WHERE session_id=?", [session])
-                .map_err(|e| e.to_string())?;
-        }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(saved)
     }
@@ -368,15 +366,15 @@ impl Db {
         session: &str,
         config_fingerprint: &str,
     ) -> Result<(), String> {
-        self.validate_context(p).map_err(|e| e.to_string())?;
-        if !p.allows_agent_resume() {
-            return self.mark_sdk_context_pending(session);
-        }
         let tx = self.conn.unchecked_transaction().map_err(|e| e.to_string())?;
-        // The session only claims the revision it truly covered: read it
-        // inside the same transaction that publishes the session, so a late
-        // completion can never mark a newer revision as covered.
-        let history_revision = self.conversation_history_revision(&p.conversation)?;
+        let history_revision = p.expected_history_revision();
+        if history_revision != self.conversation_history_revision(&p.conversation)?
+            || !p.allows_agent_resume()
+        {
+            self.mark_sdk_context_pending(session)?;
+            return tx.commit().map_err(|e| e.to_string());
+        }
+        self.validate_context(p).map_err(|e| e.to_string())?;
         tx.execute(
             "INSERT INTO agent_sessions(conversation_id,bot_id,session_id,persona_digest,privacy_epoch,workspace,config_fingerprint,history_revision) VALUES(?,?,?,?,?,?,?,?)",
             params![p.conversation, p.scope.id(), session, crate::memory::content_digest(&p.wire[0].content), p.versions.privacy_epoch, self.session_workspace(p)?, config_fingerprint, history_revision],
@@ -462,6 +460,7 @@ impl Db {
 #[derive(Default)]
 pub(crate) struct Output {
     pub(crate) text: String,
+    pub(crate) has_answer: bool,
     message_streamed: bool,
     pub(crate) result: Option<Value>,
 }
@@ -495,7 +494,7 @@ impl Output {
                         .and_then(Value::as_str)
                         .ok_or("CLI 文本增量缺少正文。")?
                         .into();
-                    self.message_streamed = true;
+                    self.message_streamed |= !part.trim().is_empty();
                 }
             }
             Some("assistant") => {
@@ -525,20 +524,24 @@ impl Output {
                         detail
                     ));
                 }
-                if self.text.is_empty() {
+                if !self.has_answer {
                     part = event["result"]
                         .as_str()
                         .ok_or("CLI 最终结果缺少正文。")?
                         .into();
                 }
+                self.has_answer |= !part.trim().is_empty();
                 if let Some(denials) = event["permission_denials"].as_array().filter(|v| !v.is_empty()) {
                     let tools: Vec<_> = denials.iter().map(|d| d["tool_name"].as_str().unwrap_or("未命名工具")).collect();
                     part.push_str(&format!("\n[Claude Code 拒绝了本轮工具调用：{}。被拒绝的操作未执行。]\n", tools.join("、")));
                 }
                 self.result = Some(event);
+                self.text.push_str(&part);
+                return Ok(part);
             }
             _ => {} // init, thinking and future event types are not chat text.
         }
+        self.has_answer |= !part.trim().is_empty();
         self.text.push_str(&part);
         Ok(part)
     }
@@ -761,55 +764,51 @@ pub(crate) async fn call_tool(
         }
         "get_local_time" => Ok(crate::reminders::local_time()),
         "submit_media_task" => {
-            // Agent intent only: operation, authorized asset ids, a dedicated
-            // media model reference and parameters. The host plans, gates and
-            // executes through the same entries as a direct user call; the
-            // SDK only ever receives the short result and an opaque task ref.
             let operation = text("operation")?;
-            if !matches!(operation, "image.generate" | "image.edit" | "video.generate") {
-                return Err("不支持的媒体操作。".into());
+            if !crate::model_capabilities::MEDIA_OPERATIONS.contains(&operation)
+                || !state.operation_enabled(operation)
+            {
+                return Err("当前环境未启用此媒体操作。".into());
             }
-            let approved_assets = call.args["asset_ids"]
+            let asset_ids = call.args["asset_ids"]
                 .as_array()
-                .ok_or("asset_ids 必须是附件 ID 数组。")?;
-            let mut attachments = Vec::new();
-            for asset in approved_assets {
-                let asset_id = asset
-                    .as_str()
-                    .ok_or("asset_ids 必须是字符串数组。")?;
-                let attachment = state.with_db(|db| {
-                    db.attachment_for_ai(&prepared.conversation, asset_id)
-                        .map(|scoped| scoped.metadata)
-                })?;
-                attachments.push(attachment);
-            }
-            let conversation = prepared.conversation.clone();
+                .ok_or("asset_ids 必须是附件 ID 数组。")?
+                .iter().map(|asset| asset.as_str().map(str::to_owned)
+                    .ok_or("asset_ids 必须是字符串数组。")).collect::<Result<Vec<_>, _>>()?;
+            let conversation = &prepared.conversation;
+            let requested_model = call.args.get("model_ref").map(|_| text("model_ref")).transpose()?;
+            let model_ref = state.select_media_operation_model(operation, requested_model)?;
+            state.with_db(|db| db.validate_context(prepared).map_err(|error| error.to_string()))?;
             let plan = state.plan_operation(
-                &prepared.model.to_string(),
-                &conversation,
+                &model_ref,
+                conversation,
                 operation,
-                attachments,
+                text("prompt")?,
+                asset_ids,
             )?;
-            approve_host_write(
+            let decision = crate::tool_permission::request(
                 state,
-                json!({"kind":"media_task","operation":operation,"plan_id":plan.plan_id}),
+                json!({"kind":"media_task","plan":plan}),
                 cancel,
                 emit,
             )
             .await?;
+            if decision["allow"] != true || cancel.is_cancelled() {
+                return Err("本次媒体请求未获确认。".into());
+            }
+            state.with_db(|db| db.validate_context(prepared).map_err(|error| error.to_string()))?;
+            let approval = state.confirm_media_plan(&plan.plan_id, conversation)?;
             let job = state
-                .submit_media_job(crate::media_jobs::MediaJobRequest {
-                    plan_id: plan.plan_id.clone(),
-                    approval: crate::model_operations::OperationApproval {
-                        confirmed_at_millis: chrono::Utc::now().timestamp_millis(),
-                    },
-                })
+                .submit_media_job_cancellable(crate::media_jobs::MediaJobRequest {
+                    plan_id: plan.plan_id,
+                    approval,
+                }, cancel)
                 .await?;
             Ok(json!({
                 "task_id": job.id,
                 "status": job.status.as_str(),
                 "operation": job.operation_id,
-                "output": job.output_path,
+                "has_output": job.output_path.is_some(),
             }))
         }
         "create_reminder" => {

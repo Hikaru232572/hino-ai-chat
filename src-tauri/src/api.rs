@@ -97,6 +97,35 @@ pub async fn checked_send(
     });
     tokio::select! {biased;_=cancel.cancelled()=>Err("cancelled".into()),r=checked=>r}
 }
+
+pub(crate) enum BodyReadError {
+    Cancelled,
+    TooLarge,
+    Transport,
+}
+
+pub(crate) async fn bounded_body(
+    mut response: reqwest::Response,
+    maximum: usize,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<Vec<u8>, BodyReadError> {
+    if response.content_length().is_some_and(|length| length > maximum as u64) {
+        return Err(BodyReadError::TooLarge);
+    }
+    let mut bytes = Vec::new();
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(BodyReadError::Cancelled),
+            chunk = response.chunk() => chunk.map_err(|_| BodyReadError::Transport)?,
+        };
+        let Some(chunk) = chunk else { return Ok(bytes) };
+        if chunk.len() > maximum - bytes.len() {
+            return Err(BodyReadError::TooLarge);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+}
 pub async fn stream_checked_completion(
     endpoint: &crate::models::Endpoint,
     payload: Vec<u8>,

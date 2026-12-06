@@ -263,7 +263,7 @@ async function importAttachments(scope: ReturnType<typeof attachmentScope>, sour
   await Promise.all([pathImports(), imageImports()]);
 }
 /** P4：Codex 任务完成时后端已向原会话落一条人格汇报消息；只追加新 ID。 */
-async function appendCodexTaskMessages(conversationId: string) {
+export async function appendConversationMessages(conversationId: string) {
   const version = useChat.getState().navVersion;
   try {
     const rows = await bridge.messages(conversationId);
@@ -889,7 +889,7 @@ export const useChat = create<State>((set, get) => ({
     }
     if (!state.conversations.some((c) => c.id === payload.conversationId))
       return;
-    await appendCodexTaskMessages(payload.conversationId);
+    await appendConversationMessages(payload.conversationId);
   },
   receive: (e) => {
     const a = get().active;

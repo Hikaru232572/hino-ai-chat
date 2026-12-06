@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { bridge, desktop } from "../bridge";
-import { planOperationAvailability } from "../model-capabilities";
+import { currentCapabilitySnapshot, operationLabel } from "../model-capabilities";
 import { useChat } from "../state/chat";
 import type {
   AgentModel,
@@ -409,27 +409,11 @@ const statusLabels: Record<OperationCapability["status"], string> = {
 const routeLabels: Record<OperationCapability["route"], string> = {
   agent: "Agent 对话",
   media: "媒体操作",
+  native: "原生操作",
+  speech: "语音操作",
   none: "无路线",
 };
 
-const operationLabels: Record<string, string> = {
-  "chat.generate": "Agent 对话",
-  "image.generate": "图片生成",
-  "image.edit": "图片编辑",
-  "video.generate": "视频生成",
-  "video.understand": "视频理解",
-  "speech.synthesize": "语音合成",
-  "speech.transcribe": "语音转写",
-  "realtime.session": "实时会话",
-  "file.understand": "文件理解",
-  "search.native": "原生搜索",
-  "tool.call": "工具调用",
-};
-
-/**
- * Host-gated snapshot when the entry is already saved; otherwise the pure
- * front-end projection (declaration only, never treated as verified).
- */
 function CapabilityPanel({
   model,
   status,
@@ -443,67 +427,24 @@ function CapabilityPanel({
   useEffect(() => {
     setSnapshot(null);
     setError("");
-    if (!desktop || !model) return;
+    if (!desktop || !model || !status) return;
     let cancelled = false;
-    bridge
-      .listAgentModels()
-      .then((list) => {
-        const entry = list.find(
-          (m) =>
-            m.provider === "magpie" &&
-            m.baseUrl === status?.url &&
-            m.modelId === model.id,
-        );
-        if (!entry) {
-          // Not saved yet: show the declared projection from the catalog.
-          if (!cancelled) {
-            setSnapshot(
-              planOperationAvailability(model, {
-                modelId: model.id,
-                kind: model.kind,
-                isChat: model.isChat,
-                supportedEndpointTypes: model.supportedEndpointTypes,
-                mediaError: status?.mediaError ?? null,
-              }),
-            );
-          }
-          return;
-        }
-        return bridge.getModelCapabilities(entry.id).then((next) => {
-          if (!cancelled) setSnapshot(next);
-        });
-      })
-      .catch((e) => {
-        if (!cancelled) {
-          setError(String(e));
-          if (model) {
-            setSnapshot(
-              planOperationAvailability(model, {
-                modelId: model.id,
-                kind: model.kind,
-                isChat: model.isChat,
-                supportedEndpointTypes: model.supportedEndpointTypes,
-                mediaError: status?.mediaError ?? null,
-              }),
-            );
-          }
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [model?.id, status?.url, status?.mediaError]);
+    bridge.getMagpieModelCapabilities(model.id, status.connectionRevision)
+      .then((next) => { if (!cancelled) setSnapshot(next); })
+      .catch((e) => { if (!cancelled) setError(String(e)); });
+    return () => { cancelled = true; };
+  }, [model, status]);
 
   if (!model) return null;
-  const operations = snapshot?.operations ?? [];
+  const current = currentCapabilitySnapshot(snapshot, model.id, status?.connectionRevision);
+  const operations = current?.operations ?? [];
   const available = operations.filter((op) => op.available);
   return (
     <div className="magpie-capabilities">
       <div className="magpie-catalog-heading">
         <strong>有效操作</strong>
         <span>
-          {snapshot
+          {current
             ? `${available.length}/${operations.length} 可用`
             : "加载中…"}
         </span>
@@ -513,9 +454,9 @@ function CapabilityPanel({
           {error}
         </p>
       )}
-      {snapshot?.mediaError && (
+      {current?.mediaError && (
         <p className="form-note" role="status">
-          {snapshot.mediaError}
+          {current.mediaError}
         </p>
       )}
       {operations.length === 0 ? (
@@ -523,9 +464,7 @@ function CapabilityPanel({
       ) : (
         <ul className="magpie-operation-list">
           {operations.map((op) => {
-            const label =
-              operationLabels[op.operationId] ??
-              op.operationId.replace("endpoint.", "端点 ");
+            const label = operationLabel(op.operationId);
             return (
               <li key={op.operationId}>
                 <span className="magpie-operation-label">{label}</span>

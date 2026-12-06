@@ -53,6 +53,7 @@ export interface AgentModel {
   name: string;
   provider: AgentProvider | "magpie";
   baseUrl: string;
+  agentCompatible: boolean;
   modelId: string;
   hasKey: boolean;
   verified: boolean;
@@ -91,8 +92,9 @@ export interface MagpieStatus {
   error: string | null;
   models: MagpieModel[];
   refreshedAt: string | null;
+  connectionRevision: number;
   /** Present when the gateway answered chat but media discovery is unavailable. */
-  mediaError: string | null;
+  mediaError?: string | null;
 }
 export type OperationState =
   | "verified"
@@ -100,7 +102,7 @@ export type OperationState =
   | "unavailable"
   | "unknown"
   | "restricted";
-export type OperationRoute = "agent" | "media" | "none";
+export type OperationRoute = "agent" | "media" | "native" | "speech" | "none";
 export type OperationOrigin = "model" | "provider" | "local" | "external";
 export interface OperationCapability {
   operationId: string;
@@ -128,6 +130,11 @@ export type MediaJobStatus =
   | "ready"
   | "downloading"
   | "committed"
+  | "submissionUnknown"
+  | "stoppedLocally"
+  | "cancelledUpstream"
+  | "expired"
+  | "revoked"
   | "failed"
   | "cancelled";
 export interface MediaJob {
@@ -157,9 +164,68 @@ export const mediaJobLabels: Record<MediaJobStatus, string> = {
   ready: "已完成",
   downloading: "下载中",
   committed: "已保存",
+  submissionUnknown: "受理情况未知",
+  stoppedLocally: "已停止本地等待",
+  cancelledUpstream: "供应商已取消",
+  expired: "已过期",
+  revoked: "素材授权已撤回",
   failed: "失败",
   cancelled: "已取消",
 };
+export interface OperationPlan {
+  planId: string;
+  operationId: string;
+  modelId: string;
+  recipient: string;
+  prompt: string;
+  approvedAssets: { assetId: string; name: string }[];
+  expiresAtMillis: number;
+}
+export interface MediaRouteOption {
+  modelRef: string;
+  modelName: string;
+  operationId: string;
+}
+export interface InteractiveRoute extends MediaRouteOption {
+  search: boolean;
+  structured: boolean;
+  imageOutput: boolean;
+  reasoning: boolean;
+  continuation: boolean;
+  inlineMimes: string[];
+}
+export interface RealtimeRoute {
+  modelRef: string;
+  modelName: string;
+}
+export type RealtimeEvent =
+  | { kind: "ready" | "closed" }
+  | { kind: "audio"; bytes: number[] }
+  | { kind: "transcript"; role: "user" | "assistant"; delta: string }
+  | { kind: "error"; message: string };
+export interface InteractiveOperation {
+  conversationId: string;
+  modelRef: string;
+  operationId: string;
+  prompt: string;
+  assetIds: string[];
+  search: boolean;
+  schema: unknown;
+  imageOutput: boolean;
+  reasoning: string | null;
+  continueNative: boolean;
+  language: string | null;
+  voice: string | null;
+}
+export type MessagePart =
+  | { kind: "text"; text: string }
+  | { kind: "image" | "audio"; assetId: string; mediaType: string; byteSize: number };
+export interface NativeMessageMetadata {
+  searchQueries: string[];
+  sources: { url: string; title?: string | null }[];
+  usage?: { inputTokens: number; outputTokens: number } | null;
+  structured?: "valid" | "invalidSchema" | "partial" | "malformedJson" | "schemaMismatch" | "textInstead" | null;
+}
 export interface AgentModelInput {
   id?: string;
   name: string;
@@ -256,6 +322,8 @@ export interface AttachmentSubmission {
   retryTurnId?: string;
 }
 export interface Message {
+  parts?: MessagePart[];
+  nativeMetadata?: NativeMessageMetadata | null;
   id: string;
   conversationId: string;
   turnId: string;
@@ -306,6 +374,7 @@ export interface AskQuestion {
 }
 export type ToolPermissionAction =
   | { kind: "delegate_codex"; task: string; project_path: string }
+  | { kind: "media_task"; plan: OperationPlan }
   | { kind: "create_reminder"; message: string; at: string }
   | { kind: "cancel_reminder"; id: string }
   | {

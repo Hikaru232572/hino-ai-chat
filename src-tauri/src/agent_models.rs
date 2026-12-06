@@ -99,6 +99,24 @@ fn model_id(value: &str) -> Result<String, String> {
 }
 
 impl crate::db::Db {
+    pub(crate) fn agent_operation_binding(&self, id: &str) -> Result<String, String> {
+        use sha2::{Digest, Sha256};
+        self.conn.query_row(
+            "SELECT provider,base_url,model_id,key_blob FROM agent_models WHERE id=?",
+            [id],
+            |row| {
+                let mut digest = Sha256::new();
+                for at in 0..3 {
+                    let value = row.get::<_, String>(at)?;
+                    digest.update(value.len().to_le_bytes());
+                    digest.update(value.as_bytes());
+                }
+                digest.update(row.get::<_, Vec<u8>>(3)?);
+                Ok(format!("{:x}", digest.finalize()))
+            },
+        ).map_err(model_error)
+    }
+
     pub fn agent_models(&self) -> Result<Vec<AgentModelEntry>, String> {
         let active = self.setting("agent_model_id")?;
         let mut stmt = self
@@ -110,12 +128,15 @@ impl crate::db::Db {
         let rows = stmt
             .query_map([], |r| {
                 let id: String = r.get(0)?;
+                let base_url: String = r.get(3)?;
+                let agent_compatible = !crate::native::is_native_url(&base_url);
                 Ok(AgentModelEntry {
-                    active: active.as_deref() == Some(id.as_str()),
+                    active: agent_compatible && active.as_deref() == Some(id.as_str()),
                     id,
                     name: r.get(1)?,
                     provider: r.get(2)?,
-                    base_url: r.get(3)?,
+                    base_url,
+                    agent_compatible,
                     model_id: r.get(4)?,
                     has_key: r.get(5)?,
                     verified: r.get(6)?,
@@ -190,7 +211,10 @@ impl crate::db::Db {
         }
         // The first configured model becomes active so chat can start without a
         // second manual step; later models still require an explicit choice.
-        if tx
+        if crate::native::is_native_url(&base) {
+            tx.execute("DELETE FROM settings WHERE key='agent_model_id' AND value=?", [&id])
+                .map_err(model_error)?;
+        } else if tx
             .query_row(
                 "SELECT value FROM settings WHERE key='agent_model_id'",
                 [],
@@ -237,13 +261,16 @@ impl crate::db::Db {
     }
 
     pub fn activate_agent_model(&self, id: &str) -> Result<(), String> {
-        let provider: String = self.conn
-            .query_row("SELECT provider FROM agent_models WHERE id=?", [id], |r| r.get(0))
+        let (provider, base_url): (String, String) = self.conn
+            .query_row("SELECT provider,base_url FROM agent_models WHERE id=?", [id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()
             .map_err(model_error)?
             .ok_or("模型不存在，请刷新。")?;
         if provider == "magpie" {
             return Err("请从当前 Magpie 目录选择此模型。".into());
+        }
+        if crate::native::is_native_url(&base_url) {
+            return Err("此连接仅用于原生操作。".into());
         }
         self.set_setting("agent_model_id", id)
     }
@@ -252,7 +279,11 @@ impl crate::db::Db {
         let id = self
             .setting("agent_model_id")?
             .ok_or("尚未设置全局 Agent 模型，请到设置中配置并设为当前模型。")?;
-        self.agent_model_config(&id)
+        let model = self.agent_model_config(&id)?;
+        if crate::native::is_native_url(&model.base_url) {
+            return Err("请为 Agent 对话另选兼容连接。".into());
+        }
+        Ok(model)
     }
 
     /// Provider model id only; budgeting must not unseal the API key.

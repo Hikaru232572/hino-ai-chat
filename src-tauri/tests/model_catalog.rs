@@ -9,7 +9,7 @@ use axum::{
     Json, Router,
 };
 use hino_chat_core::{chat::AppState, db::Db};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc, Mutex,
@@ -45,7 +45,6 @@ fn router(gateway: Arc<Gateway>) -> Router {
                         .query()
                         .and_then(|q| q.split('&').find_map(|p| p.strip_prefix("kind=")))
                         .unwrap_or("");
-                    struct Counter;
                     let mut queries = gateway.catalog_queries.lock().unwrap();
                     let entry = queries
                         .iter_mut()
@@ -125,6 +124,10 @@ async fn catalog_exposes_media_models_without_leaking_them_into_chat() {
 
     let status = state.refresh_magpie().await.unwrap();
     assert_eq!(status.state, hino_chat_core::magpie::ConnectionState::Connected);
+    let ipc = serde_json::to_value(&status).unwrap();
+    assert_eq!(ipc["models"][0]["isChat"], true);
+    assert_eq!(ipc["models"][1]["isChat"], false);
+    assert_eq!(ipc["models"][2]["isChat"], false);
     let all = status.models;
     assert_eq!(all.len(), 3, "expected chat+image+video, got {:?}", all.iter().map(|m| (&m.id, m.kind.as_deref())).collect::<Vec<_>>());
     let chat_ids = all.iter().filter(|m| m.is_chat()).map(|m| m.id.as_str()).collect::<Vec<_>>();

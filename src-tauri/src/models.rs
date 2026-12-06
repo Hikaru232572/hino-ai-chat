@@ -40,6 +40,7 @@ pub struct AgentModelEntry {
     pub name: String,
     pub provider: String,
     pub base_url: String,
+    pub agent_compatible: bool,
     pub model_id: String,
     pub has_key: bool,
     pub verified: bool,
@@ -113,6 +114,80 @@ pub struct Message {
     pub error: Option<String>,
     #[serde(default)]
     pub attachments: Vec<Attachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parts: Option<Vec<MessagePart>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_metadata: Option<NativeMessageMetadata>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum MessagePart {
+    Text { text: String },
+    Image { asset_id: String, media_type: String, byte_size: u64 },
+    Audio { asset_id: String, media_type: String, byte_size: u64 },
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeMessageMetadata {
+    pub search_queries: Vec<String>,
+    pub sources: Vec<NativeSource>,
+    pub usage: Option<NativeUsage>,
+    pub structured: Option<NativeStructuredStatus>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeSource {
+    pub url: String,
+    pub title: Option<String>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeUsage {
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum NativeStructuredStatus {
+    Valid,
+    InvalidSchema,
+    Partial,
+    MalformedJson,
+    SchemaMismatch,
+    TextInstead,
+}
+
+pub enum NativeOutputPart {
+    Text(String),
+    Image { media_type: String, bytes: Vec<u8> },
+    Audio { media_type: String, bytes: Vec<u8> },
+}
+
+#[derive(Clone, Copy, Default)]
+pub enum NativeTurnStatus {
+    #[default]
+    Complete,
+    Stopped,
+    Truncated,
+}
+
+#[derive(Default)]
+pub struct NativeOutput {
+    pub parts: Vec<NativeOutputPart>,
+    pub metadata: NativeMessageMetadata,
+    pub status: NativeTurnStatus,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeMessageAsset {
+    pub media_type: String,
+    pub bytes: Vec<u8>,
 }
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct WireMessage {

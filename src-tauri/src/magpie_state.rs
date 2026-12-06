@@ -31,12 +31,31 @@ pub struct MagpieStatus {
     pub url: Option<String>,
     pub version: Option<String>,
     pub error: Option<String>,
+    #[serde(serialize_with = "serialize_catalog_models")]
     pub models: Vec<MagpieModel>,
     pub refreshed_at: Option<String>,
+    pub connection_revision: i64,
     /// Set when the gateway answered chat categories but media discovery is
     /// unavailable. The chat selector keeps working normally.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media_error: Option<String>,
+}
+
+fn serialize_catalog_models<S>(models: &[MagpieModel], serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct CatalogModel<'a> {
+        #[serde(flatten)]
+        model: &'a MagpieModel,
+        is_chat: bool,
+    }
+    serializer.collect_seq(models.iter().map(|model| CatalogModel {
+        model,
+        is_chat: model.is_chat(),
+    }))
 }
 
 pub struct MagpieConfig {
@@ -222,6 +241,7 @@ impl Db {
             error: live.and_then(|r| r.error.clone()),
             models: catalog.models,
             refreshed_at: catalog.refreshed_at,
+            connection_revision: config.revision,
             manual_url: config.manual_url,
             media_error: live.and_then(|r| r.media_error.clone()),
         })

@@ -172,7 +172,10 @@ impl<'a> MemoryStore<'a> {
             .collect()
     }
     pub fn read_view(&self, scope: &BotScope, request: &ReadRequest) -> Result<MemoryView> {
-        let tx = self.conn.unchecked_transaction()?;
+        // Session validation already holds a transaction when pinning the
+        // context revision. In that case read from the caller's snapshot.
+        let tx = self.conn.is_autocommit()
+            .then(|| self.conn.unchecked_transaction()).transpose()?;
         let versions = self.versions(scope)?;
         if request.limit == 0
             || request.limit > 100
@@ -226,7 +229,9 @@ impl<'a> MemoryStore<'a> {
                 Err(error) => return Err(error),
             }
         }
-        tx.commit()?;
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
         Ok(MemoryView {
             versions,
             memories,

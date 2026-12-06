@@ -9,6 +9,12 @@ import type {
   CapabilitySnapshot,
   ChatEvent,
   MediaJob,
+  MediaRouteOption,
+  OperationPlan,
+  InteractiveOperation,
+  InteractiveRoute,
+  RealtimeEvent,
+  RealtimeRoute,
   Conversation,
   Message,
   Provider,
@@ -219,6 +225,29 @@ export const bridge = {
   testMagpieModel: (modelId: string) => invoke<string>("test_magpie_model", { modelId }),
   getModelCapabilities: (modelId: string) =>
     invoke<CapabilitySnapshot>("get_model_capabilities", { modelId }),
+  getMagpieModelCapabilities: (modelId: string, connectionRevision: number) =>
+    invoke<CapabilitySnapshot>("get_magpie_model_capabilities", { modelId, connectionRevision }),
+  mediaRouteOptions: () => invoke<MediaRouteOption[]>("media_route_options"),
+  planMediaOperation: (conversationId: string, modelRef: string, operationId: string, prompt: string, assetIds: string[]) =>
+    invoke<OperationPlan>("plan_media_operation", { conversationId, modelRef, operationId, prompt, assetIds }),
+  submitMediaOperation: (conversationId: string, planId: string) =>
+    invoke<MediaJob>("submit_media_operation", { conversationId, planId }),
+  stopMediaOperation: (conversationId: string, jobId: string) =>
+    invoke<MediaJob>("stop_media_operation", { conversationId, jobId }),
+  interactiveModelRoutes: () => invoke<InteractiveRoute[]>("interactive_model_routes"),
+  runInteractiveOperation: (operation: InteractiveOperation) =>
+    invoke<string>("run_interactive_model_operation", { operation }),
+  getNativeOutput: (conversationId: string, messageId: string, assetId: string) =>
+    invoke<{ mediaType: string; bytes: number[] }>("get_native_output", { conversationId, messageId, assetId }),
+  realtimeModelRoutes: () => invoke<RealtimeRoute[]>("realtime_model_routes"),
+  startRealtime: (conversationId: string, modelRef: string, onEvent: (event: RealtimeEvent) => void) => {
+    const events = new Channel<RealtimeEvent>();
+    events.onmessage = onEvent;
+    return invoke<string>("start_realtime", { conversationId, modelRef, events });
+  },
+  sendRealtime: (sessionId: string, frame: number[]) =>
+    invoke<void>("send_realtime", { sessionId, frame }),
+  stopRealtime: (sessionId: string) => invoke<void>("stop_realtime", { sessionId }),
   listMediaJobs: (conversationId: string) =>
     invoke<MediaJob[]>("list_media_jobs", { conversationId }),
   openMediaOutput: (conversationId: string, jobId: string) =>

@@ -136,6 +136,7 @@ pub struct ContextInput {
     pub model: String,
     pub config: String,
     pub versions: ExpectedVersions,
+    pub history_revision: i64,
     pub profile: ModelProfile,
     pub persona: Option<WireMessage>,
     pub current: String,
@@ -208,6 +209,7 @@ pub struct PreparedContext {
     pub(crate) model: String,
     pub(crate) config: String,
     pub(crate) versions: ExpectedVersions,
+    history_revision: i64,
     pub(crate) sources: Vec<Material>,
     pub(crate) profile: ModelProfile,
     pub(crate) wire: Vec<WireMessage>,
@@ -226,6 +228,15 @@ impl PreparedContext {
     }
     pub(crate) fn submitted_assistant_id(&self) -> Option<&str> {
         self.submitted_assistant.get().map(String::as_str)
+    }
+    pub(crate) fn expected_history_revision(&self) -> i64 {
+        // A retry projects the history without the replaced turn before the
+        // submission transaction modifies it. That transaction advances the
+        // revision exactly once before registering its assistant message.
+        self.history_revision + i64::from(
+            self.attachment_submission.retry_user_id.is_some()
+                && self.submitted_assistant_id().is_some(),
+        )
     }
     pub fn messages(&self) -> &[WireMessage] {
         &self.wire
@@ -312,6 +323,7 @@ impl ContextAssembler {
             model,
             config,
             versions,
+            history_revision,
             profile,
             mut persona,
             current,
@@ -525,6 +537,7 @@ impl ContextAssembler {
             model,
             config,
             versions,
+            history_revision,
             sources,
             profile,
             wire,

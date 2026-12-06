@@ -30,6 +30,9 @@ pub struct AppState {
     pub db: Arc<Mutex<Result<Db, String>>>,
     pub(crate) operation_plans: Mutex<std::collections::HashMap<String, crate::model_operations::PlanRecord>>,
     pub(crate) media_jobs: crate::media_jobs::MediaJobs,
+    pub(crate) media_shutdown: CancellationToken,
+    pub(crate) realtime: crate::realtime_operations::LiveRealtime,
+    pub(crate) native_continuations: crate::interactive_operations::NativeContinuations,
     pub(crate) embedding: crate::memory::embedding::Runtime,
     pub(crate) magpie: crate::magpie_state::MagpieState,
     #[cfg(not(feature = "legacy-memory"))]
@@ -89,6 +92,9 @@ impl AppState {
             db: Arc::new(Mutex::new(database)),
             operation_plans: Mutex::new(std::collections::HashMap::new()),
             media_jobs: crate::media_jobs::MediaJobs::default(),
+            media_shutdown: CancellationToken::new(),
+            realtime: Default::default(),
+            native_continuations: Default::default(),
             embedding: if LEGACY_MEMORY_ENABLED {
                 crate::memory::embedding::Runtime::configured()
             } else {

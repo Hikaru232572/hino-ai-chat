@@ -11,7 +11,7 @@ pub(crate) async fn choose_attachment_files(app: AppHandle) -> Result<Vec<String
     let mut dialog = app.dialog().file().add_filter(
         "聊天附件",
         &[
-            "png", "jpg", "jpeg", "webp", "pdf", "md", "markdown", "txt", "csv", "docx", "xlsx",
+            "png", "jpg", "jpeg", "webp", "wav", "mp3", "mp4", "pdf", "md", "markdown", "txt", "csv", "docx", "xlsx",
         ],
     );
     if let Some(window) = app.get_webview_window("main") {

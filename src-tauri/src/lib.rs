@@ -18,6 +18,8 @@ pub mod memory_mcp;
 pub mod native;
 mod tool_permission;
 mod weather;
+mod interactive_operations;
+mod realtime_operations;
 mod codex_store;
 mod codex_jobs;
 pub mod reminders;
@@ -26,6 +28,7 @@ mod commands;
 pub mod context;
 pub mod db;
 pub mod dispatch;
+pub mod external_mcp;
 pub mod memory;
 mod migrations;
 pub mod models;
@@ -109,6 +112,21 @@ pub fn run() {
                 chat_state
             };
             app.manage(chat_state);
+            {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let state = handle.state::<chat::AppState>();
+                    if let Err(error) = state.recover_media_jobs() {
+                        eprintln!("媒体任务恢复失败：{error}");
+                        return;
+                    }
+                    if state.media_operations_enabled() {
+                        if let Err(error) = state.run_media_jobs(&state.media_shutdown).await {
+                            eprintln!("媒体任务轮询停止：{error}");
+                        }
+                    }
+                });
+            }
             #[cfg(not(feature = "legacy-memory"))]
             {
                 let handle = app.handle().clone();
@@ -271,6 +289,7 @@ pub fn run() {
             commands::save_budget_defaults,
             commands::refresh_model_metadata,
             commands::get_model_capabilities,
+            commands::get_magpie_model_capabilities,
             #[cfg(feature = "legacy-memory")]
             memory::control_commands::interpret_memory_control,
             #[cfg(feature = "legacy-memory")]
@@ -316,9 +335,19 @@ pub fn run() {
             commands::cancel_chat_privacy,
             commands::chat_model_profile,
             commands::save_chat_model_profile,
-            commands::get_model_capabilities,
+            commands::media_route_options,
+            commands::plan_media_operation,
+            commands::submit_media_operation,
+            commands::stop_media_operation,
             commands::list_media_jobs,
             commands::open_media_output,
+            interactive_operations::interactive_model_routes,
+            interactive_operations::run_interactive_model_operation,
+            interactive_operations::get_native_output,
+            realtime_operations::realtime_model_routes,
+            realtime_operations::start_realtime,
+            realtime_operations::send_realtime,
+            realtime_operations::stop_realtime,
             commands::save_bot,
             commands::read_bot_avatar,
             commands::bot_conversation_count,
@@ -355,6 +384,7 @@ pub fn run() {
         .expect("hino AI Chat could not start");
     app.run(|app_handle, event| {
         if let tauri::RunEvent::Exit = event {
+            app_handle.state::<chat::AppState>().media_shutdown.cancel();
             #[cfg(not(feature = "legacy-memory"))]
             if let Ok(host) = app_handle.state::<baishou_host::commands::ManagedHost>().inner() {
                 let result = tauri::async_runtime::block_on(async {

@@ -1,30 +1,31 @@
-//! Host-owned Magpie media jobs: durable submission, polling, download and
-//! recovery.
-//!
-//! A job row is written BEFORE the first outbound request, so an interrupted
-//! submission can never be silently retried (which would double-charge).
-//! Accepted jobs carry the remote task id; after a restart they resume
-//! polling exactly that task and never re-POST. Downloads are managed by the
-//! host: redirects are refused and content lands in the local media store.
+//! Durable media actions. A unique local plan claim precedes the first POST.
+//! Only a persisted remote task ID and its original authorization can be polled.
 use crate::{
     chat::AppState,
-    model_operations::{OperationApproval, OperationPlan, PlanRecord},
-    models::id,
+    db::Db,
+    media_gateway::{ImageResponse, MediaEndpoint, MediaOutput, VideoProgress},
+    model_operations::{MediaBinding, OperationApproval},
+    models::{id, now},
 };
-use serde::{Deserialize, Serialize};
+use futures_util::{stream, StreamExt};
+use serde::Serialize;
 use std::{
+    collections::HashMap,
+    future::{poll_fn, Future},
+    io::Write,
+    path::PathBuf,
     sync::Mutex,
-    time::{Duration, Instant},
+    task::Poll,
+    time::Duration,
 };
+use tokio_util::sync::CancellationToken;
 
 pub const IMAGE_GENERATION: &str = "image.generate";
 pub const IMAGE_EDIT: &str = "image.edit";
 pub const VIDEO_GENERATE: &str = "video.generate";
-
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum MediaJobStatus {
     Prepared,
@@ -37,10 +38,15 @@ pub enum MediaJobStatus {
     Committed,
     Failed,
     Cancelled,
+    SubmissionUnknown,
+    StoppedLocally,
+    CancelledUpstream,
+    Expired,
+    Revoked,
 }
 
 impl MediaJobStatus {
-    pub fn as_str(&self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Prepared => "prepared",
             Self::Submitting => "submitting",
@@ -52,18 +58,43 @@ impl MediaJobStatus {
             Self::Committed => "committed",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
+            Self::SubmissionUnknown => "submission_unknown",
+            Self::StoppedLocally => "stopped_locally",
+            Self::CancelledUpstream => "cancelled_upstream",
+            Self::Expired => "expired",
+            Self::Revoked => "revoked",
         }
     }
 
-    pub fn recoverable(&self) -> bool {
+    pub(crate) fn from_db(value: &str) -> Self {
+        match value {
+            "prepared" => Self::Prepared,
+            "submitting" => Self::Submitting,
+            "accepted" => Self::Accepted,
+            "queued" => Self::Queued,
+            "running" => Self::Running,
+            "ready" => Self::Ready,
+            "downloading" => Self::Downloading,
+            "committed" => Self::Committed,
+            "cancelled" => Self::Cancelled,
+            "submission_unknown" => Self::SubmissionUnknown,
+            "stopped_locally" => Self::StoppedLocally,
+            "cancelled_upstream" => Self::CancelledUpstream,
+            "expired" => Self::Expired,
+            "revoked" => Self::Revoked,
+            _ => Self::Failed,
+        }
+    }
+
+    fn recoverable(self) -> bool {
         matches!(
             self,
-            Self::Accepted | Self::Queued | Self::Running | Self::Downloading
+            Self::Accepted | Self::Queued | Self::Running | Self::Ready | Self::Downloading
         )
     }
 
-    pub fn terminal(&self) -> bool {
-        matches!(self, Self::Committed | Self::Failed | Self::Cancelled)
+    pub fn terminal(self) -> bool {
+        !matches!(self, Self::Prepared | Self::Submitting) && !self.recoverable()
     }
 }
 
@@ -88,397 +119,566 @@ pub struct MediaJob {
     pub approved_at_millis: i64,
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct MediaJobRequest {
     pub plan_id: String,
     pub approval: OperationApproval,
 }
 
-pub(crate) struct MediaJobs {
-    /// Jobs currently being polled/downloaded in the background, with the
-    /// timestamp of their last activity (for idle reaping).
-    pub(crate) active: Mutex<std::collections::HashMap<String, Instant>>,
+pub(crate) struct StoredMediaJob {
+    pub(crate) job: MediaJob,
+    pub(crate) binding: Option<MediaBinding>,
 }
 
-impl Default for MediaJobs {
-    fn default() -> Self {
-        Self {
-            active: Mutex::new(std::collections::HashMap::new()),
+#[derive(Default)]
+pub(crate) struct MediaJobs {
+    active: Mutex<HashMap<String, CancellationToken>>,
+}
+
+struct ActiveMediaIo<'a> {
+    state: &'a MediaJobs,
+    job_id: String,
+    cancel: CancellationToken,
+}
+
+impl MediaJobs {
+    fn try_start(&self, job_id: &str) -> Result<Option<ActiveMediaIo<'_>>, String> {
+        use std::collections::hash_map::Entry;
+        let mut active = self.active.lock().map_err(|_| "媒体任务状态不可用。")?;
+        match active.entry(job_id.to_string()) {
+            Entry::Occupied(_) => Ok(None),
+            Entry::Vacant(entry) => {
+                let cancel = CancellationToken::new();
+                entry.insert(cancel.clone());
+                Ok(Some(ActiveMediaIo {
+                    state: self,
+                    job_id: job_id.to_string(),
+                    cancel,
+                }))
+            }
         }
     }
+
+    fn stop(&self, job_id: &str) -> Result<(), String> {
+        let active = self.active.lock().map_err(|_| "媒体任务状态不可用。")?;
+        if let Some(cancel) = active.get(job_id) {
+            cancel.cancel();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ActiveMediaIo<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.state.active.lock() {
+            active.remove(&self.job_id);
+        }
+    }
+}
+
+struct GuardFailure {
+    message: String,
+    entered_transport: bool,
 }
 
 impl AppState {
-    fn create_media_job(
-        &self,
-        plan: &OperationPlan,
-        bot_id: &str,
-        conversation_id: &str,
-        message_id: Option<String>,
-        model_ref: &str,
-        asset_paths: Vec<String>,
-        payload_hash: &str,
-        approved_at_millis: i64,
-    ) -> Result<MediaJob, String> {
-        let now = crate::models::now();
-        let job = MediaJob {
-            id: id(),
-            bot_id: bot_id.into(),
-            conversation_id: conversation_id.into(),
-            message_id,
-            operation_id: plan.operation_id.clone(),
-            plan_id: plan.plan_id.clone(),
-            model_ref: model_ref.into(),
-            status: MediaJobStatus::Prepared,
-            remote_task_id: None,
-            asset_paths,
-            output_path: None,
-            retry_count: 0,
-            error: None,
-            created_at: now.clone(),
-            updated_at: now,
-            approved_at_millis,
-        };
-        self.with_db(|db| db.insert_media_job(&job, payload_hash))?;
-        Ok(job)
+    pub async fn submit_media_job(&self, request: MediaJobRequest) -> Result<MediaJob, String> {
+        self.submit_media_job_cancellable(request, &CancellationToken::new())
+            .await
     }
 
-    /// Submit a frozen plan as a durable media job. This is the single host
-    /// entry point that may leave the machine; everything before it is pure.
-    pub async fn submit_media_job(
+    pub async fn submit_media_job_cancellable(
         &self,
         request: MediaJobRequest,
+        external_cancel: &CancellationToken,
     ) -> Result<MediaJob, String> {
-        let record = self
-            .operation_plans
-            .lock()
-            .map_err(|_| "操作计划状态不可用。")?
-            .get(&request.plan_id)
-            .cloned()
-            .ok_or("操作计划不存在或已被清除。")?;
-        // Re-validate authorization and assets (a withdrawal can still stop
-        // the job before the first request).
-        self.gate_public(&record, &request.approval)?;
-        let bot_id = self
-            .with_db(|db| db.conversation_bot(&record.conversation_id))?;
-        let asset_paths: Vec<String> = record
-            .plan
-            .approved_assets
-            .iter()
-            .map(|a| a.asset_id.clone())
-            .collect();
-        // The payload hash covers operation + model + approved asset ids; a
-        // duplicate submission with identical inputs must not POST twice.
-        let payload_hash = crate::memory::content_digest(&format!(
-            "{}::{}::{}",
-            record.plan.operation_id,
-            record.model_id,
-            asset_paths.join(",")
-        ));
-        // An identical job that already exists (same conversation+model+hash)
-        // returns the existing one instead of POSTing again.
-        if let Some(existing) = self
-            .with_db(|db| db.find_media_job_by_hash(&record.conversation_id, &payload_hash))?
-        {
-            return Ok(existing);
-        }
-        let job = self.create_media_job(
-            &record.plan,
-            &bot_id,
-            &record.conversation_id,
-            None,
-            &record.model_id,
-            asset_paths,
-            &payload_hash,
-            request.approval.confirmed_at_millis,
-        )?;
-        self.set_media_job_status(&job.id, MediaJobStatus::Submitting, None, None, None)?;
-        match self.execute_media_roundtrip(&record, &job, &request.approval).await {
-            Ok(output) => {
-                self.with_db(|db| db.commit_media_job(&job.id, MediaJobStatus::Committed, &output))?;
-                self.media_jobs.active.lock().unwrap().remove(&job.id);
-                self.get_media_job(&job.id)
+        let record = self.approved_media_plan(&request.plan_id, &request.approval)?;
+        let plan = &record.plan;
+        let binding = &record.binding;
+        let conversation = record.conversation_id();
+        let job_id = id();
+        let io = self
+            .media_jobs
+            .try_start(&job_id)?
+            .ok_or("媒体任务已在提交。")?;
+        let claimed = self.with_media_db(|db| {
+            if let Some(existing) = db.media_job_for_plan(&plan.plan_id)? {
+                return Ok((existing, None));
             }
-            Err(error) => {
-                self.with_db(|db| {
-                    db.update_media_job_status(
-                        &job.id,
-                        MediaJobStatus::Failed,
-                        None,
-                        None,
-                        Some(&error),
-                    )
-                })?;
-                self.media_jobs.active.lock().unwrap().remove(&job.id);
-                Err(error)
+            if external_cancel.is_cancelled() {
+                return Err("媒体提交已取消。".into());
             }
-        }
-    }
-
-    /// The host-owned media round-trip: resolve the gateway, submit the
-    /// operation, and (for async video) store the remote task id before
-    /// returning. Downloads land in the local media store.
-    async fn execute_media_roundtrip(
-        &self,
-        record: &crate::model_operations::PlanRecord,
-        job: &MediaJob,
-        _approval: &OperationApproval,
-    ) -> Result<String, String> {
-        use crate::media_gateway::MediaEndpoint;
-        let status = self.magpie_status()?;
-        let url = status
-            .url
-            .clone()
-            .ok_or("Magpie 未返回网关地址，请先测试连接。")?;
-        // Re-check at send time: a gateway switch freezes running tasks to the
-        // original recipient.
-        let revision = self.with_db(|db| db.magpie_config())?.revision;
-        if revision != record.connection_revision {
-            return Err("Magpie 连接设置已变化，请重新发起操作。".into());
-        }
-        let config = self.with_db(|db| db.magpie_config())?;
-        let key = config.agent_key(&url)?;
-        let endpoint = MediaEndpoint {
-            base_url: url.trim_end_matches('/').to_string(),
-            key,
+            let config = binding.authorize(db, conversation, &plan.operation_id, &plan.model_id)?;
+            let input = binding.load_input(db, conversation)?;
+            let endpoint =
+                MediaEndpoint::new(&binding.recipient, config.agent_key(&binding.recipient)?)?;
+            let stamp = now();
+            let job = MediaJob {
+                id: job_id,
+                bot_id: db.conversation_bot(conversation)?,
+                conversation_id: conversation.to_string(),
+                message_id: None,
+                operation_id: plan.operation_id.clone(),
+                plan_id: plan.plan_id.clone(),
+                model_ref: plan.model_id.clone(),
+                status: MediaJobStatus::Submitting,
+                remote_task_id: None,
+                asset_paths: plan
+                    .approved_assets
+                    .iter()
+                    .map(|asset| asset.asset_id.clone())
+                    .collect(),
+                output_path: None,
+                retry_count: 0,
+                error: None,
+                created_at: stamp.clone(),
+                updated_at: stamp,
+                approved_at_millis: request.approval.confirmed_at_millis,
+            };
+            let payload = serde_json::to_string(&(plan, binding))
+                .map_err(|_| "无法记录媒体任务请求摘要。")?;
+            let (job, claimed) =
+                db.claim_media_job(&job, binding, &crate::memory::content_digest(&payload))?;
+            Ok((job, claimed.then_some((endpoint, input))))
+        })?;
+        let (job, Some((endpoint, input))) = claimed else {
+            return Ok(claimed.0);
         };
-        let model_wire = record
-            .model_id
-            .rsplit_once("::")
-            .map(|(_, wire)| wire)
-            .unwrap_or(&record.model_id)
-            .to_string();
-        let prompt = format!(
-            "Hino 媒体操作 {} 于会话 {}",
-            record.plan.operation_id, record.plan.plan_id
-        );
-        match record.plan.operation_id.as_str() {
-            crate::media_jobs::IMAGE_GENERATION | crate::media_jobs::IMAGE_EDIT => {
-                let image = endpoint
-                    .submit_image(
-                        &record.plan.operation_id,
-                        &model_wire,
-                        &prompt,
-                        None,
-                    )
-                    .await?;
-                let bytes = match (image.url, image.b64_json) {
-                    (Some(url), _) if !endpoint.refuses_cross_host(&url) => {
-                        endpoint.download(&url, crate::model_operations::OPERATION_BODY_LIMIT).await?
+        let cancel = (&io.cancel, external_cancel);
+        if job.operation_id == VIDEO_GENERATE {
+            let response = self
+                .media_io(
+                    &job,
+                    binding,
+                    cancel,
+                    endpoint.submit_video(&plan.model_id, &plan.prompt, input),
+                )
+                .await;
+            return match response {
+                Ok(Ok(task_id)) => {
+                    self.transition_media(&job, MediaJobStatus::Accepted, Some(&task_id), None)
+                }
+                Ok(Err(error)) => self.fail_submission(&job, error.unknown, &error.message),
+                Err(error) => self.fail_submission_guard(&job, error),
+            };
+        }
+
+        let response = self
+            .media_io(
+                &job,
+                binding,
+                cancel,
+                endpoint.submit_image(&plan.model_id, &plan.prompt, input),
+            )
+            .await;
+        let output = match response {
+            Ok(Ok(ImageResponse::Inline(output))) => output,
+            Ok(Ok(ImageResponse::Url(url))) => {
+                match self
+                    .media_io(&job, binding, cancel, endpoint.download(url, false))
+                    .await
+                {
+                    Ok(Ok(output)) => output,
+                    Ok(Err(error)) => {
+                        return self.transition_media(
+                            &job,
+                            MediaJobStatus::Failed,
+                            None,
+                            Some(&error),
+                        )
                     }
-                    (_, Some(b64)) => base64::Engine::decode(
-                        &base64::engine::general_purpose::STANDARD,
-                        &b64,
-                    )
-                    .map_err(|_| "媒体返回的图片数据无效。".to_string())?,
-                    _ => return Err("媒体服务没有返回可下载图片。".into()),
-                };
-                let output = self.save_media_output(&job.id, "png", &bytes)?;
-                Ok(output)
+                    Err(error) => {
+                        return self.transition_media(
+                            &job,
+                            MediaJobStatus::Revoked,
+                            None,
+                            Some(&error.message),
+                        )
+                    }
+                }
             }
-            crate::media_jobs::VIDEO_GENERATE => {
-                let task_id = endpoint.submit_video(&model_wire, &prompt).await?;
-                self.with_db(|db| {
-                    db.update_media_job_status(
-                        &job.id,
-                        MediaJobStatus::Accepted,
-                        Some(&task_id),
-                        None,
-                        None,
-                    )
-                })?;
-                Ok(format!("video-task:{task_id}"))
-            }
-            other => Err(format!("暂不支持的操作：{other}")),
+            Ok(Err(error)) => return self.fail_submission(&job, error.unknown, &error.message),
+            Err(error) => return self.fail_submission_guard(&job, error),
+        };
+        self.publish_media_output(&job, binding, cancel, output)
+    }
+
+    fn fail_submission(
+        &self,
+        job: &MediaJob,
+        unknown: bool,
+        error: &str,
+    ) -> Result<MediaJob, String> {
+        if unknown {
+            let message = format!("{error} 远端是否受理尚不明确，未重复提交。");
+            self.transition_media(job, MediaJobStatus::SubmissionUnknown, None, Some(&message))
+        } else {
+            self.transition_media(job, MediaJobStatus::Failed, None, Some(error))
         }
     }
 
-    fn save_media_output(&self, job_id: &str, ext: &str, bytes: &[u8]) -> Result<String, String> {
-        let dir = self.with_db(|db| db.media_output_dir())?;
-        let key = format!("{job_id}.{ext}");
-        std::fs::write(dir.join(&key), bytes).map_err(|_| "无法保存媒体产物。".to_string())?;
-        Ok(key)
+    fn fail_submission_guard(
+        &self,
+        job: &MediaJob,
+        error: GuardFailure,
+    ) -> Result<MediaJob, String> {
+        if error.entered_transport {
+            self.fail_submission(job, true, &error.message)
+        } else {
+            self.transition_media(job, MediaJobStatus::Revoked, None, Some(&error.message))
+        }
+    }
+
+    fn with_media_db<T>(&self, f: impl FnOnce(&Db) -> Result<T, String>) -> Result<T, String> {
+        let guard = self.db.lock().map_err(|_| "本地数据库状态不可用。")?;
+        f(guard.as_ref().map_err(Clone::clone)?)
+    }
+
+    /// Check the frozen binding and current DB state while handing the
+    /// transport future bytes. Revocation and status transitions use this
+    /// same DB mutex. A started remote submission can still be ambiguous.
+    async fn media_io<T>(
+        &self,
+        job: &MediaJob,
+        binding: &MediaBinding,
+        cancel: (&CancellationToken, &CancellationToken),
+        request: impl Future<Output = T>,
+    ) -> Result<T, GuardFailure> {
+        tokio::pin!(request);
+        let mut entered_transport = false;
+        let guarded = poll_fn(|cx| {
+            let checked = self.with_media_db(|db| {
+                if cancel.0.is_cancelled()
+                    || cancel.1.is_cancelled()
+                    || db.media_job(&job.id)?.status != job.status
+                {
+                    return Err("媒体任务已停止。".into());
+                }
+                binding.authorize(db, &job.conversation_id, &job.operation_id, &job.model_ref)?;
+                entered_transport = true;
+                Ok(request.as_mut().poll(cx))
+            });
+            match checked {
+                Ok(Poll::Ready(value)) => Poll::Ready(Ok(value)),
+                Ok(Poll::Pending) => Poll::Pending,
+                Err(error) => Poll::Ready(Err(error)),
+            }
+        });
+        // The two tokens cover the durable local stop and any SDK turn stop.
+        let result = tokio::select! {
+            biased;
+            _ = cancel.0.cancelled() => Err("媒体任务已停止。".into()),
+            _ = cancel.1.cancelled() => Err("媒体请求已取消。".into()),
+            result = guarded => result,
+        };
+        result.map_err(|message| GuardFailure {
+            message,
+            entered_transport,
+        })
+    }
+
+    fn transition_media(
+        &self,
+        job: &MediaJob,
+        status: MediaJobStatus,
+        remote_id: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<MediaJob, String> {
+        self.with_media_db(|db| {
+            db.transition_media_job(job, status, remote_id, None, error)?;
+            db.media_job(&job.id)
+        })
+    }
+
+    fn publish_media_output(
+        &self,
+        job: &MediaJob,
+        binding: &MediaBinding,
+        cancel: (&CancellationToken, &CancellationToken),
+        output: MediaOutput,
+    ) -> Result<MediaJob, String> {
+        let dir = self.with_media_db(Db::media_output_dir)?;
+        let mut temp = tempfile::Builder::new()
+            .prefix(".media-")
+            .tempfile_in(&dir)
+            .map_err(|_| "无法准备媒体产物存储。")?;
+        temp.write_all(&output.bytes)
+            .and_then(|_| temp.as_file().sync_all())
+            .map_err(|_| "无法完整保存媒体产物。")?;
+        let filename = format!("{}.{}", job.id, output.format.extension());
+        let path = dir.join(&filename);
+        self.with_media_db(|db| {
+            let current = db.media_job(&job.id)?;
+            if current.status != job.status {
+                return Ok(current);
+            }
+            if cancel.0.is_cancelled() || cancel.1.is_cancelled() {
+                db.transition_media_job(
+                    job,
+                    MediaJobStatus::StoppedLocally,
+                    None,
+                    None,
+                    Some("已停止保存媒体产物。"),
+                )?;
+                return db.media_job(&job.id);
+            }
+            if let Err(error) =
+                binding.authorize(db, &job.conversation_id, &job.operation_id, &job.model_ref)
+            {
+                db.transition_media_job(job, MediaJobStatus::Revoked, None, None, Some(&error))?;
+                return db.media_job(&job.id);
+            }
+            temp.persist(&path).map_err(|_| "无法完成媒体产物保存。")?;
+            let committed = db.transition_media_job(
+                job,
+                MediaJobStatus::Committed,
+                None,
+                Some(&filename),
+                None,
+            );
+            if !matches!(committed, Ok(true)) {
+                let _ = std::fs::remove_file(&path);
+                committed?;
+            }
+            db.media_job(&job.id)
+        })
     }
 
     pub fn get_media_job(&self, job_id: &str) -> Result<MediaJob, String> {
-        self.with_db(|db| db.media_job(job_id))
+        self.with_media_db(|db| db.media_job(job_id))
     }
 
     pub fn list_media_jobs(&self, conversation_id: &str) -> Result<Vec<MediaJob>, String> {
-        self.with_db(|db| db.media_jobs_for_conversation(conversation_id))
+        self.with_media_db(|db| {
+            db.conversation_bot(conversation_id)?;
+            let mut jobs = db.media_jobs_for_conversation(conversation_id)?;
+            for job in jobs
+                .iter_mut()
+                .filter(|job| job.status == MediaJobStatus::Committed)
+            {
+                let stored = db.stored_media_job(&job.id)?;
+                if Self::authorize_media_output(db, &stored).is_err() {
+                    job.status = MediaJobStatus::Revoked;
+                    job.output_path = None;
+                    job.error = Some("媒体产物的来源附件已不可使用。".into());
+                }
+            }
+            Ok(jobs)
+        })
     }
 
-    /// Poll an accepted async video task and download it when ready. This is
-    /// the non-blocking follow-up half of the media lifecycle: the job keeps
-    /// its remote task id (never re-submitted) and only transitions to Ready
-    /// once the supplier reports completion.
-    pub async fn poll_media_job(&self, job_id: &str) -> Result<MediaJob, String> {
-        use crate::media_gateway::MediaEndpoint;
-        let job = self.with_db(|db| db.media_job(job_id))?;
-        if job.operation_id != crate::media_jobs::VIDEO_GENERATE {
-            return Err("只有视频任务需要轮询。".into());
+    fn authorize_media_output(db: &Db, stored: &StoredMediaJob) -> Result<(), String> {
+        db.conversation_bot(&stored.job.conversation_id)?;
+        if let Some(binding) = &stored.binding {
+            binding.authorize_assets(db, &stored.job.conversation_id)?;
+        } else {
+            for asset in &stored.job.asset_paths {
+                db.attachment_for_ai(&stored.job.conversation_id, asset)?;
+            }
         }
-        if job.status == MediaJobStatus::Committed || job.status == MediaJobStatus::Ready {
+        Ok(())
+    }
+
+    pub fn media_output_path(
+        &self,
+        conversation_id: &str,
+        job_id: &str,
+    ) -> Result<PathBuf, String> {
+        self.with_media_db(|db| {
+            let stored = db.stored_media_job(job_id)?;
+            let job = &stored.job;
+            if job.conversation_id != conversation_id || job.status != MediaJobStatus::Committed {
+                return Err("该媒体产物不属于此会话或尚未完成。".into());
+            }
+            Self::authorize_media_output(db, &stored)?;
+            let output = job
+                .output_path
+                .as_deref()
+                .filter(|value| {
+                    ["png", "jpg", "webp", "mp4"]
+                        .iter()
+                        .any(|ext| *value == format!("{job_id}.{ext}"))
+                })
+                .ok_or("媒体产物文件名无效。")?;
+            let path = db.media_output_dir()?.join(output);
+            if !std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
+                return Err("媒体产物文件不存在或已被清理。".into());
+            }
+            Ok(path)
+        })
+    }
+
+    pub async fn poll_media_job(&self, job_id: &str) -> Result<MediaJob, String> {
+        self.poll_media_job_cancellable(job_id, &CancellationToken::new())
+            .await
+    }
+
+    async fn poll_media_job_cancellable(
+        &self,
+        job_id: &str,
+        external_cancel: &CancellationToken,
+    ) -> Result<MediaJob, String> {
+        let stored = self.with_media_db(|db| db.stored_media_job(job_id))?;
+        let job = stored.job;
+        if job.operation_id != VIDEO_GENERATE || !job.status.recoverable() {
             return Ok(job);
         }
-        let task_id = job
-            .remote_task_id
-            .clone()
-            .ok_or("视频任务缺少远端任务 ID，无法轮询。")?;
-        let _entered = self.media_jobs.active.lock().unwrap().insert(job_id.to_string(), Instant::now());
-        let result = (|| async {
-            let status = self.magpie_status()?;
-            let url = status
-                .url
-                .clone()
-                .ok_or("Magpie 未返回网关地址，请先测试连接。")?;
-            let config = self.with_db(|db| db.magpie_config())?;
-            let key = config.agent_key(&url)?;
-            let endpoint = MediaEndpoint {
-                base_url: url.trim_end_matches('/').to_string(),
-                key,
-            };
-            endpoint.poll_video(&task_id).await
-        })()
-        .await;
-        let (state, result_url) = result?;
-        match state.as_str() {
-            "succeeded" | "completed" | "ready" | "done" => {
-                let url = result_url.ok_or("视频完成但没有给出下载地址。")?;
-                self.with_db(|db| {
-                    db.update_media_job_status(
-                        job_id,
-                        MediaJobStatus::Downloading,
-                        None,
-                        None,
-                        None,
-                    )
-                })?;
-                let status = self.magpie_status()?;
-                let base = status
-                    .url
-                    .clone()
-                    .ok_or("Magpie 未返回网关地址，请先测试连接。")?;
-                let config = self.with_db(|db| db.magpie_config())?;
-                let key = config.agent_key(&base)?;
-                let endpoint = MediaEndpoint {
-                    base_url: base.trim_end_matches('/').to_string(),
-                    key,
-                };
-                if endpoint.refuses_cross_host(&url) {
-                    return Err("媒体下载地址不在同一网关，已拒绝。".into());
+        let Some(io) = self.media_jobs.try_start(job_id)? else {
+            return Ok(job);
+        };
+        let Some((binding, task_id)) = stored.binding.as_ref().zip(job.remote_task_id.as_deref())
+        else {
+            return self.transition_media(
+                &job,
+                MediaJobStatus::StoppedLocally,
+                None,
+                Some("视频任务缺少原接收方授权或远端任务 ID。"),
+            );
+        };
+        let endpoint = self.with_media_db(|db| {
+            let config =
+                binding.authorize(db, &job.conversation_id, &job.operation_id, &job.model_ref)?;
+            MediaEndpoint::new(&binding.recipient, config.agent_key(&binding.recipient)?)
+        });
+        let endpoint = match endpoint {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                return self.transition_media(&job, MediaJobStatus::Revoked, None, Some(&error))
+            }
+        };
+        let cancel = (&io.cancel, external_cancel);
+        let progress = self
+            .media_io(&job, binding, cancel, endpoint.poll_video(task_id))
+            .await;
+        match progress {
+            Ok(Ok(VideoProgress::Queued)) => {
+                self.transition_media(&job, MediaJobStatus::Queued, None, None)
+            }
+            Ok(Ok(VideoProgress::Running)) => {
+                self.transition_media(&job, MediaJobStatus::Running, None, None)
+            }
+            Ok(Ok(VideoProgress::Failed)) => self.transition_media(
+                &job,
+                MediaJobStatus::Failed,
+                None,
+                Some("供应商报告视频任务失败。"),
+            ),
+            Ok(Ok(VideoProgress::Cancelled)) => self.transition_media(
+                &job,
+                MediaJobStatus::CancelledUpstream,
+                None,
+                Some("供应商已取消视频任务。"),
+            ),
+            Ok(Ok(VideoProgress::Expired)) => self.transition_media(
+                &job,
+                MediaJobStatus::Expired,
+                None,
+                Some("供应商视频任务已到期。"),
+            ),
+            Ok(Ok(VideoProgress::Ready(Ok(url)))) => {
+                let job = self.transition_media(&job, MediaJobStatus::Downloading, None, None)?;
+                if job.status != MediaJobStatus::Downloading {
+                    return Ok(job);
                 }
-                let bytes = endpoint
-                    .download(&url, crate::model_operations::OPERATION_BODY_LIMIT)
-                    .await?;
-                let key = self.save_media_output(job_id, "mp4", &bytes)?;
-                self.with_db(|db| {
-                    db.update_media_job_status(
-                        job_id,
-                        MediaJobStatus::Ready,
+                match self
+                    .media_io(&job, binding, cancel, endpoint.download(url, true))
+                    .await
+                {
+                    Ok(Ok(output)) => self.publish_media_output(&job, binding, cancel, output),
+                    Ok(Err(error)) => self.transition_media(&job, job.status, None, Some(&error)),
+                    Err(error) if external_cancel.is_cancelled() => Err(error.message),
+                    Err(error) => self.transition_media(
+                        &job,
+                        MediaJobStatus::Revoked,
                         None,
-                        Some(&key),
-                        None,
-                    )
-                })?;
-                self.media_jobs.active.lock().unwrap().remove(job_id);
-                self.get_media_job(job_id)
+                        Some(&error.message),
+                    ),
+                }
             }
-            "failed" | "error" => {
-                self.with_db(|db| {
-                    db.update_media_job_status(
-                        job_id,
-                        MediaJobStatus::Failed,
-                        None,
-                        None,
-                        Some("视频任务在供应商侧失败。"),
-                    )
-                })?;
-                self.media_jobs.active.lock().unwrap().remove(job_id);
-                self.get_media_job(job_id)
+            Ok(Ok(VideoProgress::Ready(Err(error)))) => {
+                self.transition_media(&job, MediaJobStatus::Failed, None, Some(&error))
             }
-            other => {
-                // queued/running/processing: stay recoverable, keep task id.
-                self.with_db(|db| {
-                    db.update_media_job_status(
-                        job_id,
-                        match other {
-                            "queued" => MediaJobStatus::Queued,
-                            _ => MediaJobStatus::Running,
-                        },
-                        Some(&task_id),
-                        None,
-                        None,
-                    )
-                })?;
-                self.get_media_job(job_id)
+            Ok(Err(error)) => self.transition_media(&job, job.status, None, Some(&error)),
+            Err(error) if external_cancel.is_cancelled() => Err(error.message),
+            Err(error) => {
+                self.transition_media(&job, MediaJobStatus::Revoked, None, Some(&error.message))
             }
         }
     }
 
     pub fn stop_media_job(&self, job_id: &str) -> Result<MediaJob, String> {
-        let job = self.with_db(|db| db.media_job(job_id))?;
-        if job.status.terminal() {
-            return Ok(job);
-        }
-        self.with_db(|db| {
-            db.update_media_job_status(job_id, MediaJobStatus::Cancelled, None, None, None)
-        })?;
-        self.media_jobs.active.lock().unwrap().remove(job_id);
-        self.get_media_job(job_id)
-    }
-
-    /// Recover interrupted work at startup.
-    /// - `prepared`/`submitting` without a remote id: mark failed, never
-    ///   re-submit (the original acceptance is unknown).
-    /// - `accepted`/`queued`/`running`/`downloading`: resume the exact remote
-    ///   task; never re-POST.
-    pub fn recover_media_jobs(&self) -> Result<usize, String> {
-        let pending = self.with_db(|db| db.pending_media_jobs())?;
-        let mut resumed = 0;
-        for job in pending {
-            if job.status.recoverable() {
-                self.media_jobs
-                    .active
-                    .lock()
-                    .unwrap()
-                    .insert(job.id.clone(), Instant::now());
-                resumed += 1;
-            } else {
-                self.with_db(|db| {
-                    db.update_media_job_status(
-                        &job.id,
-                        MediaJobStatus::Failed,
-                        None,
-                        None,
-                        Some("提交在远端受理前中断，未重发以避免重复计费。".into()),
-                    )
-                })?;
+        let current = self.with_media_db(|db| {
+            let job = db.media_job(job_id)?;
+            if !job.status.terminal() {
+                db.transition_media_job(
+                    &job,
+                    MediaJobStatus::StoppedLocally,
+                    None,
+                    None,
+                    Some("已停止本地等待，供应商侧可能继续运行。"),
+                )?;
             }
-        }
-        Ok(resumed)
+            db.media_job(job_id)
+        })?;
+        self.media_jobs.stop(job_id)?;
+        Ok(current)
     }
-}
 
-impl AppState {
-    fn set_media_job_status(
-        &self,
-        job_id: &str,
-        status: MediaJobStatus,
-        remote_task_id: Option<&str>,
-        output_path: Option<&str>,
-        error: Option<&str>,
-    ) -> Result<(), String> {
-        self.with_db(|db| {
-            db.update_media_job_status(job_id, status, remote_task_id, output_path, error)
+    pub fn recover_media_jobs(&self) -> Result<usize, String> {
+        self.with_media_db(|db| {
+            let pending = db.pending_media_jobs()?;
+            let active = self
+                .media_jobs
+                .active
+                .lock()
+                .map_err(|_| "媒体任务状态不可用。")?;
+            let mut resumable = 0;
+            for stored in pending {
+                let job = stored.job;
+                if active.contains_key(&job.id) {
+                    continue;
+                }
+                let (status, error) = match job.status {
+                    MediaJobStatus::Prepared => (MediaJobStatus::Failed, "任务在发送前中断。"),
+                    MediaJobStatus::Submitting => (
+                        MediaJobStatus::SubmissionUnknown,
+                        "任务受理结果未知，未重新提交。",
+                    ),
+                    _ if stored.binding.is_none() || job.remote_task_id.is_none() => (
+                        MediaJobStatus::StoppedLocally,
+                        "任务缺少原接收方授权或远端任务 ID。",
+                    ),
+                    _ => {
+                        resumable += 1;
+                        continue;
+                    }
+                };
+                db.transition_media_job(&job, status, None, None, Some(error))?;
+            }
+            Ok(resumable)
         })
     }
-}
 
-// Silence unused-import warnings for helpers referenced by later commits in
-// the same stage (downloader wiring).
-#[allow(dead_code)]
-const _REF: (Duration, Duration) = (POLL_INTERVAL, DOWNLOAD_TIMEOUT);
-#[allow(dead_code)]
-fn _phantom(_: &PlanRecord, _: Instant) {}
+    pub async fn run_media_jobs(&self, cancel: &CancellationToken) -> Result<(), String> {
+        let mut clock = tokio::time::interval(POLL_INTERVAL);
+        clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Ok(()),
+                _ = clock.tick() => {}
+            }
+            self.recover_media_jobs()?;
+            let jobs = self.with_media_db(Db::pending_media_jobs)?;
+            stream::iter(
+                jobs.into_iter()
+                    .filter(|stored| stored.job.status.recoverable()),
+            )
+            .for_each_concurrent(4, |stored| async move {
+                let _ = self
+                    .poll_media_job_cancellable(&stored.job.id, cancel)
+                    .await;
+            })
+            .await;
+        }
+    }
+}

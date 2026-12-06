@@ -34,15 +34,17 @@ import {
   FolderOpen,
   Paperclip,
   RefreshCw,
-  Images,
 } from "lucide-react";
 import { draftKey, useChat } from "./state/chat";
 import { shouldSend } from "./state/reducer";
 import { MAX_DRAFT_ATTACHMENTS, retryableAttachmentTurn } from "./state/attachments";
 import { useNativeFileDrop } from "./nativeFileDrop";
 import { bridge, desktop } from "./bridge";
-import type { AgentModel, AgentPermissionMode, AttachmentLocation, MagpieStatus, MediaJob } from "./types";
-import { mediaJobLabels } from "./types";
+import type { AgentModel, AgentPermissionMode, AttachmentLocation, MagpieStatus } from "./types";
+import { MediaOperations } from "./components/MediaOperations";
+import { InteractiveModelOperations } from "./components/InteractiveModelOperations";
+import { NativeMessageParts } from "./components/NativeMessageParts";
+import { RealtimeOperations } from "./components/RealtimeOperations";
 import { modelEfforts } from "./components/magpie";
 import Settings from "./components/Settings";
 import {
@@ -95,7 +97,9 @@ function ToolPermissionCard() {
     return null;
   const action = pending.permission.action;
   const title =
-    action.kind === "native_tool"
+    action.kind === "media_task"
+      ? "媒体请求"
+      : action.kind === "native_tool"
       ? `原生工具：${action.tool_name}`
       : action.kind === "delegate_codex"
         ? "委托 Codex 研究"
@@ -168,6 +172,14 @@ function ToolPermissionCard() {
             交给本机 Codex
             只读研究，不修改项目文件；应用退出后停止，不会自动继续。
           </p>
+        </>
+      ) : action.kind === "media_task" ? (
+        <>
+          <p className="tool-permission-path">{action.plan.operationId} · {action.plan.modelId}</p>
+          <p className="tool-permission-path">接收方：{action.plan.recipient}</p>
+          <p className="tool-permission-path">附件：{action.plan.approvedAssets.map((asset) => asset.name).join("、") || "无"}</p>
+          <p className="tool-permission-path">{action.plan.prompt}</p>
+          <p>供应商可能对本次请求计费。</p>
         </>
       ) : action.kind === "create_reminder" ? (
         <>
@@ -412,8 +424,6 @@ export default function App() {
   const [memoryOpen, setMemoryOpen] = useState(false);
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
   const [botEditor, setBotEditor] = useState<string | null>(null);
-  const [mediaJobs, setMediaJobs] = useState<MediaJob[]>([]);
-  const [mediaJobsOpen, setMediaJobsOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [collapsed, setCollapsed] = useState(
     () => window.matchMedia("(max-width: 900px)").matches,
@@ -1009,7 +1019,7 @@ export default function App() {
                         )}
                       </div>
                     ) : <div className="assistant-body">
-                      {m.content ? (
+                      {m.parts?.length || m.nativeMetadata ? <NativeMessageParts message={m} /> : m.content ? (
                         <Suspense
                           fallback={<div className="markdown">{m.content}</div>}
                         >
@@ -1254,53 +1264,21 @@ export default function App() {
                   </button>
                 </div>
                 <div className="composer-bottom-right">
-                  <Dropdown.Root open={mediaJobsOpen} onOpenChange={(open) => {
-                    setMediaJobsOpen(open);
-                    if (!open || !desktop || !s.current) return;
-                    void bridge.listMediaJobs(s.current).then(setMediaJobs)
-                      .catch(() => setMediaJobs([]));
-                  }}>
-                    <Dropdown.Trigger
-                      className="composer-model-trigger composer-media-trigger"
-                      aria-label="查看媒体任务"
-                      title="查看媒体任务"
-                    >
-                      <Images size={13} />
-                      <span>媒体任务</span>
-                    </Dropdown.Trigger>
-                    <Dropdown.Portal>
-                      <Dropdown.Content
-                        className="model-dropdown"
-                        side="top"
-                        sideOffset={10}
-                        align="end"
-                      >
-                        <Dropdown.Label className="dropdown-label">
-                          本会话媒体任务
-                        </Dropdown.Label>
-                        {mediaJobs.length === 0 ? (
-                          <Dropdown.Label className="permission-note">暂无媒体任务。</Dropdown.Label>
-                        ) : mediaJobs.map((job) => (
-                          <Dropdown.Item
-                            key={job.id}
-                            className="dropdown-item media-job-item"
-                            disabled={job.status !== "committed" && job.status !== "ready"}
-                            onSelect={() => {
-                              if (s.current && (job.status === "committed" || job.status === "ready")) {
-                                void bridge.openMediaOutput(s.current, job.id);
-                              }
-                            }}
-                          >
-                            <div>
-                              <span>{mediaJobLabels[job.status]}</span>
-                              <small>{job.operationId}{job.error ? ` · ${job.error}` : ""}</small>
-                            </div>
-                            {job.outputPath && <Check size={14} />}
-                          </Dropdown.Item>
-                        ))}
-                      </Dropdown.Content>
-                    </Dropdown.Portal>
-                  </Dropdown.Root>
+                  {desktop && s.current && (
+                    <MediaOperations
+                      key={s.current}
+                      conversationId={s.current}
+                      attachments={messages.flatMap((message) => message.attachments ?? [])}
+                    />
+                  )}
+                  {desktop && s.current && (
+                    <InteractiveModelOperations
+                      key={s.current}
+                      conversationId={s.current}
+                      attachments={messages.flatMap((message) => message.attachments ?? [])}
+                    />
+                  )}
+                  {desktop && s.current && <RealtimeOperations key={s.current} conversationId={s.current} />}
                   <Dropdown.Root onOpenChange={(open) => {
                     if (!open || !desktop) return;
                     setMagpieLoading(true);
@@ -1326,7 +1304,7 @@ export default function App() {
                         <Dropdown.Label className="dropdown-label">
                           全局 Agent 模型
                         </Dropdown.Label>
-                        {agentModels.filter((model) => model.provider !== "magpie").map((model) => (
+                        {agentModels.filter((model) => model.provider !== "magpie" && model.agentCompatible).map((model) => (
                           <Dropdown.Item
                             key={model.id}
                             className="dropdown-item"

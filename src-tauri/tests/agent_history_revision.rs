@@ -4,8 +4,7 @@
 //! that pure SDK continuation keeps resuming across identical revisions,
 //! while any history change (native turn, in-place retry, edit, withdrawal)
 //! that bumps the conversation revision forces resume:false.
-use hino_chat_core::{chat::AppState, claude, context::ContextAssembler, db::Db, models::AgentModelInput};
-use rusqlite::OptionalExtension;
+use hino_chat_core::{claude, context::ContextAssembler, db::Db, models::AgentModelInput};
 
 fn seed(db: &Db) -> String {
     let model = db
@@ -24,7 +23,8 @@ fn seed(db: &Db) -> String {
     let (assistant, _, _, _) = db
         .start_turn(&conversation, claude::MODEL, "OLD_RECORD")
         .unwrap();
-    db.finish(&assistant, "OLD_REPLY", "complete", None).unwrap();
+    db.finish(&assistant, "OLD_REPLY", "complete", None)
+        .unwrap();
     conversation
 }
 
@@ -76,7 +76,8 @@ fn any_history_bump_forces_resume_false_on_the_next_turn() {
     assert_eq!(db.conversation_history_revision(&conversation).unwrap(), 1);
 
     // The saved session must not resume; the host rebuilds context locally.
-    let taken = db.take_sdk_session(&p, "fp").unwrap();
+    let next = prepared(&db, &conversation);
+    let taken = db.take_sdk_session(&next, "fp").unwrap();
     assert!(taken.is_none());
 }
 
@@ -93,8 +94,11 @@ fn an_in_place_retry_bumps_and_invalidates_the_old_session_in_one_transaction() 
     // Simulate the retry path used by commit_submission: it deletes the old
     // session and bumps the revision inside the same transaction.
     let tx = db.conn().unchecked_transaction().unwrap();
-    tx.execute("DELETE FROM agent_sessions WHERE conversation_id=?", [&conversation])
-        .unwrap();
+    tx.execute(
+        "DELETE FROM agent_sessions WHERE conversation_id=?",
+        [&conversation],
+    )
+    .unwrap();
     db.bump_history_revision(&tx, &conversation).unwrap();
     tx.commit().unwrap();
 
@@ -121,37 +125,278 @@ fn saved_sessions_claim_only_the_revision_they_covered() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(revision, db.conversation_history_revision(&conversation).unwrap());
+    assert_eq!(
+        revision,
+        db.conversation_history_revision(&conversation).unwrap()
+    );
 
     // A bump after the session was saved invalidates it on the next resume.
     let tx = db.conn().unchecked_transaction().unwrap();
     db.bump_history_revision(&tx, &conversation).unwrap();
     tx.commit().unwrap();
-    let late = db.take_sdk_session(&p, "fp").unwrap();
+    let next = prepared(&db, &conversation);
+    let late = db.take_sdk_session(&next, "fp").unwrap();
     assert!(late.is_none());
+}
+
+#[test]
+fn a_late_sdk_completion_does_not_publish_a_session_for_newer_history() {
+    let db = Db::memory().unwrap();
+    let conversation = seed(&db);
+    allow_history(&db);
+    let started = prepared(&db, &conversation);
+    let session = "late-session";
+    db.register_sdk_context(&started, session, "root").unwrap();
+
+    let tx = db.conn().unchecked_transaction().unwrap();
+    db.bump_history_revision(&tx, &conversation).unwrap();
+    tx.commit().unwrap();
+    db.save_agent_session(&started, session, "fp").unwrap();
+
+    let next = prepared(&db, &conversation);
+    assert!(db.take_sdk_session(&next, "fp").unwrap().is_none());
+}
+
+#[test]
+fn sdk_does_not_start_with_context_prepared_before_a_history_change() {
+    let db = Db::memory().unwrap();
+    let conversation = seed(&db);
+    allow_history(&db);
+    let stale = prepared(&db, &conversation);
+    let tx = db.conn().unchecked_transaction().unwrap();
+    db.bump_history_revision(&tx, &conversation).unwrap();
+    tx.commit().unwrap();
+
+    assert!(db.take_sdk_session(&stale, "fp").is_err());
+    let fresh = prepared(&db, &conversation);
+    assert!(db.take_sdk_session(&fresh, "fp").unwrap().is_none());
+}
+
+#[test]
+fn editing_a_completed_answer_invalidates_the_existing_sdk_session() {
+    let db = Db::memory().unwrap();
+    let conversation = seed(&db);
+    allow_history(&db);
+    let p = prepared(&db, &conversation);
+    db.register_sdk_context(&p, "before-edit", "root").unwrap();
+    db.save_agent_session(&p, "before-edit", "fp").unwrap();
+    let assistant = db.messages(&conversation, None).unwrap().pop().unwrap().id;
+    db.finish(&assistant, "EDITED_ANSWER", "complete", None)
+        .unwrap();
+
+    let next = prepared(&db, &conversation);
+    assert!(next
+        .messages()
+        .iter()
+        .any(|message| message.content == "EDITED_ANSWER"));
+    assert!(db.take_sdk_session(&next, "fp").unwrap().is_none());
 }
 
 #[test]
 fn a_legacy_session_without_a_revision_still_rebuilds_locally() {
     let db = Db::memory().unwrap();
     let conversation = seed(&db);
+    allow_history(&db);
     let p = prepared(&db, &conversation);
+    let session = "legacy-session";
+    db.register_sdk_context(&p, session, "root").unwrap();
+    db.save_agent_session(&p, session, "fp").unwrap();
+    // Keep all of the row's other eligibility data exactly as a valid session.
     db.conn()
         .execute(
-            "INSERT INTO agent_sessions(conversation_id,bot_id,session_id,persona_digest,privacy_epoch,workspace,config_fingerprint,history_revision)
-             VALUES(?1,'hino','legacy-session','old',0,'ws','fp',0)",
-            [&conversation],
+            "UPDATE agent_sessions SET history_revision=-1 WHERE session_id=?",
+            [session],
         )
         .unwrap();
-    let taken = db.take_sdk_session(&p, "fp").unwrap();
-    assert!(taken.is_none());
-    let _: Option<i64> = db
-        .conn()
-        .query_row(
-            "SELECT history_revision FROM agent_sessions WHERE conversation_id=?",
-            [&conversation],
-            |r| r.get(0),
+    assert!(db.take_sdk_session(&p, "fp").unwrap().is_none());
+}
+
+#[test]
+fn native_turn_links_its_attachment_source_and_refuses_commit_after_withdrawal() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("chat.sqlite")).unwrap();
+    let conversation = seed(&db);
+    allow_history(&db);
+    let source = db.messages(&conversation, None).unwrap()[0].id.clone();
+    let asset = hino_chat_core::models::id();
+    let key = format!("{asset}.txt");
+    let bytes = b"synthetic file";
+    let storage = dir.path().join("attachments");
+    std::fs::create_dir_all(&storage).unwrap();
+    std::fs::write(storage.join(&key), bytes).unwrap();
+    db.conn().execute(
+        "INSERT INTO attachments(id,bot_id,source_message_id,name,media_type,byte_size,storage_key,created_at)
+         VALUES(?1,'hino',?2,'synthetic.txt','text/plain',?3,?4,0)",
+        rusqlite::params![asset, source, bytes.len() as i64, key],
+    ).unwrap();
+    db.conn()
+        .execute(
+            "INSERT INTO message_attachments(message_id,attachment_id,position) VALUES(?,?,0)",
+            rusqlite::params![source, asset],
         )
-        .optional()
         .unwrap();
+
+    let output = db
+        .commit_native_turn_with_assets(
+            &conversation,
+            "hino",
+            "Native",
+            "Read the attachment",
+            &["NATIVE_ASSET_REPLY".into()],
+            std::slice::from_ref(&asset),
+        )
+        .unwrap();
+    let provenance: String = db.conn().query_row(
+        "SELECT source_message_id FROM attachment_dependencies WHERE message_id=? AND attachment_id=?",
+        rusqlite::params![output, asset], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(provenance, source);
+
+    db.conn()
+        .execute(
+            "INSERT INTO message_ai_state(message_id,bot_id,ai_allowed) VALUES(?,'hino',0)",
+            [&source],
+        )
+        .unwrap();
+    let revision = db.conversation_history_revision(&conversation).unwrap();
+    assert!(db
+        .commit_native_turn_with_assets(
+            &conversation,
+            "hino",
+            "Native",
+            "No longer authorized",
+            &["MUST_NOT_PUBLISH".into()],
+            &[asset],
+        )
+        .is_err());
+    assert_eq!(
+        db.conversation_history_revision(&conversation).unwrap(),
+        revision
+    );
+    assert!(db
+        .messages(&conversation, None)
+        .unwrap()
+        .iter()
+        .all(|message| message.content != "MUST_NOT_PUBLISH"));
+    assert!(prepared(&db, &conversation)
+        .messages()
+        .iter()
+        .all(|message| message.content != "NATIVE_ASSET_REPLY"));
+}
+
+#[test]
+fn typed_native_output_preserves_part_order_and_scopes_bytes_after_reopen() {
+    use base64::Engine;
+    use hino_chat_core::models::{
+        MessagePart, NativeMessageMetadata, NativeOutput, NativeOutputPart, NativeSource,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chat.sqlite");
+    let db = Db::open(&path).unwrap();
+    let conversation = seed(&db);
+    let other = db.new_conversation(None).unwrap().id;
+    let image = base64::engine::general_purpose::STANDARD.decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg=="
+    ).unwrap();
+    let mid = db
+        .commit_native_turn_with_output(
+            &conversation,
+            "hino",
+            "Native",
+            "Render",
+            &[],
+            &NativeOutput {
+                parts: vec![
+                    NativeOutputPart::Text("First".into()),
+                    NativeOutputPart::Image {
+                        media_type: "image/png".into(),
+                        bytes: image.clone(),
+                    },
+                    NativeOutputPart::Text("Last".into()),
+                ],
+                metadata: NativeMessageMetadata {
+                    sources: vec![
+                        NativeSource {
+                            url: "https://example.test/page".into(),
+                            title: Some("Reference".into()),
+                        },
+                        NativeSource {
+                            url: "file:///private.txt".into(),
+                            title: None,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    drop(db);
+
+    let db = Db::open(&path).unwrap();
+    let messages = db.messages(&conversation, None).unwrap();
+    let message = messages.iter().find(|message| message.id == mid).unwrap();
+    let Some(
+        [MessagePart::Text { text: first }, MessagePart::Image { asset_id, .. }, MessagePart::Text { text: last }],
+    ) = message.parts.as_deref()
+    else {
+        panic!("unexpected part order: {:?}", message.parts)
+    };
+    assert_eq!((first.as_str(), last.as_str()), ("First", "Last"));
+    assert_eq!(message.native_metadata.as_ref().unwrap().sources.len(), 1);
+    assert_eq!(
+        db.native_message_asset(&conversation, &mid, asset_id)
+            .unwrap()
+            .bytes,
+        image
+    );
+    assert!(db.native_message_asset(&other, &mid, asset_id).is_err());
+
+    db.conn()
+        .execute(
+            "INSERT INTO message_ai_state(message_id,bot_id,ai_allowed) VALUES(?,'hino',0)",
+            [&mid],
+        )
+        .unwrap();
+    assert!(db
+        .native_message_asset(&conversation, &mid, asset_id)
+        .is_err());
+    let messages = db.messages(&conversation, None).unwrap();
+    assert!(messages
+        .iter()
+        .find(|message| message.id == mid)
+        .unwrap()
+        .parts
+        .is_none());
+}
+
+#[test]
+fn truncated_native_text_is_visible_without_entering_the_sdk_projection() {
+    use hino_chat_core::models::{NativeOutput, NativeOutputPart, NativeTurnStatus};
+
+    let db = Db::memory().unwrap();
+    let conversation = seed(&db);
+    let mid = db
+        .commit_native_turn_with_output(
+            &conversation,
+            "hino",
+            "Native",
+            "Input",
+            &[],
+            &NativeOutput {
+                parts: vec![NativeOutputPart::Text("TRUNCATED_NATIVE".into())],
+                status: NativeTurnStatus::Truncated,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let messages = db.messages(&conversation, None).unwrap();
+    let message = messages.iter().find(|message| message.id == mid).unwrap();
+    assert_eq!(message.status, "truncated");
+    assert!(message.parts.is_some());
+    assert!(prepared(&db, &conversation)
+        .messages()
+        .iter()
+        .all(|message| message.content != "TRUNCATED_NATIVE"));
 }
