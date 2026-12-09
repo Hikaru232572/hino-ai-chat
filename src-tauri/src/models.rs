@@ -102,6 +102,61 @@ pub struct Attachment {
 }
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
+pub struct AgentRun {
+    pub id: String,
+    pub conversation_id: String,
+    pub bot_id: String,
+    pub assistant_message_id: String,
+    pub engine: String,
+    pub model_label: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_json: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub started_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+}
+#[derive(Clone, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageBlock {
+    pub id: String,
+    pub message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    pub seq: i64,
+    pub kind: String,
+    pub status: String,
+    pub payload: serde_json::Value,
+    pub created_at: String,
+    pub updated_at: String,
+}
+#[derive(Clone, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Artifact {
+    pub id: String,
+    pub conversation_id: String,
+    pub bot_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    pub kind: String,
+    pub title: String,
+    pub mime_type: String,
+    pub byte_size: u64,
+    pub storage_path: String,
+    pub source_kind: String,
+    pub version: i64,
+    pub created_at: String,
+}
+#[derive(Clone, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
 pub struct Message {
     pub id: String,
     pub conversation_id: String,
@@ -118,6 +173,10 @@ pub struct Message {
     pub parts: Option<Vec<MessagePart>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_metadata: Option<NativeMessageMetadata>,
+    #[serde(default)]
+    pub blocks: Vec<MessageBlock>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -224,6 +283,12 @@ pub struct ChatEvent {
     /// duplicated or out-of-order deliveries of the same stream event.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block: Option<MessageBlock>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<Artifact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
 }
 pub fn id() -> String {
     uuid::Uuid::new_v4().to_string()

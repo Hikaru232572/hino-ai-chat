@@ -4,7 +4,7 @@ use rusqlite::{types::ValueRef, Connection, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-pub(crate) const CURRENT_SCHEMA: i64 = 31;
+pub(crate) const CURRENT_SCHEMA: i64 = 32;
 fn db_error(error: rusqlite::Error) -> String {
     #[cfg(debug_assertions)]
     {
@@ -398,6 +398,12 @@ fn migrate(c: &Connection, version: i64, path: Option<&Path>) -> Result<(), Stri
     if version < 31 {
         tx.execute_batch(include_str!("../migrations/031_native_message_output.sql"))
             .map_err(db_error)?;
+    }
+    if version < 32 {
+        tx.execute_batch(include_str!(
+            "../migrations/032_agent_runs_blocks_artifacts.sql"
+        ))
+        .map_err(db_error)?;
     }
     integrity(&tx)?;
     if version == 1 {

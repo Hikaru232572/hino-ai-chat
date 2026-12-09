@@ -605,6 +605,9 @@ where
         user_message_id: None,
         network_started: None,
         seq: None,
+        block: None,
+        artifact: None,
+        run_id: None,
     };
     if target.emit(event.clone()).is_err() {
         cancel.cancel();
@@ -929,6 +932,9 @@ mod delivery_tests {
             user_message_id: None,
             network_started: None,
             seq: None,
+            block: None,
+            artifact: None,
+            run_id: None,
         }
     }
 

@@ -291,6 +291,86 @@ export interface AttachmentSubmission {
   attachmentSubmissionId?: string;
   retryTurnId?: string;
 }
+export interface AgentRun {
+  id: string;
+  conversationId: string;
+  botId: string;
+  assistantMessageId: string;
+  engine: string;
+  modelLabel: string;
+  status: string;
+  planJson?: { id: string; title: string; status: string }[] | null;
+  inputTokens?: number | null;
+  outputTokens?: number | null;
+  error?: string | null;
+  startedAt: string;
+  finishedAt?: string | null;
+}
+export type MessageBlockKind =
+  | "thinking"
+  | "plan"
+  | "tool_call"
+  | "approval"
+  | "text"
+  | "artifact_ref"
+  | "browser_snapshot";
+export interface MessageBlock {
+  id: string;
+  messageId: string;
+  runId?: string | null;
+  seq: number;
+  kind: MessageBlockKind | string;
+  status: string;
+  payload: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+}
+export interface Artifact {
+  id: string;
+  conversationId: string;
+  botId: string;
+  runId?: string | null;
+  messageId?: string | null;
+  kind: string;
+  title: string;
+  mimeType: string;
+  byteSize: number;
+  storagePath: string;
+  sourceKind: string;
+  version: number;
+  createdAt: string;
+}
+export interface WorkspaceFileEntry {
+  name: string;
+  relPath: string;
+  isDir: boolean;
+  byteSize: number;
+  kind: string;
+  mimeType: string;
+  modifiedAt?: string | null;
+}
+export interface WorkspaceListing {
+  rootLabel: string;
+  relPath: string;
+  entries: WorkspaceFileEntry[];
+  truncated: boolean;
+}
+export type FilePreview =
+  | { kind: "image"; mime: string; base64: string; pageCount?: number }
+  | { kind: "video"; mime: string; base64: string }
+  | { kind: "audio"; mime: string; base64: string }
+  | { kind: "html"; mime: string; text: string; truncated?: boolean }
+  | { kind: "markdown"; mime: string; text: string; truncated?: boolean }
+  | {
+      kind: "code";
+      mime: string;
+      language?: string | null;
+      text: string;
+      truncated?: boolean;
+    }
+  | { kind: "text"; mime?: string; text: string; truncated?: boolean }
+  | { kind: "sheet"; sheets: string[]; sheet: string; rows: string[][] }
+  | { kind: "unsupported"; mime: string; byteSize: number; message: string };
 export interface Message {
   parts?: MessagePart[];
   nativeMetadata?: NativeMessageMetadata | null;
@@ -304,6 +384,8 @@ export interface Message {
   createdAt: string;
   error: string | null;
   attachments?: Attachment[];
+  blocks?: MessageBlock[];
+  runId?: string | null;
 }
 export type Theme = "system" | "light" | "dark";
 export type AgentPermissionMode =
@@ -416,7 +498,9 @@ export interface ChatEvent {
     | "stopped"
     | "failed"
     | "privacy_cancelled"
-    | "tool_permission";
+    | "tool_permission"
+    | "block_upsert"
+    | "artifact_created";
   requestId: string;
   conversationId: string;
   messageId: string;
@@ -432,6 +516,9 @@ export interface ChatEvent {
   permission?: ToolPermission | null;
   /** Monotonic per-run stream sequence; the store uses it to drop duplicates. */
   seq?: number;
+  block?: MessageBlock | null;
+  artifact?: Artifact | null;
+  runId?: string | null;
 }
 export interface ContextNotice {
   mode: "known" | "unknown" | "claudeCode";

@@ -466,6 +466,8 @@ impl Db {
                     attachments: vec![],
                     parts: None,
                     native_metadata: None,
+                    blocks: vec![],
+                    run_id: None,
                 };
                 Ok((message, r.get::<_, Option<String>>(9)?, r.get::<_, Option<String>>(10)?))
             })
@@ -483,6 +485,7 @@ impl Db {
             messages.push(message);
         }
         self.populate_message_attachments(&mut messages)?;
+        self.populate_message_blocks(&mut messages)?;
         Ok(messages)
     }
     pub fn start_turn(

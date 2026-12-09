@@ -1,4 +1,5 @@
 pub mod api;
+pub mod artifacts;
 mod agent_egress;
 mod attachment_agent;
 mod attachments;
@@ -264,6 +265,15 @@ pub fn run() {
             commands::stop_media_operation,
             commands::list_media_jobs,
             commands::open_media_output,
+            artifacts::list_artifacts,
+            artifacts::list_agent_runs,
+            artifacts::read_artifact_preview,
+            artifacts::read_media_output_preview,
+            artifacts::open_artifact,
+            artifacts::reveal_artifact_in_folder,
+            artifacts::list_workspace_files,
+            artifacts::read_workspace_file_preview,
+            artifacts::open_workspace_file,
             interactive_operations::interactive_model_routes,
             interactive_operations::run_interactive_model_operation,
             interactive_operations::get_native_output,

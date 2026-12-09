@@ -19,6 +19,10 @@ import type {
   ProviderInput,
   AgentModel,
   AgentModelInput,
+  AgentRun,
+  Artifact,
+  FilePreview,
+  WorkspaceListing,
   MagpieStatus,
   ImportPreview,
   ImportSelection,
@@ -176,6 +180,56 @@ export const bridge = {
     invoke<MediaJob[]>("list_media_jobs", { conversationId }),
   openMediaOutput: (conversationId: string, jobId: string) =>
     invoke<void>("open_media_output", { conversationId, jobId }),
+  readMediaOutputPreview: (conversationId: string, jobId: string) =>
+    invoke<FilePreview>("read_media_output_preview", { conversationId, jobId }),
+  listArtifacts: (conversationId: string) =>
+    desktop
+      ? invoke<Artifact[]>("list_artifacts", { conversationId })
+      : Promise.resolve([]),
+  listAgentRuns: (conversationId: string) =>
+    desktop
+      ? invoke<AgentRun[]>("list_agent_runs", { conversationId })
+      : Promise.resolve([]),
+  readArtifactPreview: (
+    artifactId: string,
+    page?: number,
+    sheet?: string,
+  ) =>
+    invoke<FilePreview>("read_artifact_preview", {
+      artifactId,
+      page: page ?? null,
+      sheet: sheet ?? null,
+    }),
+  openArtifact: (artifactId: string) =>
+    invoke<void>("open_artifact", { artifactId }),
+  revealArtifactInFolder: (artifactId: string) =>
+    invoke<void>("reveal_artifact_in_folder", { artifactId }),
+  listWorkspaceFiles: (conversationId: string, relPath?: string) =>
+    desktop
+      ? invoke<WorkspaceListing>("list_workspace_files", {
+          conversationId,
+          relPath: relPath ?? null,
+        })
+      : Promise.resolve({
+          rootLabel: "默认目录",
+          relPath: "",
+          entries: [],
+          truncated: false,
+        }),
+  readWorkspaceFilePreview: (
+    conversationId: string,
+    relPath: string,
+    page?: number,
+    sheet?: string,
+  ) =>
+    invoke<FilePreview>("read_workspace_file_preview", {
+      conversationId,
+      relPath,
+      page: page ?? null,
+      sheet: sheet ?? null,
+    }),
+  openWorkspaceFile: (conversationId: string, relPath: string) =>
+    invoke<void>("open_workspace_file", { conversationId, relPath }),
   saveAgentModel: (input: AgentModelInput) =>
     invoke<AgentModel>("save_agent_model", { input }),
   deleteAgentModel: (modelId: string) =>

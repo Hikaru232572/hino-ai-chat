@@ -439,6 +439,50 @@ impl AppState {
             if !matches!(committed, Ok(true)) {
                 let _ = std::fs::remove_file(&path);
                 committed?;
+            } else {
+                let (kind, mime_type, _) = crate::artifacts::classify_file(&path);
+                let title = match job.operation_id.as_str() {
+                    VIDEO_GENERATE => format!("生成视频 · {}", filename),
+                    IMAGE_EDIT => format!("编辑图片 · {}", filename),
+                    _ => format!("生成图片 · {}", filename),
+                };
+                if let Ok(artifact) = db.register_artifact(
+                    &job.conversation_id,
+                    &job.bot_id,
+                    None,
+                    job.message_id.as_deref(),
+                    kind,
+                    &title,
+                    mime_type,
+                    output.bytes.len() as u64,
+                    &filename,
+                    "media",
+                ) {
+                    if let Some(message_id) = job.message_id.as_deref() {
+                        if let Ok(seq) = db.next_block_seq(message_id) {
+                            let stamp = now();
+                            let block = crate::models::MessageBlock {
+                                id: id(),
+                                message_id: message_id.to_owned(),
+                                run_id: None,
+                                seq,
+                                kind: "artifact_ref".into(),
+                                status: "done".into(),
+                                payload: serde_json::json!({
+                                    "artifactId": artifact.id,
+                                    "kind": artifact.kind,
+                                    "title": artifact.title,
+                                    "mimeType": artifact.mime_type,
+                                    "byteSize": artifact.byte_size,
+                                    "mediaJobId": job.id,
+                                }),
+                                created_at: stamp.clone(),
+                                updated_at: stamp,
+                            };
+                            let _ = db.upsert_message_block(&block);
+                        }
+                    }
+                }
             }
             db.media_job(&job.id)
         })
