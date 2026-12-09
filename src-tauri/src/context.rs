@@ -218,8 +218,6 @@ pub struct PreparedContext {
     pub(crate) submitted_assistant: std::sync::OnceLock<String>,
     pub(crate) remote: Option<crate::memory::remote::RemoteChatPolicy>,
     pub(crate) replayable: bool,
-    pub(crate) recall_guidance: Option<&'static str>,
-    pub(crate) recall_budget: std::sync::Arc<std::sync::Mutex<crate::memory::query::RecallBudget>>,
     pub notice: ContextNotice,
 }
 impl PreparedContext {
@@ -252,12 +250,7 @@ impl PreparedContext {
         self.remote.as_ref().is_none_or(|policy| policy.grant.is_some())
     }
     pub(crate) fn allows_agent_resume(&self) -> bool {
-        let can_resume = if crate::memory::LEGACY_MEMORY_ENABLED {
-            self.allows_remote_history()
-        } else {
-            self.notice.filtered_turns == 0
-        };
-        can_resume && self.replayable
+        self.notice.filtered_turns == 0 && self.replayable
     }
 }
 /// Token estimate from text shape, not UTF-8 bytes. CJK characters are close
@@ -337,7 +330,7 @@ impl ContextAssembler {
         if current.trim().is_empty() && attachment_submission.ids.is_empty() {
             return Err(ContextError::Invalid);
         }
-        let clarification = crate::memory::query::AMBIGUOUS;
+        let clarification = "有多个可能的对象。请先确认用户指的是哪一个。";
         if model != crate::claude::MODEL && recall_notes.iter().any(|note| note == clarification) {
             if let Some(message) = &mut persona {
                 message.content.push_str("\n\n");
@@ -546,8 +539,6 @@ impl ContextAssembler {
             submitted_assistant: Default::default(),
             remote: None,
             replayable: true,
-            recall_guidance: None,
-            recall_budget: std::sync::Arc::new(std::sync::Mutex::new(crate::memory::query::RecallBudget::local_lookup())),
             notice: ContextNotice {
                 mode: notice_mode.into(),
                 estimated_input: used,

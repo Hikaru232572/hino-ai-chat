@@ -17,13 +17,9 @@ use std::{
 };
 
 const MODEL: &str = "claude-sonnet-4-6";
-#[cfg(feature = "legacy-memory")]
-const LEGACY: &str = "SYNTHETIC_MEMORY_HISTORY";
-
 #[derive(Default)]
 struct Upstream {
     seen: Mutex<Vec<(String, Value)>>,
-    redirect: std::sync::atomic::AtomicBool,
     reject: std::sync::atomic::AtomicBool,
     reply: Mutex<Option<String>>,
     expected_key: String,
@@ -50,13 +46,6 @@ async fn respond(
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"type":"error","error":{"type":"invalid_request_error","message":"synthetic rejection"}})),
-        )
-            .into_response();
-    }
-    if upstream.redirect.load(std::sync::atomic::Ordering::SeqCst) {
-        return (
-            StatusCode::TEMPORARY_REDIRECT,
-            [("location", "/different-recipient")],
         )
             .into_response();
     }
@@ -100,7 +89,6 @@ async fn respond(
         .into_response()
 }
 
-#[cfg(not(feature = "legacy-memory"))]
 #[tokio::test]
 async fn sdk_rebuilds_unversioned_context_and_resumes_after_reopen() {
     use hino_chat_core::chat::send_events;
@@ -187,159 +175,6 @@ async fn sdk_rebuilds_unversioned_context_and_resumes_after_reopen() {
     server.abort();
 }
 
-#[cfg(feature = "legacy-memory")]
-async fn verify_sdk(configured_model: &str, key: Option<&str>, magpie: bool) {
-    use axum::routing::get;
-    use hino_chat_core::chat::send_events;
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
-    let url = format!("{origin}/v1");
-    let listed_model = configured_model.to_owned();
-    let upstream = Arc::new(Upstream {
-        expected_key: key.unwrap_or("hino-local-no-key").into(),
-        ..Default::default()
-    });
-    let app = Router::new()
-        .route(
-            "/api/hello",
-            get(|| async { Json(json!({"name":"magpie"})) }),
-        )
-        .route(
-            "/v1/models",
-            get(move || {
-                let model = listed_model.clone();
-                async move { Json(json!({"data":[{"id":model,"reasoning_levels":["low"]}]})) }
-            }),
-        )
-        .route("/v1/messages", post(respond))
-        .route("/different-recipient", post(respond))
-        .with_state(upstream.clone());
-    let server = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("synthetic.sqlite");
-    let db = Db::open(&path).unwrap();
-    let entry = db
-        .save_agent_model(AgentModelInput {
-            id: None,
-            name: "Synthetic Agent".into(),
-            provider: "custom".into(),
-            base_url: url,
-            model_id: configured_model.into(),
-            api_key: key.map(str::to_owned),
-        })
-        .unwrap();
-    db.activate_agent_model(&entry.id).unwrap();
-    let conversation = db.new_conversation(None).unwrap().id;
-    let (previous, _, _, _) = db.start_turn(&conversation, "claude-code", LEGACY).unwrap();
-    db.finish(&previous, "local previous reply", "complete", None)
-        .unwrap();
-    let sql = rusqlite::Connection::open(path).unwrap();
-    if magpie {
-        sql.execute(
-            "UPDATE magpie_gateway SET manual_url=? WHERE singleton=1",
-            [&origin],
-        )
-        .unwrap();
-        sql.execute(
-            "UPDATE agent_models SET provider='magpie',base_url=?,effort='low' WHERE id=?",
-            rusqlite::params![origin, entry.id],
-        )
-        .unwrap();
-    }
-    let state = AppState::new(Ok(db));
-    for (text, authorize, redirect) in [
-        ("SYNTHETIC_CURRENT_ONLY", false, false),
-        ("SYNTHETIC_GRANTED", true, false),
-        ("SYNTHETIC_REDIRECT", true, true),
-    ] {
-        if authorize {
-            state
-                .with_db(|db| {
-                    let preview = db.memory_chat_authorization("hino", "claude-code")?;
-                    db.set_memory_chat_authorization(
-                        "hino",
-                        "claude-code",
-                        Some(&preview.confirmation),
-                    )
-                })
-                .unwrap();
-        }
-        upstream
-            .redirect
-            .store(redirect, std::sync::atomic::Ordering::SeqCst);
-        let mut events = vec![];
-        tokio::time::timeout(
-            Duration::from_secs(25),
-            send_events(
-                &state,
-                &conversation,
-                "claude-code",
-                text,
-                None,
-                &mut |event| {
-                    events.push(event);
-                    Ok(())
-                },
-                |_, _| async {
-                    reqwest::Client::builder()
-                        .no_proxy()
-                        .redirect(reqwest::redirect::Policy::none())
-                        .build()
-                        .map_err(|err| err.to_string())
-                },
-            ),
-        )
-        .await
-        .unwrap_or_else(|error| {
-            let kinds: Vec<_> = events
-                .iter()
-                .map(|event| (&event.kind, &event.error))
-                .collect();
-            let paths: Vec<_> = upstream
-                .seen
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|(path, _)| path.clone())
-                .collect();
-            panic!("{text}: {error}; events={kinds:?}; upstream={paths:?}")
-        })
-        .unwrap();
-        let wire = upstream.seen.lock().unwrap();
-        let calls: Vec<_> = wire
-            .iter()
-            .filter(|(_, body)| body.to_string().contains(text))
-            .collect();
-        let terminal = events.last().unwrap();
-        assert!(
-            !calls.is_empty(),
-            "{text}: {} {:?}; outbound paths: {:?}",
-            terminal.kind,
-            terminal.error,
-            wire.iter().map(|(path, _)| path).collect::<Vec<_>>()
-        );
-        assert!(wire.iter().all(|(path, _)| path == "/v1/messages"));
-        if !redirect {
-            assert_eq!(terminal.kind, "finished", "{:?}", terminal.error);
-            assert_eq!(calls[0].1.to_string().contains(LEGACY), authorize);
-        }
-    }
-    let tracked: i64 = sql
-        .query_row(
-            "SELECT count(*) FROM memory_remote_deliveries
-        WHERE transport='agent_http' AND purpose='chat_context' AND length(provider_ack_mac)=64",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert!(tracked >= 1);
-    server.abort();
-}
-
-#[cfg(not(feature = "legacy-memory"))]
 #[tokio::test]
 async fn paused_memory_keeps_the_current_conversation_and_hides_recall_from_the_agent() {
     use hino_chat_core::{
@@ -431,7 +266,7 @@ async fn paused_memory_keeps_the_current_conversation_and_hides_recall_from_the_
     server.abort();
 }
 
-#[cfg(all(debug_assertions, not(feature = "legacy-memory")))]
+#[cfg(debug_assertions)]
 #[tokio::test]
 #[ignore = "requires the pinned BaiShou bundle, local ONNX, and bundled Claude Agent"]
 async fn baishou_recall_only_changes_the_current_outbound_turn() {
@@ -629,7 +464,7 @@ async fn baishou_recall_only_changes_the_current_outbound_turn() {
     server.abort();
 }
 
-#[cfg(all(debug_assertions, not(feature = "legacy-memory")))]
+#[cfg(debug_assertions)]
 #[tokio::test]
 #[ignore = "requires the pinned BaiShou bundle, local ONNX, and bundled Claude Agent"]
 async fn baishou_writes_only_completed_turns_in_the_background() {
@@ -1016,15 +851,15 @@ async fn baishou_writes_only_completed_turns_in_the_background() {
     server.abort();
 }
 
-#[cfg(all(debug_assertions, not(feature = "legacy-memory")))]
+#[cfg(debug_assertions)]
 const CRASH_INPUT: &str =
     "Synthetic recovery lantern hangs from a bronze hook beside the marble tower.";
 
-#[cfg(all(debug_assertions, not(feature = "legacy-memory")))]
+#[cfg(debug_assertions)]
 const DRAIN_INPUT: &str =
     "Synthetic graceful shutdown keeps a blue bicycle near the asphalt bridge.";
 
-#[cfg(all(debug_assertions, not(feature = "legacy-memory")))]
+#[cfg(debug_assertions)]
 async fn pending_fixture_send(state: &AppState, conversation: &str, text: &str) {
     use hino_chat_core::chat::send;
     use tauri::ipc::Channel;
@@ -1053,7 +888,7 @@ async fn pending_fixture_send(state: &AppState, conversation: &str, text: &str) 
     assert_eq!(terminal.lock().unwrap()["status"], "complete");
 }
 
-#[cfg(all(debug_assertions, not(feature = "legacy-memory")))]
+#[cfg(debug_assertions)]
 #[tokio::test]
 async fn pending_write_crash_child() {
     use hino_chat_core::baishou_host::{BaiShouHost, Config};
@@ -1095,7 +930,7 @@ async fn pending_write_crash_child() {
     let _ = std::io::stdin().read_line(&mut String::new());
 }
 
-#[cfg(all(debug_assertions, not(feature = "legacy-memory")))]
+#[cfg(debug_assertions)]
 #[tokio::test]
 #[ignore = "requires Windows, the pinned BaiShou bundle, local ONNX, and bundled Claude Agent"]
 async fn baishou_pending_writes_survive_process_death_and_graceful_exit() {
@@ -1341,23 +1176,4 @@ async fn baishou_pending_writes_survive_process_death_and_graceful_exit() {
         .any(|row| row["id"] == record_id));
     stop(&host, &config).await;
     server.abort();
-}
-
-#[cfg(feature = "legacy-memory")]
-#[tokio::test]
-async fn bundled_sdk_respects_legacy_history_authorization_and_redirect_boundary() {
-    verify_sdk(MODEL, Some("synthetic-provider-key"), false).await;
-}
-
-
-#[cfg(feature = "legacy-memory")]
-#[tokio::test]
-async fn bundled_agent_accepts_the_configured_sonnet_alias() {
-    verify_sdk("sonnet", None, false).await;
-}
-
-#[cfg(feature = "legacy-memory")]
-#[tokio::test]
-async fn loopback_magpie_chat_respects_history_grant_and_redirect_boundary() {
-    verify_sdk(MODEL, Some(hino_chat_core::magpie::CLIENT_KEY), true).await;
 }

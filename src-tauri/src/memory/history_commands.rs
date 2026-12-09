@@ -1,4 +1,5 @@
 //! Local history IPC and bounded indexing.
+use super::remote::RemoteChatAuthorization;
 use super::*;
 use crate::chat::AppState;
 use tauri::State;
@@ -33,18 +34,10 @@ pub async fn search_history(
     bot_id: String,
     query: HistoryQuery,
 ) -> std::result::Result<HistoryRecall, String> {
-    let dense = if LEGACY_MEMORY_ENABLED && query.from.is_none() && query.to.is_none() {
-        state.embedding.search(&state, &bot_id, None, None, &query.text).await
-    } else {
-        embedding::DenseHits::default()
-    };
     state.with_db(|db| {
         let s = db.memory_store();
         let scope = s.scope(&bot_id).map_err(|e| e.to_string())?;
-        let versions = s.versions(&scope).map_err(|e| e.to_string())?;
-        let empty = embedding::DenseHits::default();
-        super::query::history_lookup(&s, &scope, &query, dense.checked(&scope, versions, &empty))
-            .map_err(|e| e.to_string())
+        HistoryRetriever::search(&s, &scope, &query, 10).map_err(|e| e.to_string())
     })
 }
 #[tauri::command]
@@ -105,5 +98,34 @@ pub fn history_source(
             .map_err(|_| "原文不存在或已受限。")?;
         s.history_excerpt(&scope, &message_id, 0, length)
             .map_err(|e| e.to_string())
+    })
+}
+
+#[tauri::command]
+pub fn memory_remote_authorization(
+    state: State<'_, AppState>,
+    bot_id: String,
+    model_entry_id: String,
+    organizer: bool,
+) -> std::result::Result<RemoteChatAuthorization, String> {
+    if organizer || model_entry_id != crate::claude::MODEL {
+        return Err("当前构建仅提供 Agent 历史附件授权。".into());
+    }
+    state.with_db(|db| db.memory_chat_authorization(&bot_id, &model_entry_id))
+}
+
+#[tauri::command]
+pub fn set_memory_chat_authorization(
+    state: State<'_, AppState>,
+    bot_id: String,
+    model_entry_id: String,
+    confirmation: Option<String>,
+) -> std::result::Result<(), String> {
+    if model_entry_id != crate::claude::MODEL {
+        return Err("当前构建仅提供 Agent 历史附件授权。".into());
+    }
+    state.with_db(|db| {
+        db.set_memory_chat_authorization(&bot_id, &model_entry_id, confirmation.as_deref())
+            .map(|_| ())
     })
 }

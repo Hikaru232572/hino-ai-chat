@@ -205,7 +205,6 @@ pub struct Endpoint {
 #[serde(rename_all = "camelCase")]
 pub struct ChatEvent {
     pub permission: Option<crate::tool_permission::Permission>,
-    pub control: Option<crate::memory::ControlOperation>,
     pub kind: String,
     pub request_id: String,
     pub conversation_id: String,

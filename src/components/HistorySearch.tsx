@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
 import { desktop } from "../bridge";
 import { useHistory } from "../state/history";
-import { useChat } from "../state/chat";
 import type { HistoryExcerpt } from "../types";
 
 export function HistorySource({ item }: { item: HistoryExcerpt }) {
@@ -25,7 +24,6 @@ export function HistorySource({ item }: { item: HistoryExcerpt }) {
 }
 export default function HistorySearch({ botId }: { botId: string }) {
   const s = useHistory();
-  const legacyMemoryEnabled = useChat((state) => state.legacyMemoryEnabled);
   const [query, setQuery] = useState("");
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
@@ -33,25 +31,15 @@ export default function HistorySearch({ botId }: { botId: string }) {
   useEffect(() => {
     if (!desktop) return;
     void useHistory.getState().open(botId);
-    const timer = legacyMemoryEnabled ? setInterval(
-      () => void useHistory.getState().refreshStatus(),
-      1500,
-    ) : undefined;
-    return () => {
-      clearInterval(timer);
-      useHistory.getState().close();
-    };
-  }, [botId, legacyMemoryEnabled]);
+    return () => useHistory.getState().close();
+  }, [botId]);
   const scoped = s.botId === botId;
   return (
     <details className="history-search">
       <summary>历史聊天搜索与查证</summary>
       <p className="memory-help">
         仅在此人物仍存在且允许 AI
-        使用的聊天中查找。关键词检索可能漏掉同义或模糊表达。记录时间不代表事件发生时间。
-        {legacyMemoryEnabled
-          ? "只在相关查证时向当前聊天模型提供少量片段，不自动上传旧聊天整理。"
-          : "搜索和索引在本机进行。"}
+        使用的聊天中查找。关键词检索可能漏掉同义或模糊表达。记录时间不代表事件发生时间。搜索和索引在本机进行。
       </p>
       <form
         onSubmit={(e) => {

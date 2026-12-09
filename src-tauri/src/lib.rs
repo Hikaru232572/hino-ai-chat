@@ -5,7 +5,6 @@ mod attachments;
 mod attachments_commands;
 mod attachment_readers;
 pub mod agent_models;
-#[cfg(not(feature = "legacy-memory"))]
 pub mod baishou_host;
 pub mod chat;
 pub mod magpie_state;
@@ -89,7 +88,6 @@ pub fn run() {
                 });
             app.manage(plugins::PluginHost::new(default.clone()));
             let chat_state = chat::AppState::new(database);
-            #[cfg(not(feature = "legacy-memory"))]
             let chat_state = {
                 #[cfg(debug_assertions)]
                 let config = baishou_host::Config::development(&default);
@@ -125,7 +123,6 @@ pub fn run() {
                     }
                 });
             }
-            #[cfg(not(feature = "legacy-memory"))]
             {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
@@ -162,67 +159,12 @@ pub fn run() {
                 state.with_db(|db| db.recover_reminders()).map_err(std::io::Error::other)?;
             }
             codex_jobs::start(app.handle().clone());
-            #[cfg(feature = "legacy-memory")]
-            {
-                let state = app.state::<chat::AppState>();
-                let _ = state.with_db(|db| db.recover_memory_jobs(&state.background.session));
-                let memory_handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    loop {
-                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                        let state = memory_handle.state::<chat::AppState>();
-                        if state.background.stopped.is_cancelled() {
-                            break;
-                        }
-                        if let Ok(Some((input, cancel))) = state.begin_memory_work() {
-                            state.run_memory_work(input, cancel).await;
-                        }
-                    }
-                });
-                // Local lexical indexing only. Durable DB work resumes on next launch.
-                // Foreground generation has priority; this index loop never calls APIs.
-                let handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    loop {
-                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                        let state = handle.state::<chat::AppState>();
-                        if state.index_cancel.is_cancelled() {
-                            break;
-                        }
-                        if state.active.lock().map(|a| a.is_some()).unwrap_or(true) {
-                            continue;
-                        }
-                        let bots = state.with_db(|db| db.bots()).unwrap_or_default();
-                        for bot in bots {
-                            if state.index_cancel.is_cancelled() {
-                                break;
-                            }
-                            let pending = state
-                                .with_db(|db| {
-                                    let s = db.memory_store();
-                                    let scope = s.scope(&bot.id).map_err(|e| e.to_string())?;
-                                    s.history_index_status(&scope)
-                                        .map(|s| !s.complete)
-                                        .map_err(|e| e.to_string())
-                                })
-                                .unwrap_or(false);
-                            if pending {
-                                let _ = state.index_history_step(&bot.id);
-                            }
-                        }
-                    }
-                });
-            }
             Ok(())
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<chat::AppState>();
                 state.codex.stopped.cancel();
-                if memory::LEGACY_MEMORY_ENABLED {
-                    state.index_cancel.cancel();
-                    let _ = state.shutdown_memory_work();
-                }
                 let cancel = state
                     .active
                     .lock()
@@ -251,21 +193,13 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            #[cfg(not(feature = "legacy-memory"))]
             baishou_host::commands::baishou_status,
-            #[cfg(not(feature = "legacy-memory"))]
             baishou_host::commands::clear_stale_lock_and_restart,
-            #[cfg(not(feature = "legacy-memory"))]
             baishou_host::commands::memory_store,
-            #[cfg(not(feature = "legacy-memory"))]
             baishou_host::commands::memory_list,
-            #[cfg(not(feature = "legacy-memory"))]
             baishou_host::commands::memory_search,
-            #[cfg(not(feature = "legacy-memory"))]
             baishou_host::commands::memory_delete,
-            #[cfg(not(feature = "legacy-memory"))]
             baishou_host::settings::baishou_memory_status,
-            #[cfg(not(feature = "legacy-memory"))]
             baishou_host::settings::set_baishou_memory_enabled,
             plugins::list_plugins,
             plugins::install_plugin,
@@ -288,12 +222,6 @@ pub fn run() {
             commands::refresh_model_metadata,
             commands::get_model_capabilities,
             commands::get_magpie_model_capabilities,
-            #[cfg(feature = "legacy-memory")]
-            memory::control_commands::interpret_memory_control,
-            #[cfg(feature = "legacy-memory")]
-            memory::control_commands::list_memory_controls,
-            #[cfg(feature = "legacy-memory")]
-            memory::control_commands::resolve_memory_control,
             commands::list_conversations,
             commands::read_messages,
             commands::new_conversation,
@@ -328,10 +256,6 @@ pub fn run() {
             attachments_commands::open_attachment,
             commands::send_message,
             commands::stop_generation,
-            #[cfg(feature = "legacy-memory")]
-            commands::chat_privacy_status,
-            #[cfg(feature = "legacy-memory")]
-            commands::cancel_chat_privacy,
             commands::chat_model_profile,
             commands::save_chat_model_profile,
             commands::media_route_options,
@@ -351,40 +275,19 @@ pub fn run() {
             commands::read_bot_avatar,
             commands::bot_conversation_count,
             commands::delete_bot,
-            #[cfg(feature = "legacy-memory")]
-            memory::commands::list_memories,
-            #[cfg(feature = "legacy-memory")]
-            memory::commands::mutate_memory,
-            #[cfg(feature = "legacy-memory")]
-            memory::commands::memory_sources,
             memory::history_commands::search_history,
             memory::history_commands::history_index_status,
             memory::history_commands::index_history_step,
             memory::history_commands::history_neighbors,
             memory::history_commands::history_source,
-            #[cfg(feature = "legacy-memory")]
-            memory::job_commands::memory_settings,
-            #[cfg(feature = "legacy-memory")]
-            memory::job_commands::memory_history_ranges,
-            #[cfg(feature = "legacy-memory")]
-            memory::job_commands::configure_memory,
-            memory::job_commands::memory_remote_authorization,
-            memory::job_commands::set_memory_chat_authorization,
-            #[cfg(feature = "legacy-memory")]
-            memory::job_commands::revoke_memory_organizer_authorization,
-            #[cfg(feature = "legacy-memory")]
-            memory::job_commands::authorize_memory_backfill,
-            #[cfg(feature = "legacy-memory")]
-            memory::job_commands::retry_memory_job,
-            #[cfg(feature = "legacy-memory")]
-            memory::job_commands::memory_input_activity
+            memory::history_commands::memory_remote_authorization,
+            memory::history_commands::set_memory_chat_authorization,
         ])
         .build(context)
         .expect("hino AI Chat could not start");
     app.run(|app_handle, event| {
         if let tauri::RunEvent::Exit = event {
             app_handle.state::<chat::AppState>().media_shutdown.cancel();
-            #[cfg(not(feature = "legacy-memory"))]
             if let Ok(host) = app_handle.state::<baishou_host::commands::ManagedHost>().inner() {
                 let result = tauri::async_runtime::block_on(async {
                     app_handle.state::<chat::AppState>().drain_baishou_writes().await;

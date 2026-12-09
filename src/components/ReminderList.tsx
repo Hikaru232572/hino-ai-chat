@@ -40,18 +40,6 @@ export default function ReminderList() {
     return () => window.clearInterval(timer);
   }, [botId, load]);
 
-  useEffect(() => {
-    if (!desktop) return;
-    const changed = (event: Event) => {
-      const detail = (event as CustomEvent<string>).detail;
-      if (detail !== botId) return;
-      setReminders([]);
-      void load();
-    };
-    window.addEventListener("hino-memory-changed", changed);
-    return () => window.removeEventListener("hino-memory-changed", changed);
-  }, [botId, load]);
-
   const cancel = async (id: string) => {
     setCancelling(id);
     setCancelError(null);

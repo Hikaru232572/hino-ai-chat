@@ -1,16 +1,15 @@
 use super::{
     cognition_rules::{observation, parse, Facet, Signal, Stance},
     privacy::Restrictions,
-    remote::contains_credential,
     remote_audit::hmac,
     store::{digest, encode},
-    BotScope, Epistemic, ExecutionInput, MemoryDraft, MemoryError, MemoryItem, MemoryStatus,
+    BotScope, Epistemic, MemoryDraft, MemoryError, MemoryItem, MemoryStatus,
     MemoryStore, Result, RevisionReason, SourceInput, SupportKind,
 };
 use crate::models::now;
 use chrono::{DateTime, FixedOffset, Utc};
 use rusqlite::{params, OptionalExtension};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 
 const VERSIONS: &str = "('cognition-goal-v1','cognition-thinking-v1','cognition-value-v1')";
 
@@ -111,24 +110,6 @@ impl MemoryStore<'_> {
         ))
     }
 
-    fn pin_cognition_source(
-        &self,
-        scope: &BotScope,
-        id: &str,
-        key: &str,
-        rev: i64,
-        pin: &str,
-        counter: bool,
-    ) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO memory_cognition_signals(bot_id,message_id,facet_key,source_revision,source_digest,live_counter) VALUES(?,?,?,?,?,?)
-             ON CONFLICT(bot_id,message_id) DO UPDATE SET facet_key=excluded.facet_key,source_revision=excluded.source_revision,
-               source_digest=excluded.source_digest,live_counter=excluded.live_counter",
-            params![scope.id(),id,key,rev,pin,counter],
-        )?;
-        Ok(())
-    }
-
     fn live_counter_key(&self, scope: &BotScope, text: &str) -> Result<Option<String>> {
         let Some(signal) = parse(text).filter(|s| s.stance != Stance::Weak) else {
             return Ok(None);
@@ -151,101 +132,6 @@ impl MemoryStore<'_> {
 
     pub(crate) fn is_live_cognition_counter(&self, scope: &BotScope, text: &str) -> Result<bool> {
         Ok(self.live_counter_key(scope, text)?.is_some())
-    }
-
-    /// Quarantine before egress without moving the prepared turn's versions.
-    /// The ordinary organizer transaction subsequently records the durable verdict.
-    pub(crate) fn quarantine_live_cognition_counter(
-        &self,
-        scope: &BotScope,
-        id: &str,
-        text: &str,
-    ) -> Result<()> {
-        let Some(key) = self.live_counter_key(scope, text)? else {
-            return Ok(());
-        };
-        let source = self.evidence_message(scope, id)?;
-        self.pin_cognition_source(
-            scope,
-            id,
-            &key,
-            source.revision,
-            &digest(&source.content),
-            true,
-        )?;
-        // Existing agent transcripts may contain this observation independently
-        // of the freshly prepared wire. Use the usual Bot-scoped cleanup journal.
-        self.conn
-            .execute("DELETE FROM agent_sessions WHERE bot_id=?", [scope.id()])?;
-        self.conn.execute(
-            "UPDATE agent_contexts SET pending_cleanup=1 WHERE bot_id=?",
-            [scope.id()],
-        )?;
-        let echo_ids = encode(&self.restrictions(scope)?.cognition_echoes)?;
-        self.conn.execute(
-            "UPDATE memory_jobs SET status='invalidated',error_code='cognition_changed',lease_owner=NULL,lease_until=NULL
-             WHERE bot_id=? AND status IN ('pending','running','retry_wait')
-               AND EXISTS(SELECT 1 FROM json_each(source_manifest) s JOIN json_each(?) m ON m.value=json_extract(s.value,'$.id'))",
-            params![scope.id(),echo_ids],
-        )?;
-        Ok(())
-    }
-
-    pub(super) fn form_cognition(
-        &self,
-        scope: &BotScope,
-        input: &ExecutionInput,
-        recorded_at: i64,
-    ) -> Result<()> {
-        let restrictions = self.restrictions(scope)?;
-        let mut keys = BTreeSet::new();
-        for message in &input.messages {
-            let id = &message.source.id;
-            if message.source.role != "user" {
-                continue;
-            }
-            let prior: Option<String> = self.conn.query_row(
-                "SELECT facet_key FROM memory_cognition_signals WHERE bot_id=? AND message_id=?",
-                params![scope.id(),id], |r| r.get(0),
-            ).optional()?;
-            keys.extend(prior);
-            let signal = parse(&message.content);
-            if let Some(signal) = signal.filter(|_| !restrictions.messages.contains(id)) {
-                if !contains_credential(&message.content)
-                    && !restrictions.contains_protected_text(&message.content)?
-                    && self.live_source_matches(
-                        scope,
-                        id,
-                        true,
-                        Some(message.source.revision),
-                        Some(&message.source.digest),
-                    )?
-                {
-                    let key = self.cognition_key(scope, &signal)?;
-                    self.pin_cognition_source(
-                        scope,
-                        id,
-                        &key,
-                        message.source.revision,
-                        &message.source.digest,
-                        false,
-                    )?;
-                    keys.insert(key);
-                    continue;
-                }
-            }
-            self.conn.execute(
-                "DELETE FROM memory_cognition_signals WHERE bot_id=? AND message_id=?",
-                params![scope.id(), id],
-            )?;
-        }
-        if !keys.is_empty() {
-            let restrictions = self.restrictions(scope)?;
-            for key in keys {
-                self.review_cognition(scope, &key, recorded_at, &restrictions)?;
-            }
-        }
-        Ok(())
     }
 
     pub(super) fn reconsider_cognition(

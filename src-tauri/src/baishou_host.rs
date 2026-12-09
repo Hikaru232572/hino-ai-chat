@@ -298,7 +298,6 @@ struct Running {
     rerank_ready: bool,
     recall_rerank: std::sync::Arc<Mutex<()>>,
     vaults: BTreeMap<String, Vault>,
-    #[cfg(not(feature = "legacy-memory"))]
     pending_store_uncertain: bool,
 }
 
@@ -316,15 +315,10 @@ pub struct BaiShouHost {
     http: reqwest::Client,
     state: Mutex<State>,
     manual_calls: RwLock<()>,
-    #[cfg(not(feature = "legacy-memory"))]
     bot_gates: Mutex<BTreeMap<String, std::sync::Arc<Mutex<()>>>>,
-    #[cfg(not(feature = "legacy-memory"))]
     auto_write_stop: tokio_util::sync::CancellationToken,
-    #[cfg(not(feature = "legacy-memory"))]
     pending_io: std::sync::Mutex<()>,
-    #[cfg(not(feature = "legacy-memory"))]
     pending_replay: Mutex<()>,
-    #[cfg(not(feature = "legacy-memory"))]
     store_dialogue: Mutex<()>,
 }
 
@@ -352,15 +346,10 @@ impl BaiShouHost {
             http,
             state: Mutex::new(State::Idle),
             manual_calls: RwLock::new(()),
-            #[cfg(not(feature = "legacy-memory"))]
             bot_gates: Mutex::new(BTreeMap::new()),
-            #[cfg(not(feature = "legacy-memory"))]
             auto_write_stop: tokio_util::sync::CancellationToken::new(),
-            #[cfg(not(feature = "legacy-memory"))]
             pending_io: std::sync::Mutex::new(()),
-            #[cfg(not(feature = "legacy-memory"))]
             pending_replay: Mutex::new(()),
-            #[cfg(not(feature = "legacy-memory"))]
             store_dialogue: Mutex::new(()),
         })
     }
@@ -532,7 +521,6 @@ impl BaiShouHost {
             rerank_ready,
             recall_rerank: std::sync::Arc::new(Mutex::new(())),
             vaults,
-            #[cfg(not(feature = "legacy-memory"))]
             pending_store_uncertain: false,
         })
     }
@@ -557,7 +545,6 @@ impl BaiShouHost {
     }
 
     pub async fn shutdown(&self) -> Result<(), HostError> {
-        #[cfg(not(feature = "legacy-memory"))]
         self.auto_write_stop.cancel();
         // Give already accepted manual operations time to finish before stdin EOF.
         let _drained = self.manual_calls.write().await;
@@ -600,14 +587,12 @@ impl BaiShouHost {
             ));
         }
         let _active = self.manual_calls.read().await;
-        #[cfg(not(feature = "legacy-memory"))]
         let _dialogue = if method == "memory_store" {
             Some(self.store_dialogue.lock().await)
         } else {
             None
         };
         let (rpc, vault_id) = self.ensure_vault(bot_id, true).await?;
-        #[cfg(not(feature = "legacy-memory"))]
         if method == "memory_store" {
             self.check_pending_session(&rpc).await?;
         }

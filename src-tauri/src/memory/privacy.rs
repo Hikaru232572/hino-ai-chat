@@ -51,40 +51,6 @@ impl MemoryStore<'_> {
     pub fn matches_restricted_text(&self, scope: &BotScope, text: &str) -> Result<bool> {
         self.restrictions(scope)?.contains_protected_text(text)
     }
-    /// Automatic correction retires known false evidence without erasing raw text
-    /// or claiming a user-confirmed mutation. Called only inside job transaction.
-    pub(crate) fn restrict_automatic_correction(
-        &self,
-        scope: &BotScope,
-        target: &MemoryRef,
-        job: &str,
-    ) -> Result<()> {
-        let (targets, fps) = self.expand_targets(scope, &[target.clone().into()])?;
-        let op = format!("job-correction:{job}:{}", target.id);
-        self.write_rule(
-            scope,
-            &op,
-            &digest(&encode(&(job, target))?),
-            RuleInput {
-                kind: "correct",
-                status: PrivacyStatus::Applied,
-                targets: &targets,
-                fingerprints: &fps,
-                unknown: false,
-            },
-        )?;
-        self.invalidate(scope)
-    }
-    /// Called inside the conversation deletion transaction, before source tombstones.
-    pub(crate) fn clean_conversation_sources(&self, scope: &BotScope, conv: &str) -> Result<()> {
-        self.conn.execute("UPDATE memory_sources SET state='blocked' WHERE bot_id=? AND conversation_ref=? AND source_kind<>'manual'",params![scope.id(),conv])?;
-        self.sanitize(scope)?;
-        Ok(())
-    }
-    pub(crate) fn sanitize_unusable_sources(&self, scope: &BotScope) -> Result<usize> {
-        let blocked = self.block_unusable_message_sources(scope)?;
-        Ok(blocked + self.sanitize(scope)?.len())
-    }
     /// Old assistant turns have no provenance. Block only an affected conversation
     /// when a later unlinked reply could repeat a restricted source.
     pub fn check_chat_privacy(
@@ -107,9 +73,6 @@ impl MemoryStore<'_> {
         persona: Option<&str>,
     ) -> Result<Restrictions> {
         let mut r = self.chat_restrictions(scope)?;
-        if super::LEGACY_MEMORY_ENABLED && !r.holds.is_empty() {
-            return Err(MemoryError::RequestBlocked(r.holds));
-        }
         if let Some(persona) = persona {
             for fp in &r.fingerprints {
                 if let Some(value) = fp.strip_prefix("text-bytes:") {
@@ -142,12 +105,7 @@ impl MemoryStore<'_> {
                     let mut st=self.conn.prepare("SELECT m.id FROM messages m LEFT JOIN message_ai_state s ON s.message_id=m.id WHERE m.conversation_id=? AND m.seq>? AND m.role='assistant' AND m.status IN ('complete','stopped') AND length(m.content)>0 AND coalesce(s.ai_allowed,1)=1 AND coalesce(s.privacy_cancelled,0)=0 AND NOT EXISTS(SELECT 1 FROM message_context_links l WHERE l.assistant_message_id=m.id)")?;
                     for id in st.query_map(params![conv, seq], |row| row.get::<_, String>(0))? {
                         if !r.messages.contains(&id?) {
-                              if super::LEGACY_MEMORY_ENABLED {
-                                  return Err(MemoryError::RequestBlocked(vec![
-                                      "legacy_dependency".into()
-                                  ]));
-                              }
-                              r.holds.push("legacy_dependency".into());
+                            r.holds.push("legacy_dependency".into());
                         }
                     }
                 }
@@ -190,7 +148,7 @@ impl MemoryStore<'_> {
         self.collect_restrictions(scope, false, true)
     }
     pub(crate) fn chat_restrictions(&self, scope: &BotScope) -> Result<Restrictions> {
-        self.collect_restrictions(scope, false, super::LEGACY_MEMORY_ENABLED)
+        self.collect_restrictions(scope, false, false)
     }
     pub(crate) fn prune_committed_version_history(&self, scope: &BotScope) -> Result<()> {
         let restrictions = self.collect_restrictions(scope, true, true)?;

@@ -75,7 +75,6 @@ impl Fixture {
     }
 }
 
-#[cfg(not(feature = "legacy-memory"))]
 #[test]
 fn paused_history_rebuild_keeps_legacy_vectors_by_rowid() {
     let f = Fixture::new();
@@ -273,86 +272,6 @@ fn coverage_holes_are_repaired_before_switch_and_privacy_changes_cannot_resurrec
     assert!(f.search("隐私蓝鲸日记").items.is_empty());
 }
 
-#[cfg(feature = "legacy-memory")]
-#[test]
-fn conversation_delete_preserves_retained_memory_or_cleans_insufficient_multi_source() {
-    let f = Fixture::new();
-    f.message("m1", "old", "我们选择湖边木屋");
-    f.message("m2", "new", "再次确认我们选择湖边木屋");
-    let full = f.memory(
-        "我们选择湖边木屋",
-        vec![("m1", SupportKind::Full), ("m2", SupportKind::Full)],
-    );
-    let partial = f.memory(
-        "湖边木屋和周日行程",
-        vec![("m1", SupportKind::Partial), ("m2", SupportKind::Partial)],
-    );
-    f.finish_index();
-    f.db.delete_conversation_with_memories("old", true).unwrap();
-    let s = f.db.memory_store();
-    let scope = s.scope("a").unwrap();
-    assert_eq!(
-        s.inspect(&scope, &full).unwrap().status,
-        MemoryStatus::Active
-    );
-    assert_eq!(s.inspect(&scope, &partial).unwrap().content, "");
-    assert!(f
-        .search("湖边木屋")
-        .items
-        .iter()
-        .all(|m| m.message_id != "m1"));
-    f.db.delete_conversation("new").unwrap();
-    assert!(s
-        .sources(&scope, &full)
-        .unwrap()
-        .iter()
-        .any(|x| x.source_kind == "retained"));
-    assert!(MemoryRetriever::search(&s, &scope, "湖边木屋", 10)
-        .unwrap()
-        .items
-        .iter()
-        .any(|m| m.memory.id == full));
-    s.start_history_rebuild(&scope).unwrap();
-    f.finish_index();
-    assert!(f.search("湖边木屋").items.is_empty());
-}
-
-#[cfg(feature = "legacy-memory")]
-#[test]
-fn history_context_uses_budget_source_time_and_rejects_deleted_or_edited_evidence() {
-    let f = Fixture::new();
-    f.message("event", "old", "2024-12-08 海边灯塔买了蓝色明信片");
-    f.finish_index();
-    let p = ContextAssembler::assemble(
-        f.db.context_input("new", &f.model, "以前海边灯塔买了什么")
-            .unwrap(),
-        None,
-    )
-    .unwrap();
-    assert!(p.notice.excerpt_count > 0);
-    let wire = serde_json::to_string(p.messages()).unwrap();
-    assert!(wire.contains("蓝色明信片"));
-    assert!(wire.contains("2025-03-12"));
-    assert!(wire.contains("2024-12-08"));
-    assert!(f.db.validate_context(&p).is_ok());
-    f.sql
-        .execute(
-            "UPDATE messages SET content='海边灯塔买了绿色明信片' WHERE id='event'",
-            [],
-        )
-        .unwrap();
-    assert!(f.db.validate_context(&p).is_err());
-    f.finish_index();
-    let p = ContextAssembler::assemble(
-        f.db.context_input("new", &f.model, "以前海边灯塔买了什么")
-            .unwrap(),
-        None,
-    )
-    .unwrap();
-    f.db.delete_conversation("old").unwrap();
-    assert!(f.db.validate_context(&p).is_err());
-}
-
 #[test]
 fn no_evidence_and_current_state_do_not_inject_unrelated_or_historical_fragments() {
     let f = Fixture::new();
@@ -413,30 +332,6 @@ fn coverage_gap_in_building_generation_cannot_switch_until_repaired() {
         .any(|m| m.message_id == "source-00"));
 }
 
-#[cfg(feature = "legacy-memory")]
-#[test]
-fn neighboring_messages_provide_only_small_legal_context_and_unknown_dates_remain_unknown() {
-    let f = Fixture::new();
-    f.message("a-question", "old", "那次选择的纪念品是什么颜色？");
-    f.message("b-answer", "old", "灯塔纪念品是蓝色的。");
-    f.finish_index();
-    let s = f.db.memory_store();
-    let scope = s.scope("a").unwrap();
-    let r = f.search("以前灯塔纪念品");
-    let neighbors = s.history_neighbors(&scope, &r.items[0]).unwrap();
-    assert!(neighbors.iter().any(|m| m.message_id == "a-question"));
-    assert!(neighbors.len() <= 2);
-    let p = ContextAssembler::assemble(
-        f.db.context_input("new", &f.model, "以前不存在的极光旅行哪天发生")
-            .unwrap(),
-        None,
-    )
-    .unwrap();
-    let wire = serde_json::to_string(p.messages()).unwrap();
-    assert!(wire.contains("不得编造"));
-    assert_eq!(p.notice.excerpt_count, 0);
-}
-
 #[test]
 fn edited_source_cannot_keep_supporting_stale_derived_memory() {
     let f = Fixture::new();
@@ -452,75 +347,6 @@ fn edited_source_cannot_keep_supporting_stale_derived_memory() {
     let s = f.db.memory_store();
     let scope = s.scope("a").unwrap();
     assert!(!MemoryRetriever::search(&s, &scope, "金色羽毛笔", 10)
-        .unwrap()
-        .items
-        .iter()
-        .any(|m| m.memory.id == mid));
-}
-
-#[cfg(feature = "legacy-memory")]
-#[test]
-fn historical_verification_prioritizes_raw_detail_within_shared_budget() {
-    let f = Fixture::new();
-    f.message(
-        "source",
-        "old",
-        "湖畔书展讨论的集合时间为9点，入口为2号门。",
-    );
-    let s = f.db.memory_store();
-    let scope = s.scope("a").unwrap();
-    s.apply_user_mutation(
-        &scope,
-        UserMutation::Add {
-            operation_id: "manual".into(),
-            draft: MemoryDraft::fact("湖畔书展讨论过筹备计划，尚未确认具体安排。", vec![]),
-        },
-    )
-    .unwrap();
-    f.finish_index();
-    let p = ContextAssembler::assemble(
-        f.db.context_input("new", &f.model, "以前湖畔书展讨论几点集合、哪个入口")
-            .unwrap(),
-        None,
-    )
-    .unwrap();
-    assert_eq!(p.notice.excerpt_count, 1);
-    assert!(serde_json::to_string(p.messages())
-        .unwrap()
-        .contains("2号门"));
-}
-
-#[cfg(feature = "legacy-memory")]
-#[test]
-fn cleanup_of_root_then_default_delete_of_echo_never_resurrects_derived_memory() {
-    let f = Fixture::new();
-    f.message("root", "old", "秘密海盐约定");
-    f.message("echo", "new", "我们有秘密海盐约定");
-    f.sql
-        .execute("UPDATE messages SET role='assistant' WHERE id='echo'", [])
-        .unwrap();
-    f.sql.execute("INSERT INTO message_context_links(bot_id,assistant_message_id,kind,source_ref,source_version) VALUES('a','echo','message','root',1)",[]).unwrap();
-    let s = f.db.memory_store();
-    let scope = s.scope("a").unwrap();
-    let mut draft = MemoryDraft::fact(
-        "我们有秘密海盐约定",
-        vec![SourceInput::Message {
-            message_id: "echo".into(),
-            support: SupportKind::Full,
-        }],
-    );
-    draft.kind = MemoryKind::Episode;
-    let p = s.validate_insert(&scope, draft).unwrap();
-    let mid = s.commit(s.versions(&scope).unwrap(), p).unwrap().memory.id;
-    f.db.delete_conversation_with_memories("old", true).unwrap();
-    f.db.delete_conversation("new").unwrap();
-    assert!(!MemoryRetriever::search(&s, &scope, "秘密海盐约定", 10)
-        .unwrap()
-        .items
-        .iter()
-        .any(|m| m.memory.id == mid));
-    s.rebuild_memory_index(&scope).unwrap();
-    assert!(!MemoryRetriever::search(&s, &scope, "秘密海盐约定", 10)
         .unwrap()
         .items
         .iter()
@@ -551,92 +377,6 @@ fn single_character_search_is_scoped_and_notice_fields_match_frontend_contract()
     assert!(wire["memory_details"].is_array());
 }
 
-#[cfg(feature = "legacy-memory")]
-#[test]
-fn verification_includes_adjacent_answer_or_explicitly_omits_insufficient_group() {
-    let f = Fixture::new();
-    f.message("topic", "old", "旧城画展碰头安排");
-    f.message("answer", "old", "时间定在周三下午三点，入口是南门。");
-    f.finish_index();
-    let p = ContextAssembler::assemble(
-        f.db.context_input("new", &f.model, "以前旧城画展碰头定在哪天")
-            .unwrap(),
-        None,
-    )
-    .unwrap();
-    let wire = serde_json::to_string(p.messages()).unwrap();
-    assert!(wire.contains("周三下午三点"));
-    assert!(p
-        .notice
-        .history_details
-        .iter()
-        .any(|h| h.message_id == "answer"));
-}
-
-#[cfg(feature = "legacy-memory")]
-#[test]
-fn recursive_cleanup_covers_recent_ranges_and_multiple_memory_echo_hops() {
-    let f = Fixture::new();
-    f.message("root", "old", "琥珀盒子暗号");
-    f.message("echo", "new", "琥珀盒子暗号的复述");
-    f.sql
-        .execute("UPDATE messages SET role='assistant' WHERE id='echo'", [])
-        .unwrap();
-    f.sql.execute("INSERT INTO message_context_links(bot_id,assistant_message_id,kind,conversation_ref,from_seq,to_seq) SELECT 'a','echo','recent_range','old',seq,seq FROM messages WHERE id='root'",[]).unwrap();
-    let s = f.db.memory_store();
-    let scope = s.scope("a").unwrap();
-    let mut d = MemoryDraft::fact(
-        "琥珀盒子暗号复述经历",
-        vec![SourceInput::Message {
-            message_id: "echo".into(),
-            support: SupportKind::Full,
-        }],
-    );
-    d.kind = MemoryKind::Episode;
-    let p = s.validate_insert(&scope, d).unwrap();
-    let mid = s.commit(s.versions(&scope).unwrap(), p).unwrap().memory.id;
-    f.db.delete_conversation_with_memories("old", true).unwrap();
-    f.db.delete_conversation("new").unwrap();
-    assert!(!MemoryRetriever::search(&s, &scope, "琥珀盒子暗号", 10)
-        .unwrap()
-        .items
-        .iter()
-        .any(|m| m.memory.id == mid));
-}
-
-#[cfg(feature = "legacy-memory")]
-#[test]
-fn over_budget_neighbor_evidence_is_omitted_as_a_group() {
-    let f = Fixture::new();
-    f.message("topic", "old", "旧城画展碰头安排");
-    f.message(
-        "answer",
-        "old",
-        &"时间定在周三下午三点，入口是南门。".repeat(5),
-    );
-    f.finish_index();
-    let p = ContextAssembler::assemble(
-        f.db.context_input("new", &f.model, "以前旧城画展碰头定在哪天")
-            .unwrap(),
-        None,
-    )
-    .unwrap();
-    // The topic plus a needed answer must not silently degrade to just the topic.
-    if !p
-        .notice
-        .history_details
-        .iter()
-        .any(|h| h.message_id == "answer")
-    {
-        assert!(!p
-            .notice
-            .history_details
-            .iter()
-            .any(|h| h.message_id == "topic"));
-        assert!(p.notice.reasons.iter().any(|r| r.contains("整组省略")));
-    }
-}
-
 #[test]
 fn algorithm_upgrade_restarts_build_generation_and_keeps_a_safe_active_generation() {
     let f = Fixture::new();
@@ -655,43 +395,6 @@ fn algorithm_upgrade_restarts_build_generation_and_keeps_a_safe_active_generatio
         active
     );
     assert_eq!(f.search("珊瑚灯台").items.len(), 1);
-}
-
-#[cfg(feature = "legacy-memory")]
-#[test]
-fn default_delete_echo_then_cleanup_root_blocks_retained_derived_memory() {
-    let f = Fixture::new();
-    f.message("root", "old", "不能复活的月桂约定");
-    f.message("echo", "new", "月桂约定复述");
-    f.sql
-        .execute("UPDATE messages SET role='assistant' WHERE id='echo'", [])
-        .unwrap();
-    f.sql.execute("INSERT INTO message_context_links(bot_id,assistant_message_id,kind,source_ref,source_version) VALUES('a','echo','message','root',1)",[]).unwrap();
-    let s = f.db.memory_store();
-    let scope = s.scope("a").unwrap();
-    let mut d = MemoryDraft::fact(
-        "月桂约定复述",
-        vec![SourceInput::Message {
-            message_id: "echo".into(),
-            support: SupportKind::Full,
-        }],
-    );
-    d.kind = MemoryKind::Episode;
-    let p = s.validate_insert(&scope, d).unwrap();
-    let mid = s.commit(s.versions(&scope).unwrap(), p).unwrap().memory.id;
-    f.db.delete_conversation("new").unwrap();
-    assert!(MemoryRetriever::search(&s, &scope, "月桂约定", 10)
-        .unwrap()
-        .items
-        .iter()
-        .any(|m| m.memory.id == mid));
-    f.db.delete_conversation_with_memories("old", true).unwrap();
-    s.rebuild_memory_index(&scope).unwrap();
-    assert!(!MemoryRetriever::search(&s, &scope, "月桂约定", 10)
-        .unwrap()
-        .items
-        .iter()
-        .any(|m| m.memory.id == mid));
 }
 
 #[test]

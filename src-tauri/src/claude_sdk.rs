@@ -80,15 +80,10 @@ pub(crate) fn config_fingerprint(
 }
 
 pub(crate) fn turn_config_fingerprint(
-    root: &str, model: &crate::agent_models::RuntimeModel, prepared: &PreparedContext,
+    root: &str, model: &crate::agent_models::RuntimeModel,
 ) -> Result<String, String> {
     let base = config_fingerprint(root, model)?;
-    if !crate::memory::LEGACY_MEMORY_ENABLED {
-        return Ok(crate::memory::content_digest(&format!("{base}\0conversation-only")));
-    }
-    let grant = prepared.remote.as_ref().and_then(|policy| policy.grant.as_ref())
-        .map(|grant| grant.id.as_str()).unwrap_or("");
-    Ok(crate::memory::content_digest(&format!("{base}\0{grant}")))
+    Ok(crate::memory::content_digest(&format!("{base}\0conversation-only")))
 }
 
 fn excluded(key: &std::ffi::OsStr) -> bool {
@@ -562,7 +557,7 @@ pub async fn dispatch(
     let root = state.with_db(|db| config_root(&db))?;
     prepare_config_root(&root, &workspace)?;
     let root_text = root.to_string_lossy().into_owned();
-    let fingerprint = turn_config_fingerprint(&root_text, model, prepared)?;
+    let fingerprint = turn_config_fingerprint(&root_text, model)?;
     if state.with_db(|db| db.agent_config_changed(prepared, &fingerprint))? {
         on_event(DispatchEvent::ContextReset)?;
     }
@@ -578,7 +573,7 @@ pub async fn dispatch(
     if let Some(prompt) = submitted_prompt {
         let _ = prompt.set(input.clone());
     }
-    let settings = crate::claude::auto_memory_settings(state, prepared)?;
+    let settings = json!({"autoMemoryEnabled": false, "fallbackModel":[]});
     let attachment_tools = state.with_db(|db| crate::attachment_agent::available(db, prepared))?;
     let mut bridge = crate::memory_mcp::Bridge::start(attachment_tools, true).await?;
     let mut attachments = crate::attachment_agent::AttachmentTurn::new();
@@ -692,20 +687,19 @@ pub async fn dispatch(
                     continue;
                 }
                 request = bridge.requests.recv() => {
-                    // Rare local tool work: pause the model clock so waiting on
-                    // Hino memory or attachments never counts against the model.
+                    // Local tool work should not count against the model clock.
                     progress.tick(
                         std::time::Instant::now(),
                         crate::stream_progress::StreamTick::Pause("tool"),
                     );
-                    let request = request.ok_or("本轮记忆 MCP 服务已中断。")?;
+                    let request = request.ok_or("本轮 Hino MCP 服务已中断。")?;
                     let result = if crate::attachment_agent::is_attachment_tool(&request.name) {
                         attachments.call(state, prepared, &own_session, &request, cancel).await
                     } else {
                         crate::claude::call_tool(state, prepared, &request, cancel, on_event).await
                     };
                     RequestDispatcher::send_agent_tool_reply(
-                        state, prepared, cancel, &request.name, request.reply, result,
+                        state, prepared, cancel, request.reply, result,
                     )?;
                     progress.tick(
                         std::time::Instant::now(),

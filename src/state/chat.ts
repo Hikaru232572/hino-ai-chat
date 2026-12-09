@@ -12,13 +12,11 @@ import type {
   AgentPermissionMode,
   ContextNotice,
   ContextIssue,
-  ControlOperation,
   ToolPermission,
   CodexTask,
   CodexTaskChanged,
   CodexTaskStatus,
 } from "../types";
-import { mightMemoryControl } from "./memory-controls";
 import { invalidateAvatar } from "../avatar";
 import { appendEvent } from "./reducer";
 import {
@@ -52,8 +50,6 @@ interface PendingPermission {
   botId: string;
 }
 interface State {
-  controlBusy: boolean;
-  localControls: Record<string, ControlOperation>;
   ready: boolean;
   error: string | null;
   bots: Bot[];
@@ -70,7 +66,6 @@ interface State {
   selectedModel: string;
   theme: Theme;
   agentPermissionMode: AgentPermissionMode;
-  legacyMemoryEnabled: boolean;
   active: Active | null;
   navVersion: number;
   mutationVersion: number;
@@ -126,7 +121,7 @@ interface State {
   loadCodexTasks: () => Promise<void>;
   invalidateCodexTasks: (botId: string) => void;
   handleCodexTaskChanged: (payload: CodexTaskChanged) => Promise<void>;
-  remove: (id: string, cleanupMemories?: boolean) => Promise<void>;
+  remove: (id: string) => Promise<void>;
   removeBot: (id: string, count: number) => Promise<void>;
   saveBot: (input: BotInput) => Promise<Bot>;
   receive: (event: ChatEvent) => void;
@@ -299,8 +294,6 @@ function reconcileAttachmentDrafts() {
 }
 
 export const useChat = create<State>((set, get) => ({
-  controlBusy: false,
-  localControls: {},
   ready: false,
   error: null,
   bots: [],
@@ -315,7 +308,6 @@ export const useChat = create<State>((set, get) => ({
   selectedModel: CLAUDE_CODE_MODEL_ID,
   theme: "system",
   agentPermissionMode: "requestApproval",
-  legacyMemoryEnabled: false,
   active: null,
   navVersion: 0,
   mutationVersion: 0,
@@ -346,7 +338,6 @@ export const useChat = create<State>((set, get) => ({
         error: null,
         selectedModel: CLAUDE_CODE_MODEL_ID,
         agentPermissionMode: data.agentPermissionMode ?? "requestApproval",
-        legacyMemoryEnabled: data.legacyMemoryEnabled === true,
       });
       await get().enterBot(
         data.bots.some((b) => b.id === data.lastBotId)
@@ -594,47 +585,6 @@ export const useChat = create<State>((set, get) => ({
     );
     const attachmentKeys = ready.map((item) => item.key);
     const model = CLAUDE_CODE_MODEL_ID;
-    if (origin.legacyMemoryEnabled && origin.controlBusy && !items.length && mightMemoryControl(text)) return;
-    if (
-      origin.legacyMemoryEnabled &&
-      text?.trim() &&
-      !items.length &&
-      mightMemoryControl(text) &&
-      !origin.controlBusy &&
-      !origin.deletingBots.includes(bot) &&
-      !(origin.current && origin.deletingConversations.includes(origin.current))
-    ) {
-      set({ controlBusy: true, error: null });
-      try {
-        const result = await bridge.interpretMemoryControl(
-          bot,
-          origin.current,
-          crypto.randomUUID(),
-          text,
-        );
-        if (result) {
-          set((s) => ({
-            localControls: { ...s.localControls, [bot]: result },
-            ...((s.draftVersions[source] ?? 0) ===
-              (origin.draftVersions[source] ?? 0) && s.drafts[source] === text
-              ? { drafts: { ...s.drafts, [source]: "" } }
-              : {}),
-          }));
-          return;
-        }
-      } catch (e) {
-        if (get().currentBotId === bot) set({ error: String(e) });
-        return;
-      } finally {
-        set({ controlBusy: false });
-      }
-      if (
-        get().currentBotId !== bot ||
-        get().current !== origin.current ||
-        get().drafts[source] !== text
-      )
-        return;
-    }
     if (
       origin.active ||
       origin.permissionModeBusy ||
@@ -939,13 +889,6 @@ export const useChat = create<State>((set, get) => ({
       });
       return;
     }
-    if (e.kind === "local_control" && e.control) {
-      get().invalidateCodexTasks(a.botId);
-      set((s) => ({
-        localControls: { ...s.localControls, [a.botId]: e.control! },
-      }));
-      return;
-    }
     if (e.kind === "blocked") {
       set((s) => ({
         error: e.error ?? "请求未发送，草稿已保留。",
@@ -1051,7 +994,7 @@ export const useChat = create<State>((set, get) => ({
       ...(e.kind === "delta" ? {} : { pendingPermission: null }),
     }));
   },
-  remove: async (id, cleanupMemories = false) => {
+  remove: async (id) => {
     if (get().deletingConversations.includes(id)) return;
     set((s) => ({
       deletingConversations: [...s.deletingConversations, id],
@@ -1059,7 +1002,7 @@ export const useChat = create<State>((set, get) => ({
       mutationVersion: s.mutationVersion + 1,
     }));
     try {
-      await bridge.deleteConversation(id, cleanupMemories);
+      await bridge.deleteConversation(id);
       const wasCurrent = get().current === id;
       const bot = get().currentBotId;
       const key = `conversation:${id}`;

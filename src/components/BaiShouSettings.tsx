@@ -17,7 +17,6 @@ const statusLabel: Record<BaiShouMemoryStatus["status"], string> = {
 export default function BaiShouSettings() {
   const botId = useChat((state) => state.currentBotId);
   const botName = useChat((state) => state.bots.find((bot) => bot.id === state.currentBotId)?.name);
-  const legacyMemoryEnabled = useChat((state) => state.legacyMemoryEnabled);
   const [value, setValue] = useState<BaiShouMemoryStatus>();
   const [busy, setBusy] = useState(false);
   const [confirmed, setConfirmed] = useState(false);
@@ -62,7 +61,7 @@ export default function BaiShouSettings() {
       <p className="appearance-description" id="baishou-memory-description">
         对话完成后，Hino 可以在本机为当前人物保存记忆。召回的片段会随本轮消息发送给当前模型。
       </p>
-      {!legacyMemoryEnabled && <ChatHistoryAuthorization key={botId} botId={botId} attachmentsOnly />}
+      <ChatHistoryAuthorization key={botId} botId={botId} />
       <button
         className="primary-button"
         type="button"
@@ -108,7 +107,7 @@ export default function BaiShouSettings() {
           </div>
         </>
       )}
-      {desktop && !legacyMemoryEnabled && value?.status === "ready" && (
+      {desktop && value?.status === "ready" && (
         <BaiShouMemoryManager key={botId} botId={botId} botName={botName} />
       )}
     </section>

@@ -112,7 +112,6 @@ pub async fn refresh_model_metadata(
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
-    legacy_memory_enabled: bool,
     agent_permission_mode: crate::tool_permission::AgentPermissionMode,
     bots: Vec<Bot>,
     last_bot_id: String,
@@ -126,7 +125,6 @@ pub struct Snapshot {
 pub fn bootstrap(state: State<AppState>) -> Result<Snapshot, String> {
     state.with_db(|db| {
         Ok(Snapshot {
-            legacy_memory_enabled: crate::memory::LEGACY_MEMORY_ENABLED,
             agent_permission_mode: crate::tool_permission::AgentPermissionMode::from_setting(db.setting("agent_permission_mode")?)?,
             bots: db.bots()?,
             last_bot_id: db.setting("last_bot")?.unwrap_or("hino".into()),
@@ -162,11 +160,8 @@ pub fn new_conversation(
 pub async fn delete_conversation(
     state: State<'_, AppState>,
     conversation_id: String,
-    cleanup_memories: Option<bool>,
 ) -> Result<(), String> {
-    state
-        .remove_conversation_with_memories(conversation_id, cleanup_memories.unwrap_or(false))
-        .await
+    state.remove_conversation(conversation_id).await
 }
 #[tauri::command]
 pub fn get_agent_workspace(
@@ -424,35 +419,6 @@ pub fn stop_generation(state: State<AppState>, request_id: String) -> Result<(),
     state.cancel(&request_id)
 }
 
-// Stage 1B recovery entry only: no memory CRUD, search, or automatic interpretation.
-#[cfg(feature = "legacy-memory")]
-#[tauri::command]
-pub fn chat_privacy_status(
-    state: State<AppState>,
-    bot_id: String,
-) -> Result<Vec<crate::memory::PendingPrivacyOperation>, String> {
-    state.with_db(|db| {
-        let store = db.memory_store();
-        let scope = store.scope(&bot_id).map_err(|e| e.to_string())?;
-        store.pending_operations(&scope).map_err(|e| e.to_string())
-    })
-}
-#[cfg(feature = "legacy-memory")]
-#[tauri::command]
-pub fn cancel_chat_privacy(
-    state: State<AppState>,
-    bot_id: String,
-    operation_id: String,
-) -> Result<(), String> {
-    state.with_db(|db| {
-        let store = db.memory_store();
-        let scope = store.scope(&bot_id).map_err(|e| e.to_string())?;
-        store
-            .cancel_privacy(&scope, &operation_id)
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    })
-}
 #[tauri::command]
 pub fn chat_model_profile(
     state: State<AppState>,

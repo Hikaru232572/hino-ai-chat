@@ -9,9 +9,6 @@ description = "A quiet place for your conversations"
 name = "hino_chat_core"
 crate-type = ["rlib"]
 
-[features]
-legacy-memory = []
-
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

@@ -85,28 +85,18 @@ impl RequestDispatcher {
         reply: oneshot::Sender<Result<serde_json::Value, String>>,
         result: Result<serde_json::Value, String>,
     ) -> Result<(), String> {
-        Self::send_agent_tool_reply(state, prepared, cancel, "", reply, result)
+        Self::send_agent_tool_reply(state, prepared, cancel, reply, result)
     }
 
     pub(crate) fn send_agent_tool_reply(
         state: &AppState,
         prepared: &PreparedContext,
         cancel: &CancellationToken,
-        tool: &str,
         reply: oneshot::Sender<Result<serde_json::Value, String>>,
         result: Result<serde_json::Value, String>,
     ) -> Result<(), String> {
-        Self::with_chat_handoff_db(state, prepared, cancel, |active, db| {
-            let audit = match (tool, &result) {
-                ("search_hino_memory", Ok(value)) => db.record_memory_tool_delivery(prepared, &active.request_id, value)?,
-                _ => None,
-            };
-            let output = reply.send(result);
-            if let Some(id) = audit {
-                let outcome = if output.is_ok() { "handed_to_runtime" } else { "interrupted" };
-                db.mark_memory_delivery(&id, outcome, None)?;
-            }
-            output.map_err(|_| "本轮记忆检索连接已取消。".into())
+        Self::with_chat_handoff_db(state, prepared, cancel, |_, _| {
+            reply.send(result).map_err(|_| "本轮工具连接已取消。".into())
         })
     }
 
@@ -141,193 +131,6 @@ impl RequestDispatcher {
         }
     }
 
-    pub async fn dispatch_memory<F, Fut>(
-        state: &AppState,
-        input: &crate::memory::ExecutionInput,
-        endpoint: &Endpoint,
-        cancel: &CancellationToken,
-        resolve: F,
-    ) -> Result<crate::memory::MemoryProposal, crate::memory::ExecutionError>
-    where
-        F: FnOnce(String, CancellationToken) -> Fut,
-        Fut: Future<Output = Result<reqwest::Client, String>>,
-    {
-        use crate::memory::{
-            memory_budget_day, next_memory_budget_day,
-            remote::{CONSENT_REQUIRED, PROTECTED_PAYLOAD}, ExecutionError as E,
-        };
-        let admission_error = |reason: &str| match reason {
-            CONSENT_REQUIRED => E::ConsentRequired,
-            PROTECTED_PAYLOAD => E::ProtectedPayload,
-            "daily_budget" => E::DailyBudget,
-            "backfill_reserve" => E::BackfillReserve,
-            "route_backoff" => E::RouteBackoff,
-            _ => E::Stale,
-        };
-        let (permit, disclosed) = state.with_db(|db| {
-            db.validate_memory_job(input)?;
-            let permit = db.organizer_permit(input, endpoint)?;
-            let disclosed = db.organizer_disclosure(input, &permit)?;
-            if let Some((reason, _)) = db.memory_attempt_wait(&permit, &disclosed, chrono::Utc::now().timestamp())? {
-                return Err(reason.code().into());
-            }
-            Ok((permit, disclosed))
-        }).map_err(|e| admission_error(&e))?;
-        let verify = |db: &crate::db::Db| {
-            db.validate_memory_job(input)?;
-            if db.organizer_permit(input, endpoint)?.grant != permit.grant {
-                return Err(CONSENT_REQUIRED.into());
-            }
-            let current = db.organizer_disclosure(input, &permit)?;
-            if current.messages.iter().map(|m| &m.source.id).ne(disclosed.messages.iter().map(|m| &m.source.id))
-                || current.candidates.iter().map(|m| &m.id).ne(disclosed.candidates.iter().map(|m| &m.id))
-            {
-                return Err(CONSENT_REQUIRED.into());
-            }
-            Ok(())
-        };
-        let expiry = tokio::time::sleep(std::time::Duration::from_millis(
-            (permit.grant.expires_at.saturating_mul(1000) - chrono::Utc::now().timestamp_millis()).max(0) as u64,
-        ));
-        tokio::pin!(expiry);
-        let client = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(E::Cancelled),
-            _ = &mut expiry => return Err(E::ConsentRequired),
-            r = resolve(endpoint.url.clone(),cancel.clone()) => r.map_err(|_|E::Network)?,
-        };
-        state.with_db(verify).map_err(|e| if e == CONSENT_REQUIRED { E::ConsentRequired } else { E::Stale })?;
-        let profile = state
-            .with_db(|db| {
-                db.chat_profile(&input.model_entry_id)
-                    .map_err(|e| e.to_string())
-            })
-            .map_err(|_| E::Capability)?;
-        let parameter = profile.output_parameter.ok_or(E::Capability)?;
-        let mut payload = serde_json::json!({"model":endpoint.model,"messages":disclosed.wire_messages()?,"stream":false});
-        payload[&parameter] = serde_json::json!(input.output_budget);
-        let wire = serde_json::to_vec(&payload).map_err(|_| E::InvalidProposal)?;
-        let mut request = client.post(&endpoint.url)
-            .header(reqwest::header::CONTENT_TYPE, "application/json").body(wire.clone());
-        if !endpoint.key.is_empty() {
-            request = request.bearer_auth(&endpoint.key);
-        }
-        let mut attempt: Option<String> = None;
-        let response = {
-            let mut gate = |poll: &mut dyn FnMut() -> api::SendPoll| {
-                state.with_db(|db| {
-                    verify(db)?;
-                    if cancel.is_cancelled() {
-                        return Err("cancelled".into());
-                    }
-                    if attempt.is_none() {
-                        attempt = Some(db.reserve_memory_attempt_with_audit(
-                            input, &memory_budget_day(), Some((&permit, &wire, &disclosed)),
-                        )?);
-                    }
-                    Ok(poll())
-                })
-            };
-            tokio::select! {
-                biased;
-                _ = &mut expiry => Ok(Err(CONSENT_REQUIRED.into())),
-                result = tokio::time::timeout(
-                    std::time::Duration::from_secs(180),
-                    api::checked_send(request, cancel, &mut gate)
-                ) => result,
-            }
-        };
-        let result=async {
-            let mut response=match response {
-                Ok(Ok(r))=>r,
-                _ if cancel.is_cancelled()=>return Err(E::Cancelled),
-                Ok(Err(ref s)) if matches!(s.as_str(), CONSENT_REQUIRED | PROTECTED_PAYLOAD
-                    | "daily_budget" | "backfill_reserve" | "route_backoff") => return Err(admission_error(s)),
-                _=>return Err(E::Network),
-            };
-            let status=response.status().as_u16();
-            let mut rate_limit = E::RateLimitUnknown;
-            if status == 429 {
-                let unix = chrono::Utc::now().timestamp();
-                let until = response.headers().get(reqwest::header::RETRY_AFTER)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| {
-                        v.parse::<u32>().ok().map(|delay| unix.saturating_add(i64::from(delay)))
-                            .or_else(|| chrono::DateTime::parse_from_rfc2822(v).ok().map(|t| t.timestamp()))
-                    }).map(|until| until.max(unix.saturating_add(60)));
-                let resume = until.unwrap_or_else(|| next_memory_budget_day(unix));
-                state.with_db(|db| db.record_memory_rate_limit(&permit.route_digest, resume))
-                    .map_err(|_| E::Stale)?;
-                if let Some(until) = until {
-                    rate_limit = E::RateLimitedUntil(until);
-                }
-            }
-            if let Some(a)=&attempt {
-                let ack = response.headers().get("x-request-id").map(|value| value.as_bytes());
-                state.with_db(|db| {
-                    db.finish_memory_attempt(a, "response_received", None, Some(status))?;
-                    db.mark_memory_delivery(a, "response_received", ack)
-                }).map_err(|_|E::Stale)?;
-            }
-            // Bounded response, cancellation and source checks also apply while reading.
-            let mut bytes=vec![];
-            loop {
-                let chunk=tokio::select!{biased;_=cancel.cancelled()=>return Err(E::Cancelled),_=&mut expiry=>return Err(E::ConsentRequired),r=tokio::time::timeout(std::time::Duration::from_secs(180),response.chunk())=>r.map_err(|_|E::Network)?.map_err(|_|E::Network)?};
-                let Some(chunk)=chunk else{break};if bytes.len()+chunk.len()>65536{return Err(E::InvalidProposal)}bytes.extend_from_slice(&chunk);
-                state.with_db(verify).map_err(|e| if e == CONSENT_REQUIRED { E::ConsentRequired } else { E::Stale })?;
-            }
-            if !(200..300).contains(&status) {
-                let code=serde_json::from_slice::<serde_json::Value>(&bytes).ok().and_then(|v|v.pointer("/error/code").and_then(|v|v.as_str()).map(str::to_owned));
-                return Err(match (status,code.as_deref()) {
-                    (_,Some("insufficient_quota"|"quota_exceeded"))| (402,_)=>E::Quota,
-                    (401|403,_)=>E::Auth,(404,_)|(_,Some("model_not_found"|"invalid_model"))=>E::Model,
-                    (429,_)=>rate_limit,(500..=599,_)=>E::Server,_=>E::Capability,
-                })
-            }
-            let value:serde_json::Value=serde_json::from_slice(&bytes).map_err(|_|E::InvalidProposal)?;
-            let finish=value.pointer("/choices/0/finish_reason");
-            let (finish_reason,finish_reason_state)=match finish {
-                None=>(None,"missing"),
-                Some(serde_json::Value::Null)=>(None,"null"),
-                Some(serde_json::Value::String(s))=>(Some(s.as_str()),"present"),
-                Some(_)=>(None,"invalid_type"),
-            };
-            // Usage is collected before the stop check so a rejected but billable
-            // response still records whatever the provider reported.
-            let partial=(value.pointer("/usage/prompt_tokens").and_then(|v|v.as_i64()),value.pointer("/usage/completion_tokens").and_then(|v|v.as_i64()));
-            if let Some(a) = &attempt {
-                state.with_db(|db| db.finish_memory_attempt(a, "response_received", Some(partial), Some(status)))
-                    .map_err(|_| E::Stale)?;
-            }
-            if finish_reason!=Some("stop") {
-                if let Some(a)=&attempt {
-                    // Only closed metadata is stored; the body and message content are dropped.
-                    let _=state.with_db(|db|db.record_memory_response_diagnostics(input,a,finish_reason,finish_reason_state));
-                    state.with_db(|db|db.finish_memory_attempt(a,"truncated",None,Some(status))).map_err(|_|E::Stale)?;
-                }
-                return Err(E::Truncated)
-            }
-            let content=value.pointer("/choices/0/message/content").and_then(|v|v.as_str()).ok_or(E::InvalidProposal)?;
-            let proposal: crate::memory::MemoryProposal = serde_json::from_str(content).map_err(|_|E::InvalidProposal)?;
-            let sent_message = |id: &str| disclosed.messages.iter().any(|message| message.source.id == id);
-            if proposal.changes.iter().any(|change| {
-                change.target.as_ref().is_some_and(|target| {
-                    !disclosed.candidates.iter().any(|candidate| candidate.reference() == *target)
-                }) || change.draft.sources.iter().any(|source| match source {
-                    crate::memory::SourceInput::Message { message_id, .. } => !sent_message(message_id),
-                }) || change.time_evidence.values().any(|evidence| !sent_message(&evidence.message_id))
-            }) {
-                return Err(E::InvalidProposal);
-            }
-            if let Some(a)=&attempt {state.with_db(|db|db.finish_memory_attempt(a,"success",None,Some(status))).map_err(|_|E::Stale)?;}
-            state.with_db(verify).map_err(|e| if e == CONSENT_REQUIRED { E::ConsentRequired } else { E::Stale })?;
-            Ok(proposal)
-        }.await;
-        if let (Some(a), Err(e)) = (&attempt, &result) {
-            let _ = state.with_db(|db| db.finish_memory_attempt(a, e.code(), None, None));
-        }
-        result
-    }
     pub async fn dispatch<F, Fut>(
         state: &AppState,
         prepared: &PreparedContext,

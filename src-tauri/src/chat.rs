@@ -2,7 +2,6 @@ use crate::{
     attachments::AttachmentSubmission,
     context::PreparedContext,
     db::Db,
-    memory::LEGACY_MEMORY_ENABLED,
     models::*,
 };
 use std::{
@@ -33,21 +32,13 @@ pub struct AppState {
     pub(crate) media_shutdown: CancellationToken,
     pub(crate) realtime: crate::realtime_operations::LiveRealtime,
     pub(crate) native_continuations: crate::interactive_operations::NativeContinuations,
-    pub(crate) embedding: crate::memory::embedding::Runtime,
     pub(crate) magpie: crate::magpie_state::MagpieState,
-    #[cfg(not(feature = "legacy-memory"))]
     baishou_recall: Option<Arc<crate::baishou_host::BaiShouHost>>,
-    #[cfg(not(feature = "legacy-memory"))]
     baishou_write: Option<Arc<crate::baishou_host::BaiShouHost>>,
-    #[cfg(not(feature = "legacy-memory"))]
     baishou_lifecycle: Option<crate::baishou_host::commands::ManagedHost>,
-    #[cfg(not(feature = "legacy-memory"))]
     baishou_policy: Arc<std::sync::atomic::AtomicU8>,
-    #[cfg(not(feature = "legacy-memory"))]
     pub(crate) baishou_admin: tokio::sync::Mutex<()>,
     pub active: Mutex<Option<Active>>,
-    pub index_cancel: CancellationToken,
-    pub(crate) background: crate::memory::scheduler::BackgroundState,
     lifecycle: Mutex<Lifecycle>,
 }
 #[derive(Default)]
@@ -58,12 +49,11 @@ struct Lifecycle {
 #[derive(Clone)]
 enum Target {
     Bot(String, i64),
-    Conversation(String, bool),
+    Conversation(String),
 }
 struct DeleteGuard<'a> {
     state: &'a AppState,
     target: Target,
-    #[cfg(not(feature = "legacy-memory"))]
     blocked_bot: Option<String>,
 }
 impl Drop for DeleteGuard<'_> {
@@ -73,9 +63,8 @@ impl Drop for DeleteGuard<'_> {
                 Target::Bot(id, _) => {
                     gate.bots.remove(id);
                 }
-                Target::Conversation(id, _) => {
+                Target::Conversation(id) => {
                     gate.conversations.remove(id);
-                    #[cfg(not(feature = "legacy-memory"))]
                     if let Some(bot) = &self.blocked_bot {
                         gate.bots.remove(bot);
                     }
@@ -95,70 +84,50 @@ impl AppState {
             media_shutdown: CancellationToken::new(),
             realtime: Default::default(),
             native_continuations: Default::default(),
-            embedding: if LEGACY_MEMORY_ENABLED {
-                crate::memory::embedding::Runtime::configured()
-            } else {
-                Default::default()
-            },
             magpie: crate::magpie_state::MagpieState::default(),
-            #[cfg(not(feature = "legacy-memory"))]
             baishou_recall: None,
-            #[cfg(not(feature = "legacy-memory"))]
             baishou_write: None,
-            #[cfg(not(feature = "legacy-memory"))]
             baishou_lifecycle: None,
-            #[cfg(not(feature = "legacy-memory"))]
             baishou_policy: Default::default(),
-            #[cfg(not(feature = "legacy-memory"))]
             baishou_admin: Default::default(),
             active: Mutex::new(None),
-            index_cancel: CancellationToken::new(),
-            background: crate::memory::scheduler::BackgroundState::new(),
             lifecycle: Mutex::new(Lifecycle::default()),
         }
     }
-    #[cfg(not(feature = "legacy-memory"))]
     pub fn with_baishou_recall(mut self, host: Arc<crate::baishou_host::BaiShouHost>) -> Self {
         self.baishou_recall = Some(host);
         self.set_baishou_flags(self.baishou_flags() | crate::baishou_host::settings::RECALL);
         self
     }
 
-    #[cfg(not(feature = "legacy-memory"))]
     pub fn with_baishou_write(mut self, host: Arc<crate::baishou_host::BaiShouHost>) -> Self {
         self.baishou_write = Some(host);
         self.set_baishou_flags(self.baishou_flags() | crate::baishou_host::settings::WRITE);
         self
     }
 
-    #[cfg(not(feature = "legacy-memory"))]
     pub(crate) fn baishou_flags(&self) -> u8 {
         self.baishou_policy.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    #[cfg(not(feature = "legacy-memory"))]
     pub(crate) fn set_baishou_flags(&self, flags: u8) {
         self.baishou_policy.store(flags, std::sync::atomic::Ordering::Release);
     }
 
-    #[cfg(not(feature = "legacy-memory"))]
     fn baishou_recall_host(&self) -> Option<&Arc<crate::baishou_host::BaiShouHost>> {
         self.baishou_recall.as_ref().filter(|_| self.baishou_flags() & crate::baishou_host::settings::RECALL != 0)
     }
 
-    #[cfg(not(feature = "legacy-memory"))]
     fn baishou_write_host(&self) -> Option<&Arc<crate::baishou_host::BaiShouHost>> {
         self.baishou_write.as_ref().filter(|_| self.baishou_flags() & crate::baishou_host::settings::WRITE != 0)
     }
 
-    #[cfg(not(feature = "legacy-memory"))]
     pub async fn replay_baishou_writes(&self) {
         if let Some(host) = self.baishou_write_host() {
             log_baishou_replay(host, &self.db, &self.baishou_policy).await;
         }
     }
 
-    #[cfg(not(feature = "legacy-memory"))]
     pub async fn drain_baishou_writes(&self) {
         if tokio::time::timeout(Duration::from_secs(5), self.replay_baishou_writes())
             .await.is_err()
@@ -167,7 +136,6 @@ impl AppState {
         }
     }
 
-    #[cfg(not(feature = "legacy-memory"))]
     pub(crate) fn schedule_baishou_replay(&self) {
         if let Some(host) = self.baishou_write_host().cloned() {
             let db = self.db.clone();
@@ -176,7 +144,6 @@ impl AppState {
         }
     }
 
-    #[cfg(not(feature = "legacy-memory"))]
     pub fn with_baishou_lifecycle(mut self, host: crate::baishou_host::commands::ManagedHost) -> Self {
         self.baishou_lifecycle = Some(host);
         self
@@ -246,10 +213,6 @@ impl AppState {
             prepared: None,
             network_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
-        if LEGACY_MEMORY_ENABLED {
-            self.note_memory_input();
-            self.cancel_memory_work();
-        }
         Ok(())
     }
     pub fn register_context(&self, request: &str, p: Arc<PreparedContext>) -> Result<(), String> {
@@ -277,21 +240,13 @@ impl AppState {
         self.delete(Target::Bot(bot, expected)).await
     }
     pub async fn remove_conversation(&self, conv: String) -> Result<(), String> {
-        self.remove_conversation_with_memories(conv, false).await
-    }
-    pub async fn remove_conversation_with_memories(
-        &self,
-        conv: String,
-        cleanup: bool,
-    ) -> Result<(), String> {
-        self.delete(Target::Conversation(conv, cleanup)).await
+        self.delete(Target::Conversation(conv)).await
     }
     async fn delete(&self, target: Target) -> Result<(), String> {
-        #[cfg(not(feature = "legacy-memory"))]
         let bot_id = if self.baishou_lifecycle.is_some() {
             let bot = self.with_db(|db| match &target {
                 Target::Bot(id, _) => Ok(db.bots()?.into_iter().find(|bot| bot.id == *id).map(|bot| bot.id)),
-                Target::Conversation(id, _) => db.find_conversation_bot(id),
+                Target::Conversation(id) => db.find_conversation_bot(id),
             })?;
             let Some(bot) = bot else { return Ok(()) };
             Some(bot)
@@ -300,17 +255,15 @@ impl AppState {
         };
         let matches = |a: &Active| match &target {
             Target::Bot(id, _) => a.bot_id == *id,
-            Target::Conversation(id, _) => {
+            Target::Conversation(id) => {
                 // A turn in another conversation of this Bot might already hold
                 // a recalled reference from the source about to be withdrawn.
-                #[cfg(not(feature = "legacy-memory"))]
                 if self.baishou_recall_host().is_some() && bot_id.as_deref() == Some(a.bot_id.as_str()) {
                     return true;
                 }
                 a.conversation_id == *id
             }
         };
-        #[cfg(not(feature = "legacy-memory"))]
         let mut blocked_bot = None;
         {
             let mut gate = self.lifecycle.lock().map_err(|_| "请求状态不可用。")?;
@@ -327,12 +280,11 @@ impl AppState {
                     }
                     gate.bots.insert(id.clone());
                 }
-                Target::Conversation(id, _) => {
+                Target::Conversation(id) => {
                     let bot = self.with_db(|db| db.conversation_bot(id))?;
                     if gate.bots.contains(&bot) || !gate.conversations.insert(id.clone()) {
                         return Err("对话或人物正在删除。".into());
                     }
-                    #[cfg(not(feature = "legacy-memory"))]
                     if self.baishou_recall_host().is_some() && bot_id.is_some() {
                         gate.bots.insert(bot.clone());
                         blocked_bot = Some(bot);
@@ -352,7 +304,6 @@ impl AppState {
         let _guard = DeleteGuard {
             state: self,
             target: target.clone(),
-            #[cfg(not(feature = "legacy-memory"))]
             blocked_bot,
         };
         for _ in 0..100 {
@@ -376,13 +327,11 @@ impl AppState {
         {
             return Err("正在停止生成，请稍后重试删除。".into());
         }
-        #[cfg(not(feature = "legacy-memory"))]
         let _baishou_admin = if bot_id.is_some() {
             Some(self.baishou_admin.lock().await)
         } else {
             None
         };
-        #[cfg(not(feature = "legacy-memory"))]
         let _baishou_gate = if let Some((host, bot_id)) = self.baishou_lifecycle.as_ref().zip(bot_id.as_deref()) {
             let revoke_error = |error: &crate::baishou_host::HostError| {
                 format!("BaiShou 记忆撤回未完成（{}）。请重试删除。", error.code)
@@ -396,7 +345,7 @@ impl AppState {
                     }
                     None
                 }
-                Target::Conversation(id, _) => {
+                Target::Conversation(id) => {
                     if self.with_db(|db| db.find_conversation_bot(id))?.is_none() {
                         return Ok(());
                     }
@@ -419,8 +368,8 @@ impl AppState {
         let _gate = self.lifecycle.lock().map_err(|_| "请求状态不可用。")?;
         match &target {
             Target::Bot(id, count) => self.with_db(|db| db.delete_bot(id, *count)),
-            Target::Conversation(id, cleanup) => {
-                self.with_db(|db| db.delete_conversation_with_memories(id, *cleanup))
+            Target::Conversation(id) => {
+                self.with_db(|db| db.delete_conversation(id))
             }
         }
     }
@@ -441,25 +390,6 @@ impl AppState {
                     .is_ok();
                 if !valid {
                     a.privacy_cancel.cancel();
-                    a.cancel.cancel();
-                }
-            }
-        }
-        if LEGACY_MEMORY_ENABLED {
-            let background = self
-                .background
-                .active
-                .lock()
-                .map_err(|_| "后台状态不可用。")?
-                .clone();
-            if let Some(a) = background {
-                let db = self.db.lock().map_err(|_| "本地数据库状态不可用。")?;
-                if db
-                    .as_ref()
-                    .map_err(Clone::clone)?
-                    .validate_memory_job(&a.input)
-                    .is_err()
-                {
                     a.cancel.cancel();
                 }
             }
@@ -488,7 +418,6 @@ impl AppState {
     }
 }
 
-#[cfg(not(feature = "legacy-memory"))]
 async fn log_baishou_replay(
     host: &crate::baishou_host::BaiShouHost, db: &Mutex<Result<Db, String>>,
     policy: &std::sync::atomic::AtomicU8,
@@ -652,37 +581,6 @@ where
         text
     };
     let tracks_commit = submission.tracks_commit();
-    // Local controls precede model lookup and foreground registration. A forget
-    // request can therefore cancel a reply already being generated.
-    let control = if LEGACY_MEMORY_ENABLED && !tracks_commit {
-        state.with_db(|db| {
-            let bot = db.conversation_bot(conversation)?;
-            db.interpret_memory_control(&bot, Some(conversation), &request, text)
-        })?
-    } else {
-        None
-    };
-    if let Some(control) = control {
-        target.emit(ChatEvent {
-            permission: None,
-            kind: "local_control".into(),
-            control: Some(control),
-            request_id: request,
-            conversation_id: conversation.into(),
-            message_id: String::new(),
-            delta: None,
-            status: None,
-            error: None,
-            messages: None,
-            notice: None,
-            issue: None,
-            submitted: Some(false),
-            user_message_id: None,
-            network_started: None,
-            seq: None,
-        })?;
-        return Ok(());
-    }
     let cancel = CancellationToken::new();
     state.begin_submission(&request, conversation, cancel.clone())?;
     let _guard = ActiveGuard {
@@ -693,7 +591,6 @@ where
         .as_mut().unwrap().permission_mode = permission_mode;
     let mut event = ChatEvent {
         permission: None,
-        control: None,
         kind: "preparing".into(),
         request_id: request.clone(),
         conversation_id: conversation.into(),
@@ -738,15 +635,6 @@ where
     } else {
         None
     };
-    let dense = if LEGACY_MEMORY_ENABLED && !text.trim().is_empty() {
-        let bot = state.with_db(|db| db.conversation_bot(conversation))?;
-        tokio::select! { biased;
-            _ = cancel.cancelled() => Default::default(),
-            hits = state.embedding.search(state, &bot, Some(conversation), Some(model), text) => hits,
-        }
-    } else {
-        Default::default()
-    };
     let prepared = if cancel.is_cancelled() {
         Err(ContextError::Cancelled)
     } else {
@@ -758,7 +646,7 @@ where
             }) {
                 Err(ContextError::Stale)
             } else {
-                db.prepare_remote_submission(conversation, model, text, compatibility_binding, &dense, submission)
+                db.prepare_remote_submission(conversation, model, text, compatibility_binding, submission)
             }
         }
     };
@@ -854,7 +742,6 @@ where
                 stop.cancel();
             })
         });
-    #[cfg(not(feature = "legacy-memory"))]
     let reference = if let Some(host) = state.baishou_recall_host() {
         tokio::select! {
             biased;
@@ -871,8 +758,6 @@ where
     } else {
         None
     };
-    #[cfg(feature = "legacy-memory")]
-    let reference = None;
     let mut echo_seq: u64 = 0;
     let result = crate::dispatch::RequestDispatcher::dispatch(
         state,
@@ -932,7 +817,6 @@ where
         timer.abort();
     }
     // Final check, save and privacy qualification share the same short DB lock.
-    #[cfg(not(feature = "legacy-memory"))]
     let mut queued = false;
     let (private, status, error) = {
         let guard = state.db.lock().map_err(|_| "本地数据库状态不可用。")?;
@@ -962,7 +846,6 @@ where
         if private {
             db.finish_private(&assistant, &content)?;
         } else {
-            #[cfg(not(feature = "legacy-memory"))]
             if status == "complete" && error.is_none()
                 && !db.message_has_attachment_sources(&assistant).unwrap_or(true)
             {
@@ -1004,7 +887,6 @@ where
         event.issue = Some(privacy_issue(state, &prepared));
     }
     let _ = target.emit(event);
-    #[cfg(not(feature = "legacy-memory"))]
     if queued {
         state.schedule_baishou_replay();
     }
@@ -1041,7 +923,6 @@ mod delivery_tests {
             error: None,
             messages: None,
             notice: None,
-            control: None,
             issue: None,
             permission: None,
             submitted: None,

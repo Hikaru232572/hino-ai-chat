@@ -28,23 +28,13 @@ import type {
   AgentPermissionMode,
   Bot,
   BotInput,
-  PendingPrivacyOperation,
   ModelProfile,
   BudgetDefaults,
-  MemoryPage,
-  MemoryCursor,
-  MemoryItem,
-  MemorySource,
-  MemoryMutation,
-  MemoryReceipt,
   HistoryQuery,
   HistoryExcerpt,
   HistoryRecall,
   HistoryIndexStatus,
-  MemorySettingsStatus,
   MemoryRemoteAuthorization,
-  ControlOperation,
-  ControlResolution,
   CodexTask,
   CodexTaskChanged,
   Reminder,
@@ -63,8 +53,6 @@ export function baishouErrorText(error: unknown): string {
   return String(error);
 }
 
-const memoryRequest = <T>(botId: string, request: Promise<T>) =>
-  request.finally(() => window.dispatchEvent(new CustomEvent("hino-memory-changed", { detail: botId })));
 const preview: Snapshot = {
   bots: [
     { id: "hino", name: "Hino", persona: "", hasAvatar: false, updatedAt: "" },
@@ -91,75 +79,10 @@ export const bridge = {
     invoke<BaiShouMemoryStoreResult>("memory_store", { botId, content, tags }),
   baishouMemoryDelete: (botId: string, memoryId: string) =>
     invoke<BaiShouMemoryDeleteResult>("memory_delete", { botId, memoryId }),
-  interpretMemoryControl: (
-    botId: string,
-    conversationId: string | null,
-    operationId: string,
-    text: string,
-  ) =>
-    memoryRequest(botId, invoke<ControlOperation | null>("interpret_memory_control", {
-      botId,
-      conversationId,
-      operationId,
-      text,
-    })),
-  listMemoryControls: (botId: string) =>
-    invoke<ControlOperation[]>("list_memory_controls", { botId }),
-  resolveMemoryControl: (
-    botId: string,
-    operationId: string,
-    revision: number,
-    resolution: ControlResolution,
-  ) =>
-    memoryRequest(botId, invoke<ControlOperation>("resolve_memory_control", {
-      botId,
-      operationId,
-      revision,
-      resolution,
-    })),
-  memoryHistoryRanges: (botId: string, before: number) =>
-    invoke<NonNullable<MemorySettingsStatus["ranges"]>>(
-      "memory_history_ranges",
-      { botId, before },
-    ),
-  memorySettings: (botId: string) =>
-    invoke<MemorySettingsStatus>("memory_settings", { botId }),
-  memoryRemoteAuthorization: (botId: string, modelEntryId: string, organizer: boolean) =>
-    invoke<MemoryRemoteAuthorization>("memory_remote_authorization", { botId, modelEntryId, organizer }),
+  memoryRemoteAuthorization: (botId: string, modelEntryId: string) =>
+    invoke<MemoryRemoteAuthorization>("memory_remote_authorization", { botId, modelEntryId, organizer: false }),
   setMemoryChatAuthorization: (botId: string, modelEntryId: string, confirmation: string | null) =>
     invoke<void>("set_memory_chat_authorization", { botId, modelEntryId, confirmation }),
-  revokeMemoryOrganizerAuthorization: (botId: string, lane: "live" | "backfill") =>
-    invoke<void>("revoke_memory_organizer_authorization", { botId, lane }),
-  configureMemory: (
-    botId: string,
-    modelEntryId: string | null,
-    enabled: boolean,
-    confirmation?: string,
-  ) =>
-    invoke<MemorySettingsStatus>("configure_memory", {
-      botId,
-      modelEntryId,
-      enabled,
-      confirmation,
-    }),
-  retryMemoryJob: (botId: string, jobId: string) =>
-    invoke<void>("retry_memory_job", { botId, jobId }),
-  authorizeMemoryBackfill: (
-    botId: string,
-    conversationId: string,
-    fromSeq: number,
-    toSeq: number,
-    confirmation: string,
-  ) =>
-    invoke<string>("authorize_memory_backfill", {
-      botId,
-      conversationId,
-      fromSeq,
-      toSeq,
-      confirmation,
-    }),
-  memoryInputActivity: () =>
-    desktop ? invoke<void>("memory_input_activity") : Promise.resolve(),
   history: (botId: string, query: HistoryQuery) =>
     invoke<HistoryRecall>("search_history", { botId, query }),
   historyStatus: (botId: string) =>
@@ -170,19 +93,6 @@ export const bridge = {
     invoke<HistoryExcerpt[]>("history_neighbors", { botId, anchor }),
   historySource: (botId: string, messageId: string) =>
     invoke<HistoryExcerpt>("history_source", { botId, messageId }),
-  memories: (botId: string, query: string, cursor: MemoryCursor | null) =>
-    desktop
-      ? invoke<MemoryPage>("list_memories", { botId, query, cursor, limit: 20 })
-      : Promise.resolve({
-          items: [],
-          next: null,
-          versions: { privacy_epoch: 0, data_revision: 0 },
-          index_pending: false,
-        }),
-  mutateMemory: (botId: string, command: MemoryMutation) =>
-    memoryRequest(botId, invoke<MemoryReceipt>("mutate_memory", { botId, command })),
-  memorySources: (botId: string, target: Pick<MemoryItem, "id" | "revision">) =>
-    invoke<MemorySource[]>("memory_sources", { botId, target }),
   bootstrap: () =>
     desktop ? invoke<Snapshot>("bootstrap") : Promise.resolve(preview),
   conversations: () =>
@@ -206,8 +116,8 @@ export const bridge = {
           modelEntryId,
           updatedAt: new Date().toISOString(),
         }),
-  deleteConversation: (conversationId: string, cleanupMemories = false) =>
-    invoke<void>("delete_conversation", { conversationId, cleanupMemories }),
+  deleteConversation: (conversationId: string) =>
+    invoke<void>("delete_conversation", { conversationId }),
   agentWorkspace: (conversationId: string) =>
     desktop
       ? invoke<string | null>("get_agent_workspace", { conversationId })
@@ -318,10 +228,6 @@ export const bridge = {
     invoke<number>("bot_conversation_count", { botId }),
   deleteBot: (botId: string, expectedCount: number) =>
     invoke<void>("delete_bot", { botId, expectedCount }),
-  privacyStatus: (botId: string) =>
-    invoke<PendingPrivacyOperation[]>("chat_privacy_status", { botId }),
-  cancelPrivacy: (botId: string, operationId: string) =>
-    invoke<void>("cancel_chat_privacy", { botId, operationId }),
   chatProfile: (model: string) =>
     invoke<ModelProfile>("chat_model_profile", { model }),
   saveChatProfile: (model: string, profile: ModelProfile) =>

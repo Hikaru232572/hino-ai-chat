@@ -69,7 +69,7 @@ it("old index progress cannot replace a new Bot status", async () => {
   expect(useHistory.getState().status?.pending).toBe(0);
   expect(useHistory.getState().building).toBe(false);
 });
-it("conversation delete defaults to retained memories and explicitly forwards cleanup", async () => {
+it("deletes a conversation without requesting memory cleanup", async () => {
   const remove = vi.spyOn(bridge, "deleteConversation").mockResolvedValue();
   vi.spyOn(bridge, "bootstrap").mockRejectedValue(
     new Error("synthetic no refresh"),
@@ -82,7 +82,5 @@ it("conversation delete defaults to retained memories and explicitly forwards cl
     pendingWrites: 0,
   });
   await useChat.getState().remove("old");
-  expect(remove).toHaveBeenCalledWith("old", false);
-  await useChat.getState().remove("old-with-cleanup", true);
-  expect(remove).toHaveBeenCalledWith("old-with-cleanup", true);
+  expect(remove).toHaveBeenCalledWith("old");
 });

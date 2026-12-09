@@ -491,8 +491,7 @@ mod tests {
         }).unwrap();
         db.activate_agent_model(&model.id).unwrap();
         let ungranted = db.prepare_remote_submission(
-            &prepared.conversation, crate::claude::MODEL, "查看任务", None,
-            &crate::memory::embedding::DenseHits::default(), Default::default(),
+            &prepared.conversation, crate::claude::MODEL, "查看任务", None, Default::default(),
         ).unwrap();
         assert!(!ungranted.allows_remote_history());
         assert!(db.codex_task_attachment_sources(&ungranted, &task).unwrap().is_none());

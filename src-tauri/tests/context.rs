@@ -89,13 +89,9 @@ fn unresolved_scope_keeps_old_history_private() {
     db.memory_store()
         .begin_privacy(&scope, "unresolved", vec![], true)
         .unwrap();
-    if cfg!(feature = "legacy-memory") {
-        assert!(db.start_turn(&c, &m, "draft").is_err());
-    } else {
-        let input = db.context_input(&c, &m, "draft").unwrap();
-        assert!(input.turns.is_empty());
-        assert_eq!(input.recall_notes.len(), 1);
-    }
+    let input = db.context_input(&c, &m, "draft").unwrap();
+    assert!(input.turns.is_empty());
+    assert_eq!(input.recall_notes.len(), 1);
     assert_eq!(db.messages(&c, None).unwrap().len(), 2);
     db.memory_store()
         .cancel_privacy(&scope, "unresolved")
@@ -103,7 +99,6 @@ fn unresolved_scope_keeps_old_history_private() {
     assert!(db.start_turn(&c, &m, "draft").is_ok());
 }
 
-#[cfg(not(feature = "legacy-memory"))]
 #[test]
 fn paused_context_withholds_old_recall_and_later_echoes_but_preserves_their_history() {
     let (dir, db, c, m) = setup();
@@ -229,83 +224,6 @@ fn raw_verification_evidence_has_priority_over_optional_summary_when_budget_comp
     assert_eq!(p.notice.memory_count, 0);
 }
 
-#[cfg(feature = "legacy-memory")]
-#[tokio::test]
-async fn raw_history_real_post_is_scoped_and_deleted_sources_are_absent_from_later_posts() {
-    let (url, requests, server) = mock_api(false).await;
-    let (dir, db, c, m) = setup_at(&url);
-    let sql = rusqlite::Connection::open(dir.path().join("synthetic.sqlite")).unwrap();
-    sql.execute_batch("PRAGMA foreign_keys=ON; INSERT INTO conversations(id,title,bot_id,updated_at) VALUES('old-history','synthetic','hino','now'); INSERT INTO messages(id,conversation_id,turn_id,role,content,status,model_label,created_at) VALUES('raw-source','old-history','old-turn','user','2024-12-08 灯塔集合时间9点，入口2号门。','complete','synthetic','2025-03-12T10:30:00+08:00');").unwrap();
-    let scope = db.memory_store().scope("hino").unwrap();
-    while !db
-        .memory_store()
-        .history_index_status(&scope)
-        .unwrap()
-        .complete
-    {
-        let b = db.memory_store().prepare_history_batch(&scope).unwrap();
-        db.memory_store()
-            .commit_history_batch(&scope, b.tokenize())
-            .unwrap();
-    }
-    let state = AppState::new(Ok(db));
-    send_events(
-        &state,
-        &c,
-        &m,
-        "以前灯塔几点集合，从哪个入口",
-        None,
-        &mut |_| Ok(()),
-        |_, _| async { Ok(direct_client()) },
-    )
-    .await
-    .unwrap();
-    let first = requests.lock().unwrap()[0].to_string();
-    assert!(first.contains("2号门"));
-    assert!(first.contains("2025-03-12"));
-    assert!(first.contains("2024-12-08"));
-    state
-        .with_db(|db| db.delete_conversation("old-history"))
-        .unwrap();
-    let next = state.with_db(|db| db.new_conversation(Some(&m))).unwrap();
-    send_events(
-        &state,
-        &next.id,
-        &m,
-        "以前灯塔几点集合，从哪个入口",
-        None,
-        &mut |_| Ok(()),
-        |_, _| async { Ok(direct_client()) },
-    )
-    .await
-    .unwrap();
-    assert!(!requests.lock().unwrap()[1].to_string().contains("2号门"));
-    let bot = state
-        .with_db(|db| {
-            db.save_bot(BotInput {
-                id: None,
-                name: "Other".into(),
-                persona: "other persona".into(),
-                avatar: AvatarChange::Keep,
-            })
-        })
-        .unwrap();
-    let other = state.new_conversation(&bot.id, Some(&m)).unwrap();
-    send_events(
-        &state,
-        &other.id,
-        &m,
-        "以前灯塔几点集合，从哪个入口",
-        None,
-        &mut |_| Ok(()),
-        |_, _| async { Ok(direct_client()) },
-    )
-    .await
-    .unwrap();
-    assert!(!requests.lock().unwrap()[2].to_string().contains("2号门"));
-    assert_eq!(requests.lock().unwrap().len(), 3);
-    server.abort();
-}
 #[test]
 fn unknown_window_large_mandatory_choice_is_bound_to_payload_epoch_and_config() {
     let (_dir, db, c, m) = setup();
@@ -329,13 +247,9 @@ fn unknown_window_large_mandatory_choice_is_bound_to_payload_epoch_and_config() 
     db.memory_store()
         .begin_privacy(&scope, "hold", vec![], true)
         .unwrap();
-    if cfg!(feature = "legacy-memory") {
-        assert!(db.context_input(&c, &m, &text).is_err());
-    } else {
-        let isolated = db.context_input(&c, &m, &text).unwrap();
-        assert!(isolated.turns.is_empty());
-        assert!(ContextAssembler::assemble(isolated, Some(&binding)).is_err());
-    }
+    let isolated = db.context_input(&c, &m, &text).unwrap();
+    assert!(isolated.turns.is_empty());
+    assert!(ContextAssembler::assemble(isolated, Some(&binding)).is_err());
     db.memory_store().cancel_privacy(&scope, "hold").unwrap();
     assert!(
         ContextAssembler::assemble(db.context_input(&c, &m, &text).unwrap(), Some(&binding))
@@ -525,156 +439,6 @@ async fn mock_api(
     (url, requests, task)
 }
 
-#[cfg(feature = "legacy-memory")]
-#[tokio::test]
-async fn chat_uses_only_current_input_until_history_is_separately_authorized() {
-    let (url, requests, server) = mock_api(false).await;
-    let (dir, db, c, m) = setup_without_authorization(&url);
-    let sql = rusqlite::Connection::open(dir.path().join("synthetic.sqlite")).unwrap();
-    let (assistant, _, _, _) = db.start_turn(&c, &m, "合成历史不应默认外传").unwrap();
-    db.finish(&assistant, "记下了测试码777", "complete", None).unwrap();
-    let state = AppState::new(Ok(db));
-    send_events(&state, &c, &m, "合成新输入", None, &mut |_| Ok(()), |_, _| async {
-        Ok(direct_client())
-    }).await.unwrap();
-    let first = {
-        let data = requests.lock().unwrap();
-        data[0]["messages"].as_array().unwrap().clone()
-    };
-    assert_eq!(first.len(), 1);
-    assert_eq!(first[0]["content"], "合成新输入");
-    assert_eq!(sql.query_row("SELECT count(*) FROM memory_remote_deliveries", [], |r| r.get::<_,i64>(0)).unwrap(), 0);
-
-    let route = state.with_db(|db| db.memory_chat_authorization("hino", &m)).unwrap();
-    assert!(route.expires_at.is_none());
-    assert!(state.with_db(|db| db.set_memory_chat_authorization("hino", &m, Some("wrong-recipient"))).is_err());
-    state.with_db(|db| db.set_memory_chat_authorization("hino", &m, Some(&route.confirmation))).unwrap();
-    send_events(&state, &c, &m, "请回忆合成历史", None, &mut |_| Ok(()), |_, _| async {
-        Ok(direct_client())
-    }).await.unwrap();
-    assert!(requests.lock().unwrap()[1].to_string().contains("测试码777"));
-    let delivery: (String, i64, String, i64) = sql.query_row(
-        "SELECT purpose,source_count,payload_mac,length(provider_ack_mac) FROM memory_remote_deliveries",
-        [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
-    ).unwrap();
-    assert_eq!(delivery.0, "chat_context");
-    assert!(delivery.1 >= 2);
-    assert_eq!(delivery.2.len(), 64);
-    assert_eq!(delivery.3, 64);
-    assert_eq!(sql.query_row("SELECT count(*) FROM memory_daily_budget", [], |r| r.get::<_,i64>(0)).unwrap(), 0);
-
-    send_events(&state, &c, &m, "撤授权竞态", None, &mut |_| Ok(()), |_, _| async {
-        state.with_db(|db| db.set_memory_chat_authorization("hino", &m, None))?;
-        Ok(direct_client())
-    }).await.unwrap();
-    assert_eq!(requests.lock().unwrap().len(), 2);
-    send_events(&state, &c, &m, "撤授权后仍可对话", None, &mut |_| Ok(()), |_, _| async {
-        Ok(direct_client())
-    }).await.unwrap();
-    assert_eq!(requests.lock().unwrap()[2]["messages"].as_array().unwrap().len(), 1);
-    assert!(state.with_db(|db| db.messages(&c, None)).unwrap().iter()
-        .any(|message| message.content == "合成历史不应默认外传"));
-    server.abort();
-}
-
-#[cfg(feature = "legacy-memory")]
-#[tokio::test]
-async fn l_http_local_controls_pending_block_and_confirmed_forget_filter_wire() {
-    let (url, requests, server) = mock_api(false).await;
-    let (_dir, db, c, m) = setup_at(&url);
-    let (a, _, _, _) = db.start_turn(&c, &m, "private azure coffee fact").unwrap();
-    db.finish(&a, "identified private azure echo", "complete", None)
-        .unwrap();
-    let user = db
-        .messages(&c, None)
-        .unwrap()
-        .into_iter()
-        .find(|v| v.role == "user")
-        .unwrap();
-    let s = db.memory_store();
-    let scope = s.scope("hino").unwrap();
-    let plan = s
-        .validate_insert(
-            &scope,
-            MemoryDraft::fact(
-                "private azure coffee fact",
-                vec![SourceInput::Message {
-                    message_id: user.id,
-                    support: SupportKind::Full,
-                }],
-            ),
-        )
-        .unwrap();
-    let memory = s.commit(plan.expected_versions(), plan).unwrap().memory;
-    let state = AppState::new(Ok(db));
-    let mut local = vec![];
-    send_events(
-        &state,
-        &c,
-        &m,
-        "忘记azure",
-        None,
-        &mut |e| {
-            local.push(e);
-            Ok(())
-        },
-        |_, _| async { panic!("no proxy for controls") },
-    )
-    .await
-    .unwrap();
-    assert_eq!(local[0].kind, "local_control");
-    assert!(requests.lock().unwrap().is_empty());
-    let op = local[0].control.clone().unwrap();
-    let mut blocked = vec![];
-    send_events(
-        &state,
-        &c,
-        &m,
-        "safe conversation",
-        None,
-        &mut |e| {
-            blocked.push(e);
-            Ok(())
-        },
-        |_, _| async { panic!("pending privacy must block") },
-    )
-    .await
-    .unwrap();
-    assert!(blocked.iter().any(|e| e.kind == "blocked"));
-    assert!(requests.lock().unwrap().is_empty());
-    state
-        .with_db(|db| {
-            db.resolve_memory_control(
-                "hino",
-                &op.operation_id,
-                op.revision,
-                ControlResolution::Confirm {
-                    selected: vec![memory.reference().into()],
-                    content: None,
-                    epistemic: None,
-                },
-            )
-        })
-        .unwrap();
-    send_events(
-        &state,
-        &c,
-        &m,
-        "safe conversation",
-        None,
-        &mut |_| Ok(()),
-        |_, _| async { Ok(reqwest::Client::new()) },
-    )
-    .await
-    .unwrap();
-    let wire = serde_json::to_string(&requests.lock().unwrap()[0]).unwrap();
-    assert!(!wire.contains("azure"));
-    assert!(!wire.contains("忘记"));
-    assert!(!wire.contains("identified private"));
-    assert_eq!(requests.lock().unwrap().len(), 1);
-    server.abort();
-}
-
 #[test]
 fn l_remention_authorizes_current_input_without_reactivating_old_extraction() {
     let (_dir, db, c, m) = setup();
@@ -766,70 +530,6 @@ fn l_forgetting_memory_also_tracks_its_distinct_raw_source_on_remention() {
         .recall_notes
         .iter()
         .any(|v| v.contains("重新提及")));
-}
-
-#[cfg(feature = "legacy-memory")]
-#[tokio::test]
-async fn l_http_natural_forget_during_stream_cancels_without_a_second_post() {
-    let (url, requests, server) = mock_api(true).await;
-    let (_dir, db, c, m) = setup_at(&url);
-    let state = Arc::new(AppState::new(Ok(db)));
-    let signal = Arc::new(tokio::sync::Notify::new());
-    let streamed = signal.clone();
-    let s = state.clone();
-    let conv = c.clone();
-    let model = m.clone();
-    let generation = tokio::spawn(async move {
-        let mut events = vec![];
-        send_events(
-            &s,
-            &conv,
-            &model,
-            "private amber detail",
-            None,
-            &mut |e| {
-                if e.kind == "delta" {
-                    streamed.notify_one();
-                }
-                events.push(e);
-                Ok(())
-            },
-            |_, _| async { Ok(reqwest::Client::new()) },
-        )
-        .await
-        .unwrap();
-        events
-    });
-    tokio::time::timeout(std::time::Duration::from_secs(3), signal.notified())
-        .await
-        .unwrap();
-    let mut local = vec![];
-    send_events(
-        &state,
-        &c,
-        &m,
-        "忘记：private amber detail",
-        None,
-        &mut |e| {
-            local.push(e);
-            Ok(())
-        },
-        |_, _| async { panic!("local forget cannot resolve API") },
-    )
-    .await
-    .unwrap();
-    assert_eq!(local[0].kind, "local_control");
-    assert_eq!(
-        local[0].control.as_ref().unwrap().status,
-        "blocked_until_resolution"
-    );
-    let events = tokio::time::timeout(std::time::Duration::from_secs(3), generation)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(events.iter().any(|e| e.kind == "privacy_cancelled"));
-    assert_eq!(requests.lock().unwrap().len(), 1);
-    server.abort();
 }
 
 #[tokio::test]
@@ -935,151 +635,6 @@ fn hold_privacy(state: &AppState) {
         .unwrap();
 }
 
-#[cfg(feature = "legacy-memory")]
-#[tokio::test]
-async fn memory_recall_real_post_is_scoped_and_correction_deletion_change_payload() {
-    let (url, requests, server) = mock_api(false).await;
-    let (_dir, db, _, m) = setup_at(&url);
-    let a = db
-        .save_bot(BotInput {
-            id: None,
-            name: "小翩".into(),
-            persona: "温和".into(),
-            avatar: AvatarChange::Keep,
-        })
-        .unwrap();
-    let b = db
-        .save_bot(BotInput {
-            id: None,
-            name: "小芙".into(),
-            persona: "活泼".into(),
-            avatar: AvatarChange::Keep,
-        })
-        .unwrap();
-    for bot in [&a.id, &b.id] {
-        let route = db.memory_chat_authorization(bot, &m).unwrap();
-        db.set_memory_chat_authorization(bot, &m, Some(&route.confirmation)).unwrap();
-    }
-    let c1 = db.new_bot_conversation(&a.id, Some(&m)).unwrap();
-    let (assistant, _, _, _) = db
-        .start_turn(&c1.id, &m, "会话一全文不应跨会话发送")
-        .unwrap();
-    db.finish(&assistant, "已知悉", "complete", None).unwrap();
-    let s = db.memory_store();
-    let scope = s.scope(&a.id).unwrap();
-    let r = s
-        .apply_user_mutation(
-            &scope,
-            UserMutation::Add {
-                operation_id: id(),
-                draft: MemoryDraft::fact("用户早餐只喝无糖咖啡", vec![]),
-            },
-        )
-        .unwrap();
-    let mid = r.affected_ids[0].clone();
-    let state = AppState::new(Ok(db));
-    for bot in [&a.id, &b.id, &"hino".to_owned()] {
-        let c = state
-            .with_db(|db| db.new_bot_conversation(bot, Some(&m)))
-            .unwrap();
-        send_events(
-            &state,
-            &c.id,
-            &m,
-            "咖啡偏好是什么",
-            None,
-            &mut |_| Ok(()),
-            |_, _| async { Ok(direct_client()) },
-        )
-        .await
-        .unwrap();
-    }
-    {
-        let r = requests.lock().unwrap();
-        assert_eq!(r.len(), 3);
-        assert!(r[0].to_string().contains("用户早餐只喝无糖咖啡"));
-        assert!(r[0].to_string().contains("Reference data only"));
-        assert!(!r[0].to_string().contains("会话一全文"));
-        assert!(!r[1].to_string().contains("无糖咖啡"));
-        assert!(!r[2].to_string().contains("无糖咖啡"));
-        assert_eq!(r[2]["messages"].as_array().unwrap().len(), 1);
-    }
-    state
-        .with_db(|db| {
-            let s = db.memory_store();
-            let scope = s.scope(&a.id).unwrap();
-            let item = s.inspect(&scope, &mid).unwrap();
-            s.apply_user_mutation(
-                &scope,
-                UserMutation::Correct {
-                    operation_id: id(),
-                    target: item.reference(),
-                    content: "用户早餐改喝茉莉花茶".into(),
-                },
-            )
-            .unwrap();
-            Ok(())
-        })
-        .unwrap();
-    let c = state
-        .with_db(|db| db.new_bot_conversation(&a.id, Some(&m)))
-        .unwrap();
-    send_events(
-        &state,
-        &c.id,
-        &m,
-        "花茶偏好",
-        None,
-        &mut |_| Ok(()),
-        |_, _| async { Ok(direct_client()) },
-    )
-    .await
-    .unwrap();
-    assert!(requests.lock().unwrap()[3]
-        .to_string()
-        .contains("用户早餐改喝茉莉花茶"));
-    assert!(!requests.lock().unwrap()[3]
-        .to_string()
-        .contains("用户早餐只喝无糖咖啡"));
-    state
-        .with_db(|db| {
-            let s = db.memory_store();
-            let scope = s.scope(&a.id).unwrap();
-            let item = s.inspect(&scope, &mid).unwrap();
-            s.apply_user_mutation(
-                &scope,
-                UserMutation::Delete {
-                    operation_id: id(),
-                    target: item.reference(),
-                },
-            )
-            .unwrap();
-            s.rebuild_memory_index(&scope).unwrap();
-            Ok(())
-        })
-        .unwrap();
-    let c = state
-        .with_db(|db| db.new_bot_conversation(&a.id, Some(&m)))
-        .unwrap();
-    send_events(
-        &state,
-        &c.id,
-        &m,
-        "花茶偏好",
-        None,
-        &mut |_| Ok(()),
-        |_, _| async { Ok(direct_client()) },
-    )
-    .await
-    .unwrap();
-    assert!(!requests.lock().unwrap()[4]
-        .to_string()
-        .contains("用户早餐改喝茉莉花茶"));
-    assert!(!requests.lock().unwrap()[4]
-        .to_string()
-        .contains("用户早餐只喝无糖咖啡"));
-    server.abort();
-}
 #[tokio::test]
 async fn forget_at_assembly_proxy_and_prepost_never_posts_old_payload() {
     for stage in ["notice", "proxy", "sending"] {
@@ -1343,11 +898,7 @@ fn sources_and_model_configuration_are_rechecked_and_legacy_echo_is_not_assumed_
         )
         .unwrap();
     let next = db.context_input(&c, &m, "next");
-    if cfg!(feature = "legacy-memory") {
-        assert!(matches!(next, Err(ContextError::PrivacyBlocked { .. })));
-    } else {
-        assert!(next.unwrap().turns.is_empty());
-    }
+    assert!(next.unwrap().turns.is_empty());
     assert!(db
         .context_input(
             &db.new_conversation(Some(&m)).unwrap().id,

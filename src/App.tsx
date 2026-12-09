@@ -44,9 +44,7 @@ import { useNativeFileDrop } from "./nativeFileDrop";
 import { bridge, desktop } from "./bridge";
 import type { AgentModel, AgentPermissionMode, AttachmentLocation, MagpieStatus } from "./types";
 import { MediaJobCards, useConversationMediaJobs } from "./components/MediaJobCards";
-import { InteractiveModelOperations } from "./components/InteractiveModelOperations";
 import { NativeMessageParts } from "./components/NativeMessageParts";
-import { RealtimeOperations } from "./components/RealtimeOperations";
 import { modelEfforts } from "./components/magpie";
 import Settings from "./components/Settings";
 import {
@@ -60,10 +58,8 @@ import BotAvatar from "./components/BotAvatar";
 import hinoIcon from "./assets/hino-icon.png";
 
 const devLane = import.meta.env.DEV && (import.meta.env.VITE_HINO_DEV_LANE || "dev");
-const showExperimentalControls = import.meta.env.DEV && import.meta.env.VITE_HINO_EXPERIMENTAL_CONTROLS === "1";
 import BotEditor from "./components/BotEditor";
 import ContextNotice from "./components/ContextNotice";
-import MemoryPanel from "./components/MemoryPanel";
 import CodexTaskList from "./components/CodexTaskList";
 import ReminderList from "./components/ReminderList";
 import ConversationSearch from "./components/ConversationSearch";
@@ -72,7 +68,6 @@ import {
   AttachmentAction, AttachmentCard, AttachmentPreviewDialog, HistoryAttachmentActions,
   PendingAttachmentCard, clipboardImages, type PreviewSelection,
 } from "./components/Attachments";
-import { mightMemoryControl } from "./state/memory-controls";
 const MarkdownMessage = lazy(() => import("./components/MarkdownMessage"));
 
 function Mark({ small = false }: { small?: boolean }) {
@@ -449,7 +444,6 @@ export default function App() {
     agentModels.find((model) => model.active)?.name ?? "选择模型";
   const activeMagpie = agentModels.find((model) => model.active && model.provider === "magpie");
   const magpieAvailable = magpieStatus?.state === "connected" && magpieStatus.url === activeMagpie?.baseUrl && magpieStatus.models.some((model) => model.id === activeMagpie.modelId);
-  const [memoryOpen, setMemoryOpen] = useState(false);
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
   const [botEditor, setBotEditor] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -457,7 +451,6 @@ export default function App() {
     () => window.matchMedia("(max-width: 900px)").matches,
   );
   const [deleteId, setDeleteId] = useState<string | null>(null);
-  const [cleanupMemories, setCleanupMemories] = useState(false);
   const [atBottom, setAtBottom] = useState(true);
   const [copied, setCopied] = useState<string | null>(null);
   const [older, setOlder] = useState(false);
@@ -484,7 +477,7 @@ export default function App() {
   const addAttachmentsEnabled = s.ready && desktop && !attachmentLocked && attachments.length < MAX_DRAFT_ATTACHMENTS;
   const sidebarOverlay = !collapsed && window.matchMedia("(max-width: 900px)").matches;
   const acceptsDrop = addAttachmentsEnabled && !sidebarOverlay && !settings && !searchOpen &&
-    !memoryOpen && !workspaceOpen && !botEditor && !deleteId && !previewOpen;
+    !workspaceOpen && !botEditor && !deleteId && !previewOpen;
   const dragActive = useNativeFileDrop("composer", acceptsDrop, (paths) => void s.addAttachmentPaths(paths));
   const retryableTurn = retryableAttachmentTurn(messages);
   const canSend = !!(draft.trim() || attachments.length) && !draftBusy && desktop && !s.permissionModeBusy && !modelBusy;
@@ -561,15 +554,6 @@ export default function App() {
     };
   }, []);
   useEffect(() => {
-    if (!s.legacyMemoryEnabled) return;
-    const changed = (event: Event) =>
-      useChat
-        .getState()
-        .invalidateCodexTasks((event as CustomEvent<string>).detail);
-    window.addEventListener("hino-memory-changed", changed);
-    return () => window.removeEventListener("hino-memory-changed", changed);
-  }, [s.legacyMemoryEnabled]);
-  useEffect(() => {
     s.loadCodexTasks();
     const timer = window.setInterval(() => {
       s.loadCodexTasks();
@@ -624,10 +608,6 @@ export default function App() {
     requestAnimationFrame(() => sidebarOpenButton.current?.focus());
   };
   const openMemory = () => {
-    if (s.legacyMemoryEnabled) {
-      setMemoryOpen(true);
-      return;
-    }
     if (window.matchMedia("(max-width: 900px)").matches) setCollapsed(true);
     setSettingsView("memory");
     setSettings(true);
@@ -839,7 +819,6 @@ export default function App() {
                   aria-label={`删除 ${c.title}`}
                   onClick={(e) => {
                     deleteTrigger.current = e.currentTarget;
-                    setCleanupMemories(false);
                     setDeleteId(c.id);
                   }}
                 >
@@ -1201,11 +1180,7 @@ export default function App() {
               <textarea
                 ref={input}
                 value={draft}
-                onChange={(e) => {
-                  s.setDraft(e.target.value);
-                  if (s.legacyMemoryEnabled)
-                    void bridge.memoryInputActivity().catch(() => {});
-                }}
+                onChange={(e) => s.setDraft(e.target.value)}
                 onCompositionStart={() => {
                   composing.current = true;
                 }}
@@ -1300,14 +1275,6 @@ export default function App() {
                   </button>
                 </div>
                 <div className="composer-bottom-right">
-                  {showExperimentalControls && desktop && s.current && (
-                    <InteractiveModelOperations
-                      key={s.current}
-                      conversationId={s.current}
-                      attachments={messages.flatMap((message) => message.attachments ?? [])}
-                    />
-                  )}
-                  {showExperimentalControls && desktop && s.current && <RealtimeOperations key={s.current} conversationId={s.current} />}
                   <Dropdown.Root onOpenChange={(open) => {
                     if (!open || !desktop) return;
                     setMagpieLoading(true);
@@ -1395,27 +1362,15 @@ export default function App() {
                     </Dropdown.Portal>
                   </Dropdown.Root>
                   {s.active ? (
-                    <>
-                      {s.legacyMemoryEnabled && !attachments.length && mightMemoryControl(draft) && (
-                        <button
-                          type="button"
-                          className="text-button"
-                          disabled={s.controlBusy || !desktop}
-                          onClick={() => void s.send()}
-                        >
-                          处理记忆指令
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className="send-button stop-button"
-                        aria-label="停止生成"
-                        title="停止生成"
-                        onClick={() => void s.stop()}
-                      >
-                        <Square size={14} fill="currentColor" />
-                      </button>
-                    </>
+                    <button
+                      type="button"
+                      className="send-button stop-button"
+                      aria-label="停止生成"
+                      title="停止生成"
+                      onClick={() => void s.stop()}
+                    >
+                      <Square size={14} fill="currentColor" />
+                    </button>
                   ) : (
                     <button
                       className="send-button"
@@ -1475,13 +1430,6 @@ export default function App() {
         initialView={settingsView}
         onClose={() => setSettings(false)}
       />
-      {s.legacyMemoryEnabled && (
-        <MemoryPanel
-          open={memoryOpen}
-          bot={currentBot}
-          onClose={() => setMemoryOpen(false)}
-        />
-      )}
       <BotEditor
         open={botEditor !== null}
         bot={s.bots.find((b) => b.id === botEditor)}
@@ -1510,21 +1458,8 @@ export default function App() {
           >
             <Dialog.Title>删除这段对话？</Dialog.Title>
             <Dialog.Description>
-              全部消息及原文索引将删除。
-              {s.legacyMemoryEnabled && "默认保留已形成的长期记忆。"}
-              此操作无法撤销。
+              全部消息及原文索引将删除。此操作无法撤销。
             </Dialog.Description>
-            {s.legacyMemoryEnabled && (
-              <label className="delete-memory-choice">
-                <input
-                  type="checkbox"
-                  checked={cleanupMemories}
-                  disabled={deleting}
-                  onChange={(e) => setCleanupMemories(e.target.checked)}
-                />
-                同时清理此对话的衍生记忆；仅保留其他合法来源充分支持的内容
-              </label>
-            )}
             <div>
               <button
                 ref={cancelDelete}
@@ -1541,7 +1476,7 @@ export default function App() {
                   if (!deleteId) return;
                   setDeleting(true);
                   try {
-                    await s.remove(deleteId, s.legacyMemoryEnabled && cleanupMemories);
+                    await s.remove(deleteId);
                     setDeleteId(null);
                   } catch {
                     /* store displays error */

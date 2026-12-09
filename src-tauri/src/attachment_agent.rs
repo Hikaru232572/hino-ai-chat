@@ -383,7 +383,6 @@ mod tests {
                 crate::claude::MODEL,
                 "fixture",
                 None,
-                &crate::memory::embedding::DenseHits::default(),
                 crate::attachments::AttachmentSubmission {
                     ids: vec![current.clone()],
                     ..Default::default()

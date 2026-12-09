@@ -103,8 +103,7 @@ impl AgentEgress {
                 body,
                 reply,
             } = incoming;
-            let allowed_payload = (crate::memory::LEGACY_MEMORY_ENABLED && !prepared.allows_remote_history())
-                || body.is_empty()
+            let allowed_payload = body.is_empty()
                 || serde_json::from_slice::<serde_json::Value>(&body)
                     .ok()
                     .is_some_and(|value| value["model"].as_str().is_some_and(|wire| {

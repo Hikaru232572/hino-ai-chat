@@ -1,4 +1,3 @@
-#![cfg(not(feature = "legacy-memory"))]
 
 use hino_chat_core::{
     baishou_host::{BaiShouHost, Config},

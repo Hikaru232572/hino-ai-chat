@@ -14,9 +14,10 @@ it("offers current-agent historical attachment authorization in default memory s
   expect(html).not.toContain("回答模型</label>");
 });
 
-it("retains legacy history authorization and includes attachment scope", () => {
+it("limits the authorization component to the current Agent's historical attachments", () => {
   const html = renderToStaticMarkup(createElement(ChatHistoryAuthorization, { botId: "a" }));
-  expect(html).toContain("回答时使用历史与记忆");
+  expect(html).toContain("历史附件授权");
   expect(html).toContain("历史附件及其派生上下文");
-  expect(html).toContain("回答模型");
+  expect(html).toContain("允许当前 Agent 使用历史附件");
+  expect(html).not.toContain("回答模型");
 });

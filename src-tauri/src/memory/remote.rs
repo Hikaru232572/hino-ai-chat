@@ -1,6 +1,5 @@
 use super::{
     store::{digest, encode},
-    ExecutionInput,
 };
 use crate::{
     db::Db,
@@ -10,9 +9,6 @@ use rusqlite::{params, OptionalExtension};
 use sha2::{Digest, Sha256};
 
 pub(crate) const GRANT_LIFETIME_SECS: i64 = 30 * 24 * 60 * 60;
-pub(crate) const CONSENT_REQUIRED: &str = "authorization_required";
-pub(crate) const PROTECTED_PAYLOAD: &str = "protected_payload";
-
 pub(crate) fn contains_credential(text: &str) -> bool {
     text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----")
         || text.lines().any(|line| {
@@ -36,30 +32,6 @@ pub(crate) fn contains_credential(text: &str) -> bool {
                 || field.ends_with("_ACCESS_TOKEN")
                 || field.ends_with("_CLIENT_SECRET")
         })
-}
-
-impl super::MemoryStore<'_> {
-    pub(crate) fn memory_allowed_for_remote(
-        &self,
-        scope: &super::BotScope,
-        id: &str,
-    ) -> super::Result<bool> {
-        let item = self.inspect(scope, id)?;
-        let restrictions = self.restrictions(scope)?;
-        let sources = self.qualified_sources(scope, &item, &restrictions)?;
-        Ok(!contains_credential(&item.content)
-            && !item.topic_key.as_deref().is_some_and(contains_credential)
-            && !sources.is_empty()
-            && sources
-                .iter()
-                .all(|source| match source.source_kind.as_str() {
-                    "manual" => true,
-                    "message" => self
-                        .raw_message(scope, &source.source_ref)
-                        .is_ok_and(|message| !contains_credential(&message.content)),
-                    _ => false,
-                }))
-    }
 }
 
 pub(crate) struct RemoteRoute {
@@ -110,21 +82,7 @@ pub struct RemoteChatAuthorization {
     pub expires_at: Option<i64>,
 }
 
-pub(crate) struct OrganizerPermit {
-    pub(crate) route_digest: String,
-    pub(crate) grant: MemoryRemoteGrant,
-    pub(crate) authorized_from: i64,
-}
-
 impl Db {
-    pub(crate) fn organizer_route_for(
-        &self,
-        model: &str,
-        endpoint: &Endpoint,
-    ) -> Result<RemoteRoute, String> {
-        self.openai_memory_route("openai_compatible_organizer", model, endpoint)
-    }
-
     fn openai_memory_route(
         &self,
         purpose: &str,
@@ -181,12 +139,12 @@ impl Db {
         conversation: Option<&str>,
     ) -> Result<RemoteChatPolicy, String> {
         let (id, route, _) = self.chat_memory_route(model)?;
-        let attachment_history = if !super::LEGACY_MEMORY_ENABLED && model == crate::claude::MODEL {
+        let attachment_history = if model == crate::claude::MODEL {
             conversation.map(|conv| self.conversation_has_attachment_sources(conv)).transpose()?.unwrap_or(false)
         } else {
             false
         };
-        let grant = if super::LEGACY_MEMORY_ENABLED || attachment_history {
+        let grant = if attachment_history {
             self.find_memory_remote_grant(bot, "chat_context", model, &id, &route)?
         } else {
             None
@@ -211,64 +169,6 @@ impl Db {
             model_label: label,
             expires_at: current.map(|grant| grant.expires_at),
         })
-    }
-
-    pub fn memory_organizer_authorization(
-        &self,
-        bot: &str,
-        model: &str,
-    ) -> Result<RemoteChatAuthorization, String> {
-        self.memory_store().scope(bot).map_err(|e| e.to_string())?;
-        let endpoint = self.chat_endpoint(model)?;
-        let route = self.organizer_route_for(model, &endpoint)?;
-        let current = self.find_memory_remote_grant(bot, "live", "", model, &route)?;
-        Ok(RemoteChatAuthorization {
-            confirmation: route.digest,
-            recipient: route.recipient,
-            model_label: endpoint.label,
-            expires_at: current.map(|grant| grant.expires_at),
-        })
-    }
-
-    pub fn revoke_memory_organizer_authorization(
-        &self,
-        bot: &str,
-        lane: &str,
-    ) -> Result<(), String> {
-        self.memory_store().scope(bot).map_err(|e| e.to_string())?;
-        if !matches!(lane, "live" | "backfill") {
-            return Err("整理授权范围无效。".into());
-        }
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .map_err(|e| e.to_string())?;
-        tx.execute(
-            "UPDATE memory_remote_grants SET revoked_at=max(approved_at,?3)
-             WHERE bot_id=?1 AND purpose=?2 AND revoked_at IS NULL",
-            params![bot, lane, chrono::Utc::now().timestamp()],
-        )
-        .map_err(|e| e.to_string())?;
-        tx.execute(
-            "UPDATE memory_jobs SET status='paused',error_code=?3,lease_owner=NULL,lease_until=NULL
-             WHERE bot_id=?1 AND lane=?2 AND status IN ('pending','running','retry_wait')",
-            params![bot, lane, CONSENT_REQUIRED],
-        )
-        .map_err(|e| e.to_string())?;
-        if lane == "live" {
-            tx.execute(
-                "UPDATE memory_settings SET enabled=0,revision=revision+1 WHERE bot_id=?",
-                [bot],
-            )
-            .map_err(|e| e.to_string())?;
-        } else {
-            tx.execute(
-                "UPDATE memory_settings SET backfill_enabled=0,revision=revision+1 WHERE bot_id=?",
-                [bot],
-            )
-            .map_err(|e| e.to_string())?;
-        }
-        tx.commit().map_err(|e| e.to_string())
     }
 
     pub fn set_memory_chat_authorization(
@@ -378,166 +278,5 @@ impl Db {
             params![id(),bot,purpose,scope_key,model,route.digest,route.recipient,live_after_seq,now,now + GRANT_LIFETIME_SECS],
         ).map_err(|e| e.to_string())?;
         Ok(true)
-    }
-
-    pub(crate) fn organizer_after_seq(
-        &self,
-        bot: &str,
-        model: &str,
-    ) -> Result<Option<i64>, String> {
-        let Ok(route) = self
-            .chat_endpoint(model)
-            .and_then(|endpoint| self.organizer_route_for(model, &endpoint))
-        else {
-            return Ok(None);
-        };
-        Ok(self
-            .find_memory_remote_grant(bot, "live", "", model, &route)?
-            .and_then(|g| g.live_after_seq))
-    }
-
-    pub(crate) fn organizer_permit(
-        &self,
-        input: &ExecutionInput,
-        endpoint: &Endpoint,
-    ) -> Result<OrganizerPermit, String> {
-        let configured = self.chat_endpoint(&input.model_entry_id)?;
-        let route = self.organizer_route_for(&input.model_entry_id, &configured)?;
-        if endpoint.url != configured.url
-            || endpoint.model != configured.model
-            || endpoint.key != configured.key
-        {
-            return Err(CONSENT_REQUIRED.into());
-        }
-        let (lane, consent): (String, Option<String>) = self
-            .conn
-            .query_row(
-                "SELECT lane,consent_id FROM memory_jobs WHERE job_id=? AND bot_id=?",
-                params![input.job_id, input.bot_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .map_err(|e| e.to_string())?;
-        let scope_key = match (lane.as_str(), consent.as_deref()) {
-            ("live", None) => "",
-            ("backfill", Some(scope_key)) => scope_key,
-            _ => return Err(CONSENT_REQUIRED.into()),
-        };
-        let grant = self
-            .find_memory_remote_grant(
-                &input.bot_id,
-                &lane,
-                scope_key,
-                &input.model_entry_id,
-                &route,
-            )?
-            .ok_or(CONSENT_REQUIRED)?;
-        let from = match grant.live_after_seq {
-            Some(from) if lane == "live" => from,
-            None if lane == "backfill" => self
-                .conn
-                .query_row(
-                    "SELECT from_seq FROM memory_backfill_consent
-                     WHERE consent_id=?1 AND bot_id=?2 AND conversation_id=?3 AND to_seq>=?4",
-                    params![scope_key, input.bot_id, input.conversation_id, input.to_seq],
-                    |r| r.get::<_, i64>(0),
-                )
-                .optional()
-                .map_err(|e| e.to_string())?
-                .ok_or(CONSENT_REQUIRED)?,
-            _ => return Err(CONSENT_REQUIRED.into()),
-        };
-        if input.from_seq < from
-            || input
-                .sources
-                .iter()
-                .any(|source| source.seq <= input.from_seq || source.seq > input.to_seq)
-        {
-            return Err(CONSENT_REQUIRED.into());
-        }
-        Ok(OrganizerPermit {
-            route_digest: route.digest,
-            grant,
-            authorized_from: from,
-        })
-    }
-
-    pub(crate) fn organizer_disclosure(
-        &self,
-        input: &ExecutionInput,
-        permit: &OrganizerPermit,
-    ) -> Result<ExecutionInput, String> {
-        let mut outgoing = input.clone();
-        outgoing.messages.clear();
-        outgoing.candidates.clear();
-        let store = self.memory_store();
-        let scope = store.scope(&input.bot_id).map_err(|e| e.to_string())?;
-        let restrictions = store.restrictions(&scope).map_err(|e| e.to_string())?;
-        let conversation =
-            (permit.grant.purpose == "backfill").then_some(input.conversation_id.as_str());
-        let mut read = self.conn.prepare(
-            "SELECT EXISTS(SELECT 1 FROM messages m JOIN conversations c ON c.id=m.conversation_id
-             WHERE m.id=?1 AND c.bot_id=?2 AND m.seq>?3 AND m.seq<=?4
-               AND (?5 IS NULL OR m.conversation_id=?5)
-               AND (m.role='user' OR (m.role='assistant'
-                  AND EXISTS(SELECT 1 FROM source_dependency_edges l WHERE l.bot_id=?2 AND l.derived_ref=m.id)
-                  AND NOT EXISTS(SELECT 1 FROM source_dependency_edges l WHERE l.bot_id=?2 AND l.derived_ref=m.id
-                    AND (l.kind<>'message' OR NOT EXISTS(
-                      SELECT 1 FROM messages u WHERE u.id=l.source_ref AND u.conversation_id=m.conversation_id
-                        AND u.turn_id=m.turn_id AND u.role='user' AND u.seq>?3 AND u.seq<=?4))))))",
-        ).map_err(|e| e.to_string())?;
-        let mut within_scope = |source: &str| {
-            read.query_row(
-                params![
-                    source,
-                    input.bot_id,
-                    permit.authorized_from,
-                    input.to_seq,
-                    conversation
-                ],
-                |row| row.get::<_, bool>(0),
-            )
-            .map_err(|e| e.to_string())
-        };
-        for message in &input.messages {
-            if !within_scope(&message.source.id)? {
-                continue;
-            }
-            if contains_credential(&message.content) {
-                if message.source.role == "user" {
-                    return Err(PROTECTED_PAYLOAD.into());
-                }
-                continue;
-            }
-            outgoing.messages.push(message.clone());
-        }
-        for candidate in &input.candidates {
-            if contains_credential(&candidate.content)
-                || candidate
-                    .topic_key
-                    .as_deref()
-                    .is_some_and(contains_credential)
-            {
-                continue;
-            }
-            let sources = store
-                .qualified_sources(&scope, candidate, &restrictions)
-                .map_err(|e| e.to_string())?;
-            let mut qualified = !sources.is_empty();
-            for source in sources {
-                if source.source_kind != "message"
-                    || !within_scope(&source.source_ref)?
-                    || !store
-                        .raw_message(&scope, &source.source_ref)
-                        .is_ok_and(|m| !contains_credential(&m.content))
-                {
-                    qualified = false;
-                    break;
-                }
-            }
-            if qualified {
-                outgoing.candidates.push(candidate.clone());
-            }
-        }
-        Ok(outgoing)
     }
 }

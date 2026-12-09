@@ -1160,7 +1160,6 @@ mod attachment_tests {
             .is_empty());
     }
 
-    #[cfg(not(feature = "legacy-memory"))]
     #[test]
     fn attachment_sources_stay_out_of_baishou_and_require_history_consent() {
         let db = Db::memory().unwrap();

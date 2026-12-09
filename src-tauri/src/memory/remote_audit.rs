@@ -112,64 +112,6 @@ impl Db {
         usize::try_from(bytes).map_err(|_| "远程引用位置无效。".into())
     }
 
-    pub(crate) fn record_memory_tool_delivery(
-        &self,
-        prepared: &crate::context::PreparedContext,
-        request_id: &str,
-        value: &serde_json::Value,
-    ) -> Result<Option<String>, String> {
-        let mut sources = Vec::new();
-        for (kind, key, id_field, content_field) in [
-            ("memory", "memories", "id", "content"),
-            ("message", "history", "message_id", "text"),
-        ] {
-            let records = value[key].as_array().ok_or("无效的记忆工具出站结果。")?;
-            for item in records {
-                let id = item[id_field].as_str().ok_or("无效的记忆工具来源。")?;
-                let revision = item["revision"].as_i64().ok_or("无效的记忆工具版本。")?;
-                let content = item[content_field].as_str().ok_or("无效的记忆工具内容。")?;
-                let from = if kind == "message" {
-                    let offset = item["char_offset"].as_i64().ok_or("无效的记忆工具片段。")?;
-                    self.memory_excerpt_byte_start(prepared.scope.id(), id, offset)?
-                } else {
-                    0
-                };
-                sources.push(DeliverySource {
-                    kind,
-                    id,
-                    revision,
-                    byte_from: from,
-                    byte_to: from + content.len(),
-                });
-            }
-        }
-        if sources.is_empty() {
-            return Ok(None);
-        }
-        let grant = prepared
-            .remote
-            .as_ref()
-            .and_then(|policy| policy.grant.as_ref())
-            .ok_or("此回合没有记忆工具出站授权。")?;
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .map_err(|e| e.to_string())?;
-        let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
-        let id = crate::models::id();
-        self.record_memory_delivery(Delivery {
-            id: &id,
-            bot: prepared.scope.id(),
-            grant,
-            job_or_turn: request_id,
-            transport: "agent_memory_tool",
-            payload: &bytes,
-            sources: &sources,
-        })?;
-        tx.commit().map_err(|e| e.to_string())?;
-        Ok(Some(id))
-    }
-
     fn memory_remote_audit_key(&self) -> Result<[u8; 32], String> {
         let existing = self
             .conn

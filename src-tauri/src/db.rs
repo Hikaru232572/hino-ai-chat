@@ -151,7 +151,6 @@ impl Db {
             .optional()
             .map_err(err)
     }
-    #[cfg(not(feature = "legacy-memory"))]
     pub(crate) fn baishou_source_allowed(
         &self, bot_id: &str, conversation: &str, assistant: Option<&str>,
     ) -> Result<bool, String> {
@@ -173,7 +172,6 @@ impl Db {
             |row| row.get(0),
         ).map_err(err)
     }
-    #[cfg(not(feature = "legacy-memory"))]
     pub(crate) fn baishou_pending_text(
         &self, bot: &str, conversation: &str, assistant: &str,
     ) -> Result<Option<(String, String)>, String> {
@@ -517,10 +515,6 @@ impl Db {
             .map_err(err)?;
         Ok(())
     }
-    pub fn delete_conversation(&self, conv: &str) -> Result<(), String> {
-        self.delete_conversation_with_memories(conv, false)
-    }
-
     /// Commit an authorized native turn's text projection into local history.
     pub fn commit_native_turn(
         &self,

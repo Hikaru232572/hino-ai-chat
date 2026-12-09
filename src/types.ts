@@ -4,41 +4,11 @@ export interface ModelEntry {
   modelId: string;
   name: string;
 }
-export interface MemorySettingsStatus {
-  bot_id: string;
-  enabled: boolean;
-  model_entry_id: string | null;
-  auto_from_seq: number | null;
-  budget_day: string;
-  budget: { attempts: number; input_reserved: number; output_reserved: number };
-  jobs: MemoryJobStatus[];
-  ranges?: {
-    position?: number;
-    conversation_id: string;
-    title: string;
-    first_seq: number;
-    last_seq: number;
-    message_count: number;
-  }[];
-  paused_reason?: string | null;
-  live_expires_at?: number | null;
-}
 export interface MemoryRemoteAuthorization {
   recipient: string;
   model_label: string;
   confirmation: string;
   expires_at: number | null;
-}
-export interface MemoryJobStatus {
-  job_id: string;
-  conversation_id: string;
-  lane: string;
-  from_seq: number;
-  to_seq: number;
-  status: string;
-  error_code: string | null;
-  retry_count: number;
-  next_run: number;
 }
 export interface Provider {
   id: string;
@@ -341,7 +311,6 @@ export type AgentPermissionMode =
   | "assistApproval"
   | "fullAccess";
 export interface Snapshot {
-  legacyMemoryEnabled?: boolean;
   bots: Bot[];
   lastBotId: string;
   lastConversations: Record<string, string>;
@@ -434,11 +403,9 @@ export interface Reminder {
   error: string | null;
 }
 export interface ChatEvent {
-  control?: ControlOperation | null;
   kind:
     | "preparing"
     | "notice"
-    | "local_control"
     | "blocked"
     | "started"
     | "sending"
@@ -516,27 +483,6 @@ export interface MemoryVersions {
   privacy_epoch: number;
   data_revision: number;
 }
-export interface MemoryItem {
-  id: string;
-  bot_id: string;
-  kind: "fact" | "episode";
-  content: string;
-  status: "active" | "superseded" | "pending" | "invalid" | "forgotten";
-  epistemic: "asserted" | "plan" | "uncertain" | "hypothetical" | "roleplay";
-  topic_key: string | null;
-  revision: number;
-  manual_lock: boolean;
-  created_at: string;
-  updated_at: string;
-  occurred_start: string | null;
-  occurred_end: string | null;
-  time_precision: string;
-  time_zone: string | null;
-  valid_from: string | null;
-  valid_to: string | null;
-  origin: string;
-  algorithm_version: string;
-}
 export interface MemorySource {
   source_ref: string;
   source_kind: "manual" | "message" | "retained";
@@ -549,8 +495,8 @@ export interface MemorySource {
 export interface MemoryEvidence {
   id: string;
   revision: number;
-  kind: MemoryItem["kind"];
-  epistemic: MemoryItem["epistemic"];
+  kind: "fact" | "episode";
+  epistemic: "asserted" | "plan" | "uncertain" | "hypothetical" | "roleplay";
   observation?: boolean;
   topic_key?: string | null;
   occurred_start: string | null;
@@ -560,58 +506,6 @@ export interface MemoryEvidence {
   valid_from: string | null;
   valid_to: string | null;
   sources: MemorySource[];
-}
-export interface MemoryCursor {
-  bot_id: string;
-  query_digest: string;
-  versions: MemoryVersions;
-  before: number;
-  index_revision: number;
-}
-export interface MemoryPage {
-  items: MemoryItem[];
-  next: MemoryCursor | null;
-  versions: MemoryVersions;
-  index_pending: boolean;
-}
-export interface MemoryDraft {
-  kind: MemoryItem["kind"];
-  content: string;
-  epistemic: MemoryItem["epistemic"];
-  topic_key: string | null;
-  occurred_start: string | null;
-  occurred_end: string | null;
-  time_precision: string;
-  time_zone: string | null;
-  valid_from: string | null;
-  valid_to: string | null;
-  sources: {
-    kind: "message";
-    message_id: string;
-    support: MemorySource["support"];
-  }[];
-  algorithm_version: string;
-}
-export type MemoryMutation =
-  | { Add: { operation_id: string; draft: MemoryDraft } }
-  | {
-      Correct: {
-        operation_id: string;
-        target: { id: string; revision: number };
-        content: string;
-      };
-    }
-  | {
-      Delete: {
-        operation_id: string;
-        target: { id: string; revision: number };
-      };
-    };
-export interface MemoryReceipt {
-  operation_id: string;
-  status: string;
-  affected_ids: string[];
-  versions: MemoryVersions;
 }
 export interface ModelProfile {
   window: number | null;
@@ -640,51 +534,6 @@ export type ContextIssue =
     }
   | { kind: "privacyBlocked"; operations: string[]; reason: string }
   | { kind: "stale" | "cancelled" | "invalid" };
-export interface PendingPrivacyOperation {
-  operation_id: string;
-  revision: number;
-  status: string;
-  candidates: { kind: "memory" | "message"; id: string; revision: number }[];
-  scope_unknown: boolean;
-  failure_code: string | null;
-}
-
-export type MemoryTarget = {
-  kind: "memory" | "message";
-  id: string;
-  revision: number;
-};
-export interface ControlOperation {
-  applied_targets?: MemoryTarget[];
-  restoration_required?: boolean;
-  operation_id: string;
-  bot_id: string;
-  intent: "remember" | "correct" | "forget" | "state_change";
-  body: string;
-  status: string;
-  revision: number;
-  scope_unknown: boolean;
-  candidates: {
-    target: MemoryTarget;
-    content: string;
-    sources: MemorySource[];
-    conversation_id: string | null;
-    changed: boolean;
-  }[];
-  receipt: MemoryReceipt | null;
-  failure_code: string | null;
-}
-export type ControlResolution =
-  | { action: "restore"; content: string; epistemic: MemoryItem["epistemic"] }
-  | {
-      action: "confirm";
-      selected: MemoryTarget[];
-      content: string | null;
-      epistemic: MemoryItem["epistemic"] | null;
-    }
-  | { action: "relocate"; query: string }
-  | { action: "cancel" };
-
 export interface BaiShouHostError {
   code: string;
   message: string;
