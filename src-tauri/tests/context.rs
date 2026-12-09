@@ -367,7 +367,7 @@ async fn short_text_tail_is_visible_before_the_upstream_finishes() {
             }
             panic!("event stream ended without the complete text");
         }).await;
-        let request = state.active.lock().unwrap().as_ref().unwrap().request_id.clone();
+        let request = state.active_run(&c).unwrap().request_id;
         state.cancel(&request).unwrap();
         received
     };
@@ -680,7 +680,7 @@ async fn forget_at_assembly_proxy_and_prepost_never_posts_old_payload() {
             ),
             "{stage} must expose a privacy recovery entry"
         );
-        assert!(state.active.lock().unwrap().is_none());
+        assert!(!state.has_active_runs());
         server.abort();
     }
 }

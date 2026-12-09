@@ -36,9 +36,15 @@ export function attachmentScopeAvailable(
       s.deletingConversations.includes(scope.conversationId)
     ) &&
     !(
-      s.active?.sourceKey === scope.key &&
-      s.active.submittedAttachmentKeys?.length &&
-      !s.active.persistedUserMessageId
+      (s.active?.sourceKey === scope.key &&
+        s.active.submittedAttachmentKeys?.length &&
+        !s.active.persistedUserMessageId) ||
+      Object.values(s.activeRuns ?? {}).some(
+        (run) =>
+          run.sourceKey === scope.key &&
+          run.submittedAttachmentKeys?.length &&
+          !run.persistedUserMessageId,
+      )
     )
   );
 }
@@ -66,7 +72,11 @@ export function recoverAttachmentSubmissions(
     const submitted = draft.submission;
     if (
       submitted?.conversationId !== conversationId ||
-      (!settled && s.active?.sourceKey === key)
+      (!settled &&
+        (s.active?.sourceKey === key ||
+          Object.values(s.activeRuns ?? {}).some(
+            (run) => run.sourceKey === key,
+          )))
     )
       continue;
     if (

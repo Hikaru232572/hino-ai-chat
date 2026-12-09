@@ -16,8 +16,12 @@ export default function WorkspaceDialog({
   const [choosing, setChoosing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const currentActive = s.current
+    ? (s.activeRuns[s.current] ??
+      (s.active?.conversationId === s.current ? s.active : null))
+    : s.active;
   const busy =
-    !!s.active || s.workspaceBusy || saving || choosing || !s.current;
+    !!currentActive || s.workspaceBusy || saving || choosing || !s.current;
   useEffect(() => {
     if (!open) return;
     setPath(useChat.getState().workspace ?? "");

@@ -251,6 +251,7 @@ export const bridge = {
     allow: boolean,
     answers?: Record<string, string | string[]>,
     reason?: string,
+    rememberForSession?: boolean,
   ) =>
     invoke<void>("resolve_tool_permission", {
       requestId,
@@ -258,6 +259,7 @@ export const bridge = {
       allow,
       answers: answers ?? null,
       reason: reason ?? null,
+      rememberForSession: rememberForSession ?? false,
     }),
   listCodexTasks: (botId: string) =>
     invoke<CodexTask[]>("list_codex_tasks", { botId }),

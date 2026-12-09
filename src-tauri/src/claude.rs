@@ -510,21 +510,20 @@ pub(crate) fn tool_activity(event: &Value) -> Option<String> {
 /// existing no-prompt semantics.
 async fn approve_host_write(
     state: &AppState,
+    conversation_id: &str,
     action: Value,
     cancel: &CancellationToken,
     emit: &mut (dyn FnMut(DispatchEvent<'_>) -> Result<(), String> + Send),
 ) -> Result<(), String> {
     let mode = state
-        .active
-        .lock()
-        .map_err(|_| "请求状态不可用。")?
-        .as_ref()
+        .active_run(conversation_id)
         .ok_or("请求已结束。")?
         .permission_mode;
     if mode.full_access() {
         return Ok(());
     }
-    let decision = crate::tool_permission::request(state, action, cancel, emit).await?;
+    let decision =
+        crate::tool_permission::request(state, conversation_id, action, cancel, emit).await?;
     if decision["allow"].as_bool().unwrap_or(false) {
         Ok(())
     } else {
@@ -571,6 +570,7 @@ pub(crate) async fn call_tool(
             let path = workspace.to_string_lossy().into_owned();
             approve_host_write(
                 state,
+                &prepared.conversation,
                 json!({"kind":"delegate_codex","task":task,"project_path":path}),
                 cancel,
                 emit,
@@ -620,6 +620,7 @@ pub(crate) async fn call_tool(
             )?;
             let decision = crate::tool_permission::request(
                 state,
+                conversation,
                 json!({"kind":"media_task","plan":plan}),
                 cancel,
                 emit,
@@ -647,6 +648,7 @@ pub(crate) async fn call_tool(
         "create_reminder" => {
             approve_host_write(
                 state,
+                &prepared.conversation,
                 json!({"kind":"create_reminder","message":text("message")?,"at":text("at")?}),
                 cancel,
                 emit,
@@ -670,6 +672,7 @@ pub(crate) async fn call_tool(
             state.with_db(|db| db.validate_context(prepared).map_err(|e| e.to_string()))?;
             approve_host_write(
                 state,
+                &prepared.conversation,
                 json!({"kind":"cancel_reminder","id":text("id")?}),
                 cancel,
                 emit,

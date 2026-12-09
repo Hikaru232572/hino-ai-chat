@@ -27,9 +27,13 @@ impl AgentPermissionMode {
     }
 
     pub(crate) fn from_setting(value: Option<String>) -> Result<Self, String> {
-        value.map(|value| serde_json::from_value(serde_json::Value::String(value))
-            .map_err(|_| "保存的 Agent 权限档位无效。".to_string()))
-            .transpose().map(Option::unwrap_or_default)
+        value
+            .map(|value| {
+                serde_json::from_value(serde_json::Value::String(value))
+                    .map_err(|_| "保存的 Agent 权限档位无效。".to_string())
+            })
+            .transpose()
+            .map(Option::unwrap_or_default)
     }
 }
 
@@ -38,38 +42,75 @@ pub struct Permission {
     pub id: String,
     pub(crate) action: serde_json::Value,
 }
+
 pub(crate) struct Pending {
     pub request_id: String,
-    id: String,
+    pub conversation_id: String,
+    pub id: String,
     reply: oneshot::Sender<serde_json::Value>,
 }
 
-/// Returns the user's decision object: `{allow, answers?, reason?}`.
+/// Returns a session-scoped allow rule key for tools eligible for "remember for this session".
+/// Interactive questions, plans, billing media tasks, and destructive operations never auto-allow.
+pub(crate) fn session_rule_key(action: &serde_json::Value) -> Option<String> {
+    match action["kind"].as_str()? {
+        "native_tool" => {
+            let tool = action["tool_name"].as_str()?.trim();
+            if tool.is_empty() {
+                return None;
+            }
+            // Never auto-remember shell execution across a whole session silently unless explicitly supported,
+            // allow file/search/web/MCP tools cleanly.
+            if matches!(tool, "Bash" | "PowerShell" | "powershell" | "bash") {
+                return None;
+            }
+            Some(format!("native_tool:{tool}"))
+        }
+        "create_reminder" => Some("create_reminder".into()),
+        _ => None,
+    }
+}
+
+/// Returns the user's decision object: `{allow, answers?, reason?, rememberForSession?, autoAllowed?}`.
 pub(crate) async fn request(
     state: &AppState,
+    conversation_id: &str,
     action: serde_json::Value,
     cancel: &CancellationToken,
     emit: &mut (dyn FnMut(DispatchEvent<'_>) -> Result<(), String> + Send),
 ) -> Result<serde_json::Value, String> {
-    let request_id = state
-        .active
-        .lock()
-        .map_err(|_| "请求状态不可用。")?
-        .as_ref()
-        .ok_or("请求已结束。")?
-        .request_id
-        .clone();
+    let active = state
+        .active_run(conversation_id)
+        .ok_or("请求已结束。")?;
+    let request_id = active.request_id.clone();
+    let rule = session_rule_key(&action);
+    if let Some(rule_key) = rule.as_deref() {
+        if state.is_session_tool_allowed(conversation_id, rule_key) {
+            return Ok(serde_json::json!({"allow": true, "autoAllowed": true}));
+        }
+    }
     let permission = Permission {
         id: crate::models::id(),
         action,
     };
     let (tx, rx) = oneshot::channel();
     {
-        let mut pending = state.tool_permission.lock().map_err(|_| "授权状态不可用。")?;
-        if pending.is_some() {
-            return Err("已有工具正在等待授权。".into());
+        let mut pending = state
+            .tool_permission
+            .lock()
+            .map_err(|_| "授权状态不可用。")?;
+        if pending.values().any(|p| p.request_id == request_id) {
+            return Err("当前对话已有工具正在等待授权。".into());
         }
-        *pending = Some(Pending { request_id, id: permission.id.clone(), reply: tx });
+        pending.insert(
+            permission.id.clone(),
+            Pending {
+                request_id: request_id.clone(),
+                conversation_id: conversation_id.to_owned(),
+                id: permission.id.clone(),
+                reply: tx,
+            },
+        );
     }
     let result = async {
         emit(DispatchEvent::Permission(&permission))?;
@@ -79,12 +120,15 @@ pub(crate) async fn request(
         }
     }
     .await;
-    let mut pending = state
-        .tool_permission
-        .lock()
-        .map_err(|_| "授权状态不可用。")?;
-    if pending.as_ref().is_some_and(|p| p.id == permission.id) {
-        *pending = None;
+    if let Ok(mut pending) = state.tool_permission.lock() {
+        pending.remove(&permission.id);
+    }
+    if let (Ok(decision), Some(rule_key)) = (&result, rule.as_deref()) {
+        if decision["allow"].as_bool() == Some(true)
+            && decision["rememberForSession"].as_bool() == Some(true)
+        {
+            state.remember_session_tool_allow(conversation_id, rule_key);
+        }
     }
     result
 }
@@ -97,8 +141,16 @@ pub fn resolve_tool_permission(
     allow: bool,
     answers: Option<serde_json::Value>,
     reason: Option<String>,
+    remember_for_session: Option<bool>,
 ) -> Result<(), String> {
-    state.resolve_tool_permission(&request_id, &permission_id, allow, answers, reason)
+    state.resolve_tool_permission_with_options(
+        &request_id,
+        &permission_id,
+        allow,
+        answers,
+        reason,
+        remember_for_session.unwrap_or(false),
+    )
 }
 
 impl AppState {
@@ -111,7 +163,34 @@ impl AppState {
         answers: Option<serde_json::Value>,
         reason: Option<String>,
     ) -> Result<(), String> {
-        resolve(self, request_id, permission_id, allow, answers, reason)
+        self.resolve_tool_permission_with_options(
+            request_id,
+            permission_id,
+            allow,
+            answers,
+            reason,
+            false,
+        )
+    }
+
+    pub fn resolve_tool_permission_with_options(
+        &self,
+        request_id: &str,
+        permission_id: &str,
+        allow: bool,
+        answers: Option<serde_json::Value>,
+        reason: Option<String>,
+        remember_for_session: bool,
+    ) -> Result<(), String> {
+        resolve(
+            self,
+            request_id,
+            permission_id,
+            allow,
+            answers,
+            reason,
+            remember_for_session,
+        )
     }
 }
 
@@ -122,13 +201,11 @@ fn resolve(
     allow: bool,
     answers: Option<serde_json::Value>,
     reason: Option<String>,
+    remember_for_session: bool,
 ) -> Result<(), String> {
     let active = state
-        .active
-        .lock()
-        .map_err(|_| "请求状态不可用。")?
-        .as_ref()
-        .is_some_and(|a| a.request_id == request_id && !a.cancel.is_cancelled());
+        .active_run_by_request(request_id)
+        .is_some_and(|a| !a.cancel.is_cancelled());
     if !active {
         return Err("本次聊天已结束，授权无效。".into());
     }
@@ -136,13 +213,16 @@ fn resolve(
         .tool_permission
         .lock()
         .map_err(|_| "授权状态不可用。")?;
-    if !pending
-        .as_ref()
-        .is_some_and(|p| p.request_id == request_id && p.id == permission_id)
-    {
+    let matches = pending
+        .get(permission_id)
+        .is_some_and(|p| p.request_id == request_id && p.id == permission_id);
+    if !matches {
         return Err("本次工具授权已失效。".into());
     }
-    let mut decision = serde_json::json!({"allow": allow});
+    let mut decision = serde_json::json!({
+        "allow": allow,
+        "rememberForSession": remember_for_session,
+    });
     if let Some(answers) = answers {
         decision["answers"] = answers;
     }
@@ -150,7 +230,7 @@ fn resolve(
         decision["reason"] = serde_json::Value::String(reason);
     }
     pending
-        .take()
+        .remove(permission_id)
         .unwrap()
         .reply
         .send(decision)
@@ -168,29 +248,31 @@ mod tests {
         state
             .begin_submission("turn", &conv.id, cancel.clone())
             .unwrap();
-        let action = serde_json::json!({"kind":"read_file", "path":std::env::temp_dir().join("hino-approval.txt")});
+        let action = serde_json::json!({"kind":"native_tool", "tool_name":"Read", "input":{"path":"a.txt"}});
         let mut emit = |event: DispatchEvent<'_>| {
             let DispatchEvent::Permission(p) = event else {
                 panic!("expected permission")
             };
-            assert!(resolve(&state, "other-turn", &p.id, true, None, None).is_err());
-            assert!(resolve(&state, "turn", "other-permission", true, None, None).is_err());
-            resolve(&state, "turn", &p.id, false, None, None).unwrap();
-            assert!(resolve(&state, "turn", &p.id, true, None, None).is_err());
+            assert!(resolve(&state, "other-turn", &p.id, true, None, None, false).is_err());
+            assert!(resolve(&state, "turn", "other-permission", true, None, None, false).is_err());
+            resolve(&state, "turn", &p.id, false, None, None, false).unwrap();
+            assert!(resolve(&state, "turn", &p.id, true, None, None, false).is_err());
             Ok(())
         };
-        assert!(!request(&state, action.clone(), &cancel, &mut emit)
+        assert!(!request(&state, &conv.id, action.clone(), &cancel, &mut emit)
             .await
             .unwrap()["allow"]
             .as_bool()
             .unwrap());
-        assert!(state.tool_permission.lock().unwrap().is_none());
+        assert!(state.tool_permission.lock().unwrap().is_empty());
         let mut stop = |_: DispatchEvent<'_>| {
             cancel.cancel();
             Ok(())
         };
-        assert!(request(&state, action, &cancel, &mut stop).await.is_err());
-        assert!(state.tool_permission.lock().unwrap().is_none());
+        assert!(request(&state, &conv.id, action, &cancel, &mut stop)
+            .await
+            .is_err());
+        assert!(state.tool_permission.lock().unwrap().is_empty());
         state.release("turn");
     }
 }

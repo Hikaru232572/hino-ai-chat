@@ -63,10 +63,28 @@ export default function App() {
   const actualTheme = useThemeSync();
   useCodexTaskSync(s.currentBotId);
 
+  const activeConversationIds = [
+    ...new Set([
+      ...Object.keys(s.activeRuns),
+      ...(s.active?.conversationId ? [s.active.conversationId] : []),
+    ]),
+  ];
+  const pendingPermissionConversationIds = [
+    ...new Set([
+      ...Object.keys(s.pendingPermissions),
+      ...(s.pendingPermission?.conversationId
+        ? [s.pendingPermission.conversationId]
+        : []),
+    ]),
+  ];
+  const currentActive = s.current
+    ? (s.activeRuns[s.current] ??
+      (s.active?.conversationId === s.current ? s.active : null))
+    : s.active;
   const messages = s.current ? (s.messages[s.current] ?? []) : [];
   const media = useConversationMediaJobs(
     desktop ? s.current : null,
-    s.active?.conversationId === s.current,
+    !!currentActive,
   );
   const scope = draftKey(s.currentBotId, s.current);
   const draft = s.drafts[scope] ?? "";
@@ -76,9 +94,9 @@ export default function App() {
     (item) => item.state !== "ready" || item.discarding,
   );
   const attachmentLocked =
-    s.active?.sourceKey === scope &&
-    !!s.active.submittedAttachmentKeys?.length &&
-    !s.active.persistedUserMessageId;
+    currentActive?.sourceKey === scope &&
+    !!currentActive.submittedAttachmentKeys?.length &&
+    !currentActive.persistedUserMessageId;
   const previewOpen = preview?.scope === scope;
   const addAttachmentsEnabled =
     s.ready &&
@@ -108,7 +126,8 @@ export default function App() {
     desktop &&
     !s.permissionModeBusy &&
     !models.modelBusy;
-  const modeSwitchBusy = !!s.active || s.permissionModeBusy || models.modelBusy;
+  const modeSwitchBusy =
+    activeConversationIds.length > 0 || s.permissionModeBusy || models.modelBusy;
   const currentBot = s.bots.find((b) => b.id === s.currentBotId);
   const conversations = s.conversations.filter(
     (c) => c.botId === s.currentBotId,
@@ -258,7 +277,8 @@ export default function App() {
         closeButtonRef={sidebarCloseButton}
         conversations={conversations}
         currentConversationId={s.current}
-        activeConversationId={s.active?.conversationId ?? null}
+        activeConversationIds={activeConversationIds}
+        pendingPermissionConversationIds={pendingPermissionConversationIds}
         hasActiveAgentModel={models.agentModels.some((model) => model.active)}
         actualTheme={actualTheme}
         onNewChat={() => void s.newChat()}

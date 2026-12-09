@@ -166,23 +166,16 @@ pub fn run() {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<chat::AppState>();
                 state.codex.stopped.cancel();
-                let cancel = state
-                    .active
-                    .lock()
-                    .ok()
-                    .and_then(|a| a.as_ref().map(|a| a.cancel.clone()));
-                if cancel.is_some() || state.codex.active.lock().map(|a| a.is_some()).unwrap_or(true) {
+                let has_runs = state.has_active_runs();
+                if has_runs || state.codex.active.lock().map(|a| a.is_some()).unwrap_or(true) {
                     api.prevent_close();
-                    if let Some(cancel) = cancel { cancel.cancel(); }
+                    state.cancel_all();
                     let w = window.clone();
                     tauri::async_runtime::spawn(async move {
                         loop {
                             let state = w.state::<chat::AppState>();
-                            if state
-                                .active
-                                .lock()
-                                .map(|a| a.is_none())
-                                .unwrap_or(true) && state.codex.active.lock().map(|a| a.is_none()).unwrap_or(false)
+                            if !state.has_active_runs()
+                                && state.codex.active.lock().map(|a| a.is_none()).unwrap_or(false)
                             {
                                 let _ = w.destroy();
                                 break;

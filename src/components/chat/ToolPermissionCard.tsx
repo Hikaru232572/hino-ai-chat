@@ -6,12 +6,16 @@ const MarkdownMessage = lazy(() => import("../MarkdownMessage"));
 
 export default function ToolPermissionCard() {
   const s = useChat();
-  const pending = s.pendingPermission;
+  const pending =
+    (s.current ? s.pendingPermissions[s.current] : undefined) ??
+    s.pendingPermission;
   const [answers, setAnswers] = useState<Record<string, string | string[]>>({});
   const [freeText, setFreeText] = useState<Record<string, string>>({});
+  const [rememberForSession, setRememberForSession] = useState(false);
   useEffect(() => {
     setAnswers({});
     setFreeText({});
+    setRememberForSession(false);
   }, [pending?.permission.id]);
   if (
     !pending ||
@@ -210,12 +214,79 @@ export default function ToolPermissionCard() {
           ))}
         </div>
       ) : (
-        <>
-          <pre className="tool-permission-json">
-            {JSON.stringify(action.input, null, 2)}
-          </pre>
-          <p>请核对命令、路径和修改内容，再决定是否允许本次操作。</p>
-        </>
+        (() => {
+          const inputObj =
+            action.input && typeof action.input === "object"
+              ? (action.input as Record<string, unknown>)
+              : null;
+          const filePath =
+            typeof inputObj?.file_path === "string"
+              ? inputObj.file_path
+              : typeof inputObj?.path === "string"
+                ? inputObj.path
+                : null;
+          const oldStr =
+            typeof inputObj?.old_string === "string"
+              ? inputObj.old_string
+              : null;
+          const newStr =
+            typeof inputObj?.new_string === "string"
+              ? inputObj.new_string
+              : typeof inputObj?.content === "string"
+                ? inputObj.content
+                : null;
+          const isEditDiff =
+            (action.tool_name === "Edit" || action.tool_name === "Write") &&
+            (oldStr !== null || newStr !== null);
+          return isEditDiff ? (
+            <div className="tool-permission-diff">
+              {filePath && (
+                <p className="tool-permission-path">文件：{filePath}</p>
+              )}
+              {oldStr !== null && (
+                <pre className="diff-block diff-del">
+                  {oldStr
+                    .split("\n")
+                    .slice(0, 40)
+                    .map((line) => `- ${line}`)
+                    .join("\n")}
+                </pre>
+              )}
+              {newStr !== null && (
+                <pre className="diff-block diff-add">
+                  {newStr
+                    .split("\n")
+                    .slice(0, 60)
+                    .map((line) => `+ ${line}`)
+                    .join("\n")}
+                </pre>
+              )}
+              <p>请核对文件路径和修改内容，再决定是否允许本次写入。</p>
+            </div>
+          ) : (
+            <>
+              <pre className="tool-permission-json">
+                {JSON.stringify(action.input, null, 2)}
+              </pre>
+              <p>请核对命令、路径和修改内容，再决定是否允许本次操作。</p>
+            </>
+          );
+        })()
+      )}
+      {((action.kind === "native_tool" &&
+        !["Bash", "PowerShell", "powershell", "bash"].includes(
+          action.tool_name,
+        )) ||
+        action.kind === "create_reminder") && (
+        <label className="tool-permission-remember">
+          <input
+            type="checkbox"
+            checked={rememberForSession}
+            disabled={s.permissionBusy}
+            onChange={(e) => setRememberForSession(e.target.checked)}
+          />
+          <span>本会话自动允许此类工具，不再重复询问</span>
+        </label>
       )}
       <div className="tool-permission-actions">
         <button
@@ -242,7 +313,14 @@ export default function ToolPermissionCard() {
             disabled={
               s.permissionBusy || (action.kind === "plan" && !action.plan)
             }
-            onClick={() => void s.resolvePermission(true)}
+            onClick={() =>
+              void s.resolvePermission(
+                true,
+                undefined,
+                undefined,
+                rememberForSession,
+              )
+            }
           >
             {action.kind === "plan" ? "批准计划" : "允许本次"}
           </button>

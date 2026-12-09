@@ -5,7 +5,7 @@ use crate::{
     models::*,
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -25,7 +25,8 @@ pub struct Active {
 }
 pub struct AppState {
     pub(crate) codex: crate::codex_jobs::Runtime,
-    pub(crate) tool_permission: Mutex<Option<crate::tool_permission::Pending>>,
+    pub(crate) tool_permission: Mutex<HashMap<String, crate::tool_permission::Pending>>,
+    pub(crate) session_tool_allows: Mutex<HashMap<String, HashSet<String>>>,
     pub db: Arc<Mutex<Result<Db, String>>>,
     pub(crate) operation_plans: Mutex<std::collections::HashMap<String, crate::model_operations::PlanRecord>>,
     pub(crate) media_jobs: crate::media_jobs::MediaJobs,
@@ -38,7 +39,7 @@ pub struct AppState {
     baishou_lifecycle: Option<crate::baishou_host::commands::ManagedHost>,
     baishou_policy: Arc<std::sync::atomic::AtomicU8>,
     pub(crate) baishou_admin: tokio::sync::Mutex<()>,
-    pub active: Mutex<Option<Active>>,
+    pub runs: Mutex<HashMap<String, Active>>,
     lifecycle: Mutex<Lifecycle>,
 }
 #[derive(Default)]
@@ -77,7 +78,8 @@ impl AppState {
     pub fn new(database: Result<Db, String>) -> Self {
         Self {
             codex: crate::codex_jobs::Runtime::default(),
-            tool_permission: Mutex::new(None),
+            tool_permission: Mutex::new(HashMap::new()),
+            session_tool_allows: Mutex::new(HashMap::new()),
             db: Arc::new(Mutex::new(database)),
             operation_plans: Mutex::new(std::collections::HashMap::new()),
             media_jobs: crate::media_jobs::MediaJobs::default(),
@@ -90,7 +92,7 @@ impl AppState {
             baishou_lifecycle: None,
             baishou_policy: Default::default(),
             baishou_admin: Default::default(),
-            active: Mutex::new(None),
+            runs: Mutex::new(HashMap::new()),
             lifecycle: Mutex::new(Lifecycle::default()),
         }
     }
@@ -188,6 +190,55 @@ impl AppState {
         guard.as_ref().map_err(Clone::clone)?.cleanup_agent_contexts()
             .map_err(|e| format!("CLI 本地上下文清理未完成：{e}"))
     }
+    pub fn active_runs(&self) -> Vec<Active> {
+        self.runs
+            .lock()
+            .map(|runs| runs.values().cloned().collect())
+            .unwrap_or_default()
+    }
+    pub fn active_run(&self, conversation_id: &str) -> Option<Active> {
+        self.runs
+            .lock()
+            .ok()
+            .and_then(|runs| runs.get(conversation_id).cloned())
+    }
+    pub fn active_run_by_request(&self, request_id: &str) -> Option<Active> {
+        self.runs
+            .lock()
+            .ok()
+            .and_then(|runs| runs.values().find(|a| a.request_id == request_id).cloned())
+    }
+    pub fn has_active_runs(&self) -> bool {
+        self.runs.lock().map(|runs| !runs.is_empty()).unwrap_or(false)
+    }
+    pub fn is_conversation_active(&self, conversation_id: &str) -> bool {
+        self.runs
+            .lock()
+            .map(|runs| runs.contains_key(conversation_id))
+            .unwrap_or(false)
+    }
+    pub fn cancel_all(&self) {
+        if let Ok(runs) = self.runs.lock() {
+            for run in runs.values() {
+                run.cancel.cancel();
+            }
+        }
+    }
+    pub(crate) fn remember_session_tool_allow(&self, conversation_id: &str, rule: &str) {
+        if let Ok(mut allows) = self.session_tool_allows.lock() {
+            allows
+                .entry(conversation_id.to_owned())
+                .or_default()
+                .insert(rule.to_owned());
+        }
+    }
+    pub(crate) fn is_session_tool_allowed(&self, conversation_id: &str, rule: &str) -> bool {
+        self.session_tool_allows
+            .lock()
+            .ok()
+            .and_then(|allows| allows.get(conversation_id).map(|set| set.contains(rule)))
+            .unwrap_or(false)
+    }
     pub fn begin_submission(
         &self,
         request: &str,
@@ -199,41 +250,40 @@ impl AppState {
         if gate.bots.contains(&bot) || gate.conversations.contains(conv) {
             return Err("这段对话或人物正在删除。".into());
         }
-        let mut active = self.active.lock().map_err(|_| "请求状态不可用。")?;
-        if active.is_some() {
-            return Err("已有一段对话正在生成，请先停止。".into());
+        let mut runs = self.runs.lock().map_err(|_| "请求状态不可用。")?;
+        if runs.contains_key(conv) {
+            return Err("当前对话正在生成，请先停止。".into());
         }
-        *active = Some(Active {
-            permission_mode: Default::default(),
-            request_id: request.into(),
-            conversation_id: conv.into(),
-            bot_id: bot,
-            cancel,
-            privacy_cancel: CancellationToken::new(),
-            prepared: None,
-            network_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        });
+        runs.insert(
+            conv.into(),
+            Active {
+                permission_mode: Default::default(),
+                request_id: request.into(),
+                conversation_id: conv.into(),
+                bot_id: bot,
+                cancel,
+                privacy_cancel: CancellationToken::new(),
+                prepared: None,
+                network_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            },
+        );
         Ok(())
     }
     pub fn register_context(&self, request: &str, p: Arc<PreparedContext>) -> Result<(), String> {
-        let mut active = self.active.lock().map_err(|_| "请求状态不可用。")?;
-        let a = active
-            .as_mut()
-            .filter(|a| a.request_id == request)
+        let mut runs = self.runs.lock().map_err(|_| "请求状态不可用。")?;
+        let a = runs
+            .values_mut()
+            .find(|a| a.request_id == request)
             .ok_or("请求已结束。")?;
         a.prepared = Some(p);
         Ok(())
     }
     pub fn release(&self, request: &str) {
         if let Ok(mut pending) = self.tool_permission.lock() {
-            if pending.as_ref().is_some_and(|p| p.request_id == request) {
-                *pending = None;
-            }
+            pending.retain(|_, p| p.request_id != request);
         }
-        if let Ok(mut active) = self.active.lock() {
-            if active.as_ref().is_some_and(|a| a.request_id == request) {
-                *active = None;
-            }
+        if let Ok(mut runs) = self.runs.lock() {
+            runs.retain(|_, a| a.request_id != request);
         }
     }
     pub async fn remove_bot(&self, bot: String, expected: i64) -> Result<(), String> {
@@ -291,11 +341,11 @@ impl AppState {
                     }
                 }
             }
-            if let Some(a) = self
-                .active
+            for a in self
+                .runs
                 .lock()
                 .map_err(|_| "请求状态不可用。")?
-                .as_ref()
+                .values()
                 .filter(|a| matches(a))
             {
                 a.cancel.cancel();
@@ -308,22 +358,22 @@ impl AppState {
         };
         for _ in 0..100 {
             if !self
-                .active
+                .runs
                 .lock()
                 .map_err(|_| "请求状态不可用。")?
-                .as_ref()
-                .is_some_and(&matches)
+                .values()
+                .any(&matches)
             {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         if self
-            .active
+            .runs
             .lock()
             .map_err(|_| "请求状态不可用。")?
-            .as_ref()
-            .is_some_and(matches)
+            .values()
+            .any(matches)
         {
             return Err("正在停止生成，请稍后重试删除。".into());
         }
@@ -369,6 +419,9 @@ impl AppState {
         match &target {
             Target::Bot(id, count) => self.with_db(|db| db.delete_bot(id, *count)),
             Target::Conversation(id) => {
+                if let Ok(mut allows) = self.session_tool_allows.lock() {
+                    allows.remove(id);
+                }
                 self.with_db(|db| db.delete_conversation(id))
             }
         }
@@ -379,8 +432,14 @@ impl AppState {
             f(db.as_ref().map_err(Clone::clone)?)
         };
         // Run after releasing the DB mutex. All app mutations use this boundary.
-        let active = self.active.lock().map_err(|_| "请求状态不可用。")?.clone();
-        if let Some(a) = active {
+        let active_list: Vec<Active> = self
+            .runs
+            .lock()
+            .map_err(|_| "请求状态不可用。")?
+            .values()
+            .cloned()
+            .collect();
+        for a in &active_list {
             if let Some(p) = &a.prepared {
                 let db = self.db.lock().map_err(|_| "本地数据库状态不可用。")?;
                 let valid = db
@@ -394,7 +453,7 @@ impl AppState {
                 }
             }
         }
-        let idle = self.active.lock().map_err(|_| "请求状态不可用。")?.is_none();
+        let idle = self.runs.lock().map_err(|_| "请求状态不可用。")?.is_empty();
         let job = self.codex.active.lock().map_err(|_| "委托任务状态不可用。")?.clone();
         if let Some(job) = job {
             let db = self.db.lock().map_err(|_| "本地数据库状态不可用。")?;
@@ -408,9 +467,9 @@ impl AppState {
         result
     }
     pub fn cancel(&self, id: &str) -> Result<(), String> {
-        let active = self.active.lock().map_err(|_| "请求状态不可用。")?;
-        if let Some(a) = active.as_ref() {
-            if a.request_id == id {
+        let runs = self.runs.lock().map_err(|_| "请求状态不可用。")?;
+        for a in runs.values() {
+            if a.request_id == id || a.conversation_id == id {
                 a.cancel.cancel();
             }
         }
@@ -587,8 +646,13 @@ where
         state,
         id: request.clone(),
     };
-    state.active.lock().map_err(|_| "请求状态不可用。")?
-        .as_mut().unwrap().permission_mode = permission_mode;
+    state
+        .runs
+        .lock()
+        .map_err(|_| "请求状态不可用。")?
+        .get_mut(conversation)
+        .ok_or("请求已结束。")?
+        .permission_mode = permission_mode;
     let mut event = ChatEvent {
         permission: None,
         kind: "preparing".into(),
@@ -674,11 +738,8 @@ where
     }
     event.notice = None;
     let active = state
-        .active
-        .lock()
-        .map_err(|_| "请求状态不可用。")?
-        .as_ref()
-        .cloned()
+        .active_run(conversation)
+        .filter(|a| a.request_id == request)
         .ok_or("请求已结束。")?;
     let endpoint = state.with_db(|db| db.chat_endpoint(model))?;
     if cancel.is_cancelled() {

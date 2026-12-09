@@ -200,13 +200,7 @@ pub fn set_agent_workspace(
     conversation_id: String,
     path: Option<String>,
 ) -> Result<Option<String>, String> {
-    let busy = state
-        .active
-        .lock()
-        .map_err(|_| "请求状态不可用。")?
-        .as_ref()
-        .is_some_and(|active| active.conversation_id == conversation_id);
-    if busy {
+    if state.is_conversation_active(&conversation_id) {
         return Err("当前对话正在生成，停止或完成后再切换执行目录。".into());
     }
     state.with_db(|db| {
@@ -372,8 +366,8 @@ pub fn set_agent_permission_mode(
     state: State<AppState>,
     mode: crate::tool_permission::AgentPermissionMode,
 ) -> Result<(), String> {
-    let active = state.active.lock().map_err(|_| "请求状态不可用。")?;
-    if active.is_some() {
+    let runs = state.runs.lock().map_err(|_| "请求状态不可用。")?;
+    if !runs.is_empty() {
         return Err("请等待当前回复结束后再切换权限。".into());
     }
     let value = serde_json::to_value(mode).map_err(|e| e.to_string())?;

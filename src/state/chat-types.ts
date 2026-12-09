@@ -57,6 +57,8 @@ export interface ChatState {
   theme: Theme;
   agentPermissionMode: AgentPermissionMode;
   active: Active | null;
+  activeRuns: Record<string, Active>;
+  pendingPermissions: Record<string, PendingPermission>;
   navVersion: number;
   mutationVersion: number;
   pendingWrites: number;
@@ -102,11 +104,12 @@ export interface ChatState {
   setWorkspace: (path: string | null) => Promise<boolean>;
   refresh: () => Promise<void>;
   send: (compatibilityBinding?: string, retryTurnId?: string) => Promise<void>;
-  stop: () => Promise<void>;
+  stop: (conversationId?: string) => Promise<void>;
   resolvePermission: (
     allow: boolean,
     answers?: Record<string, string | string[]>,
     reason?: string,
+    rememberForSession?: boolean,
   ) => Promise<void>;
   loadCodexTasks: () => Promise<void>;
   invalidateCodexTasks: (botId: string) => void;

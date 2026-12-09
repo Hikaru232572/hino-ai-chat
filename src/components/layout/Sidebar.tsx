@@ -22,7 +22,8 @@ export interface SidebarProps {
   closeButtonRef: RefObject<HTMLButtonElement | null>;
   conversations: Conversation[];
   currentConversationId: string | null;
-  activeConversationId: string | null;
+  activeConversationIds: string[];
+  pendingPermissionConversationIds: string[];
   hasActiveAgentModel: boolean;
   actualTheme: "light" | "dark";
   onNewChat: () => void;
@@ -40,7 +41,8 @@ export default function Sidebar({
   closeButtonRef,
   conversations,
   currentConversationId,
-  activeConversationId,
+  activeConversationIds,
+  pendingPermissionConversationIds,
   hasActiveAgentModel,
   actualTheme,
   onNewChat,
@@ -110,7 +112,14 @@ export default function Sidebar({
                 onClick={() => onOpenConversation(c.id)}
               >
                 <span
-                  className={`conversation-dot ${activeConversationId === c.id ? "generating" : ""}`}
+                  className={`conversation-dot ${pendingPermissionConversationIds.includes(c.id) ? "awaiting-approval" : activeConversationIds.includes(c.id) ? "generating" : ""}`}
+                  title={
+                    pendingPermissionConversationIds.includes(c.id)
+                      ? "等待你的批准"
+                      : activeConversationIds.includes(c.id)
+                        ? "正在运行"
+                        : undefined
+                  }
                 />
                 <span>{c.title}</span>
               </button>

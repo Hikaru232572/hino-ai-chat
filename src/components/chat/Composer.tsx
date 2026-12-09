@@ -106,6 +106,16 @@ export default function Composer({
   onSubmit,
 }: ComposerProps) {
   const s = useChat();
+  const currentActive = s.current
+    ? (s.activeRuns[s.current] ??
+      (s.active?.conversationId === s.current ? s.active : null))
+    : s.active;
+  const currentPermission = s.current
+    ? (s.pendingPermissions[s.current] ??
+      (s.pendingPermission?.conversationId === s.current
+        ? s.pendingPermission
+        : null))
+    : s.pendingPermission;
   const composing = useRef(false);
   const agentModelName =
     agentModels.find((model) => model.active)?.name ?? "选择模型";
@@ -137,22 +147,15 @@ export default function Composer({
           <ArrowDown size={17} />
         </button>
       )}
-      {s.active && s.active.conversationId !== s.current && (
-        <div className="busy-notice">
-          {s.bots.find((b) => b.id === s.active?.botId)?.name ?? "另一人物"}
-          的另一段对话正在生成{" "}
-          <button onClick={() => void s.stop()}>停止生成</button>
-        </div>
-      )}
       <div className="composer-notices">
         <CodexTaskList />
         <ReminderList />
         <ToolPermissionCard />
-        {s.active && s.active.conversationId === s.current && (
+        {currentActive && (
           <div className="activity-hint" role="status">
-            {s.pendingPermission && s.currentBotId === s.pendingPermission.botId
+            {currentPermission && s.currentBotId === currentPermission.botId
               ? "等待你的本次批准"
-              : (s.active.activity ?? "正在处理本轮请求")}
+              : (currentActive.activity ?? "正在处理本轮请求")}
           </div>
         )}
         {s.current && s.agentContextResets[s.current] && (
@@ -454,13 +457,13 @@ export default function Composer({
                 </Dropdown.Content>
               </Dropdown.Portal>
             </Dropdown.Root>
-            {s.active ? (
+            {currentActive ? (
               <button
                 type="button"
                 className="send-button stop-button"
                 aria-label="停止生成"
                 title="停止生成"
-                onClick={() => void s.stop()}
+                onClick={() => void s.stop(currentActive.conversationId || undefined)}
               >
                 <Square size={14} fill="currentColor" />
               </button>

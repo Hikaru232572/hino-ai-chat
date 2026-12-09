@@ -43,9 +43,9 @@ impl RequestDispatcher {
         // Called by the foreground coordinator before it enters final
         // persistence. Match the scheduler's active -> DB order, and never
         // retain a permit across a Pending poll.
-        let active = state.active.lock().map_err(|_| "请求状态不可用。")?;
-        let active = active
-            .as_ref()
+        let runs = state.runs.lock().map_err(|_| "请求状态不可用。")?;
+        let active = runs
+            .get(&prepared.conversation)
             .filter(|turn| {
                 turn.prepared
                     .as_deref()
@@ -411,10 +411,7 @@ mod tests {
             assert!(holds_db);
         });
         assert!(!state
-            .active
-            .lock()
-            .unwrap()
-            .as_ref()
+            .active_run(&prepared.conversation)
             .unwrap()
             .network_started
             .load(Ordering::SeqCst));

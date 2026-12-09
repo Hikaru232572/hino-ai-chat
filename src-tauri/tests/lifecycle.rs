@@ -63,7 +63,7 @@ async fn deleting_bot_blocks_new_conversations_and_requests_until_stream_finishe
         .is_err());
     s.with_db(|db| db.finish(&reply, "停止的部分", "stopped", None))
         .unwrap();
-    s.active.lock().unwrap().take();
+    s.release("r");
     deletion.await.unwrap().unwrap();
     assert!(s.with_db(|db| db.bot(&a)).is_err());
     assert!(s.with_db(|db| db.messages(&ac, None)).unwrap().is_empty());
@@ -76,11 +76,11 @@ async fn deleting_other_bot_does_not_cancel_generation_and_timeout_preserves_tar
     s.remove_bot(a.clone(), 1).await.unwrap();
     assert!(!token.is_cancelled());
     assert_eq!(
-        s.active.lock().unwrap().as_ref().unwrap().conversation_id,
+        s.active_run(&bc).unwrap().conversation_id,
         bc
     );
     assert!(s.new_conversation(&a, None).is_err());
-    s.active.lock().unwrap().take();
+    s.release("other");
     let token = CancellationToken::new();
     s.prepare("busy", &bc, &m, "继续", token.clone()).unwrap();
     let bot = s.with_db(|db| db.conversation_bot(&bc)).unwrap();

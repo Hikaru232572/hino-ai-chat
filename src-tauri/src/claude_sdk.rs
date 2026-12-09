@@ -534,10 +534,7 @@ pub async fn dispatch(
     on_event: &mut (dyn FnMut(DispatchEvent<'_>) -> Result<(), String> + Send),
 ) -> Result<String, String> {
     let mode = state
-        .active
-        .lock()
-        .map_err(|_| "请求状态不可用。")?
-        .as_ref()
+        .active_run(&prepared.conversation)
         .ok_or("请求已结束。")?
         .permission_mode;
     let workspace = state.with_db(|db| {
@@ -731,7 +728,11 @@ pub async fn dispatch(
                     let request = permission_event(&value)?;
                     let kind = request.action["kind"].as_str().unwrap_or("").to_string();
                     let decision = crate::tool_permission::request(
-                        state, request.action, cancel, on_event,
+                        state,
+                        &prepared.conversation,
+                        request.action,
+                        cancel,
+                        on_event,
                     )
                     .await?;
                     let allow = decision["allow"].as_bool().unwrap_or(false);

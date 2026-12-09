@@ -23,7 +23,11 @@ import {
   omit,
   type ChatState,
 } from "./chat-types";
-import { applyChatEvent } from "./run-events";
+import {
+  applyChatEvent,
+  findActiveRun,
+  hasAnyActiveRun,
+} from "./run-events";
 
 export { CLAUDE_CODE_MODEL_ID, draftKey } from "./chat-types";
 export type { Active, ChatState, PendingPermission } from "./chat-types";
@@ -105,6 +109,8 @@ export const useChat = create<ChatState>((set, get) => {
     theme: "system",
     agentPermissionMode: "requestApproval",
     active: null,
+    activeRuns: {},
+    pendingPermissions: {},
     navVersion: 0,
     mutationVersion: 0,
     pendingWrites: 0,
@@ -183,6 +189,12 @@ export const useChat = create<ChatState>((set, get) => {
         selectedModel: CLAUDE_CODE_MODEL_ID,
         workspace: null,
         codexTaskReminder: null,
+        active: findActiveRun(s, id),
+        pendingPermission:
+          s.pendingPermissions[id] ??
+          (s.pendingPermission?.conversationId === id
+            ? s.pendingPermission
+            : null),
       }));
       void bridge
         .agentWorkspace(id)
@@ -204,7 +216,7 @@ export const useChat = create<ChatState>((set, get) => {
         set((s) => {
           const keepLive =
             (s.messageVersions[id] ?? 0) !== messageVersion ||
-            s.active?.conversationId === id;
+            !!findActiveRun(s, id);
           const live = s.messages[id] ?? [];
           const merged = keepLive
             ? [
@@ -230,6 +242,8 @@ export const useChat = create<ChatState>((set, get) => {
         selectedModel: CLAUDE_CODE_MODEL_ID,
         workspace: null,
         codexTaskReminder: null,
+        active: null,
+        pendingPermission: null,
       });
       remember(get().currentBotId, null, version);
     },
@@ -392,7 +406,7 @@ export const useChat = create<ChatState>((set, get) => {
     },
     setAgentPermissionMode: async (mode) => {
       if (
-        get().active ||
+        hasAnyActiveRun(get()) ||
         get().permissionModeBusy ||
         get().agentPermissionMode === mode
       )
@@ -409,7 +423,7 @@ export const useChat = create<ChatState>((set, get) => {
     },
     setWorkspace: async (path) => {
       const conversation = get().current;
-      if (!conversation || get().active || get().workspaceBusy) return false;
+      if (!conversation || findActiveRun(get(), conversation) || get().workspaceBusy) return false;
       set({ workspaceBusy: true, error: null });
       try {
         const workspace = await bridge.setAgentWorkspace(conversation, path);
@@ -459,8 +473,12 @@ export const useChat = create<ChatState>((set, get) => {
       );
       const attachmentKeys = ready.map((item) => item.key);
       const model = CLAUDE_CODE_MODEL_ID;
+      const targetBusy = origin.current
+        ? !!findActiveRun(origin, origin.current)
+        : Object.values(origin.activeRuns).some((r) => r.sourceKey === source) ||
+          origin.active?.sourceKey === source;
       if (
-        origin.active ||
+        targetBusy ||
         origin.permissionModeBusy ||
         (!retryTurnId &&
           ((!text.trim() && !ready.length) || ready.length !== items.length)) ||
@@ -494,34 +512,45 @@ export const useChat = create<ChatState>((set, get) => {
           mutationVersion: s.mutationVersion + 1,
         }));
       };
-      set({
+      const runKey = origin.current ?? `pending:${operationId}`;
+      const newRun = {
+        operationId,
+        requestId: "pending",
+        botId: bot,
+        conversationId: origin.current ?? "",
+        cancelPending: false,
+        sourceKey: source,
+        submittedVersion: origin.draftVersions[source] ?? 0,
+        submittedText: text,
+        submittedAttachmentKeys: attachmentKeys,
+        retryTurnId,
+      };
+      set((s) => ({
         error: null,
-        pendingWrites: origin.pendingWrites + 1,
-        mutationVersion: origin.mutationVersion + 1,
-        active: {
-          operationId,
-          requestId: "pending",
-          botId: bot,
-          conversationId: origin.current ?? "",
-          cancelPending: false,
-          sourceKey: source,
-          submittedVersion: origin.draftVersions[source] ?? 0,
-          submittedText: text,
-          submittedAttachmentKeys: attachmentKeys,
-          retryTurnId,
-        },
-      });
+        pendingWrites: s.pendingWrites + 1,
+        mutationVersion: s.mutationVersion + 1,
+        active: newRun,
+        activeRuns: { ...s.activeRuns, [runKey]: newRun },
+      }));
       let conv = origin.current;
+      const getOwnRun = () => {
+        const s = get();
+        if (conv && s.activeRuns[conv]?.operationId === operationId)
+          return s.activeRuns[conv];
+        if (s.activeRuns[runKey]?.operationId === operationId)
+          return s.activeRuns[runKey];
+        return s.active?.operationId === operationId ? s.active : null;
+      };
       const recoverAfterSend = async () => {
         const conversationId = conv;
         if (!conversationId || (!attachmentKeys.length && !retryTurnId)) return;
         try {
           const rows = await bridge.messages(conversationId);
           set((s) => {
-            if (
-              s.active?.operationId !== operationId ||
-              !s.conversations.some((c) => c.id === conversationId)
-            )
+            const own =
+              s.activeRuns[conversationId]?.operationId === operationId ||
+              s.active?.operationId === operationId;
+            if (!own || !s.conversations.some((c) => c.id === conversationId))
               return {};
             const old = s.messages[conversationId] ?? [];
             const byId = new Map(rows.map((message) => [message.id, message]));
@@ -560,6 +589,21 @@ export const useChat = create<ChatState>((set, get) => {
               s.currentBotId === bot &&
               s.current === null;
             const target = draftKey(bot, c.id);
+            const prevRun =
+              s.activeRuns[runKey]?.operationId === operationId
+                ? s.activeRuns[runKey]
+                : s.active?.operationId === operationId
+                  ? s.active
+                  : null;
+            const migratedRun = prevRun
+              ? {
+                  ...prevRun,
+                  conversationId: c.id,
+                  sourceKey: stay ? target : source,
+                }
+              : null;
+            const nextRuns = omit(s.activeRuns, [runKey]);
+            if (migratedRun) nextRuns[c.id] = migratedRun;
             return {
               conversations: [
                 c,
@@ -589,13 +633,14 @@ export const useChat = create<ChatState>((set, get) => {
                       : {}),
                   }
                 : {}),
+              activeRuns: nextRuns,
               active:
                 s.active?.operationId === operationId
-                  ? {
-                      ...s.active,
-                      conversationId: c.id,
-                      sourceKey: stay ? target : source,
-                    }
+                  ? stay
+                    ? migratedRun
+                    : s.current
+                      ? (nextRuns[s.current] ?? null)
+                      : null
                   : s.active,
             };
           });
@@ -603,16 +648,16 @@ export const useChat = create<ChatState>((set, get) => {
             remember(bot, conv, get().navVersion);
         }
         if (
-          get().active?.operationId !== operationId ||
+          !getOwnRun() ||
           !get().conversations.some((c) => c.id === conv) ||
           get().deletingBots.includes(bot) ||
           get().deletingConversations.includes(conv)
         )
           return;
-        if (get().active?.cancelPending) return;
+        if (getOwnRun()?.cancelPending) return;
         let submissionId: string | undefined;
         if (attachmentDraft && attachmentKeys.length) {
-          const key = get().active!.sourceKey;
+          const key = getOwnRun()!.sourceKey;
           const draft = get().attachmentDrafts[key];
           const previous = draft.submission;
           submissionId =
@@ -641,7 +686,7 @@ export const useChat = create<ChatState>((set, get) => {
           model,
           text,
           (e) => {
-            if (get().active?.operationId === operationId) {
+            if (getOwnRun()) {
               if (e.kind === "started" && (!attachmentKeys.length || e.userMessageId))
                 releasePreparation();
               get().receive(e);
@@ -659,7 +704,7 @@ export const useChat = create<ChatState>((set, get) => {
                 }
               : undefined,
         );
-        if (submissionId && !get().active?.persistedUserMessageId)
+        if (submissionId && !getOwnRun()?.persistedUserMessageId)
           await recoverAfterSend();
       } catch (e) {
         set({
@@ -668,29 +713,70 @@ export const useChat = create<ChatState>((set, get) => {
         await recoverAfterSend();
       } finally {
         releasePreparation();
-        if (get().active?.operationId === operationId)
-          set({ active: null, pendingPermission: null });
+        set((s) => {
+          const removeKeys = Object.entries(s.activeRuns)
+            .filter(([, run]) => run.operationId === operationId)
+            .map(([k]) => k);
+          const nextRuns = omit(s.activeRuns, removeKeys);
+          const nextPerms = conv
+            ? omit(s.pendingPermissions, [conv])
+            : s.pendingPermissions;
+          return {
+            activeRuns: nextRuns,
+            pendingPermissions: nextPerms,
+            ...(s.active?.operationId === operationId ? { active: null } : {}),
+            ...(conv && s.pendingPermission?.conversationId === conv
+              ? { pendingPermission: null }
+              : s.active?.operationId === operationId
+                ? { pendingPermission: null }
+                : {}),
+          };
+        });
         void get().refresh();
       }
     },
-    stop: async () => {
-      const active = get().active;
+    stop: async (conversationId) => {
+      const s = get();
+      const targetId = conversationId ?? s.current;
+      const active = findActiveRun(s, targetId) ?? s.active;
       if (!active) return;
       if (active.requestId === "pending") {
-        set({ active: { ...active, cancelPending: true } });
+        const key =
+          Object.entries(s.activeRuns).find(
+            ([, r]) => r.operationId === active.operationId,
+          )?.[0] ?? active.conversationId;
+        set((cur) => ({
+          active:
+            cur.active?.operationId === active.operationId
+              ? { ...cur.active, cancelPending: true }
+              : cur.active,
+          activeRuns: key
+            ? { ...cur.activeRuns, [key]: { ...active, cancelPending: true } }
+            : cur.activeRuns,
+        }));
         return;
       }
       try {
         await bridge.stop(active.requestId);
-        if (get().pendingPermission?.requestId === active.requestId)
-          set({ pendingPermission: null });
+        set((cur) => ({
+          pendingPermissions: active.conversationId
+            ? omit(cur.pendingPermissions, [active.conversationId])
+            : cur.pendingPermissions,
+          pendingPermission:
+            cur.pendingPermission?.requestId === active.requestId
+              ? null
+              : cur.pendingPermission,
+        }));
       } catch (e) {
         set({ error: String(e) });
       }
     },
-    resolvePermission: async (allow, answers, reason) => {
-      const pending = get().pendingPermission;
-      if (!pending || get().permissionBusy) return;
+    resolvePermission: async (allow, answers, reason, rememberForSession) => {
+      const s = get();
+      const pending =
+        (s.current ? s.pendingPermissions[s.current] : undefined) ??
+        s.pendingPermission;
+      if (!pending || s.permissionBusy) return;
       set({ permissionBusy: true, error: null });
       try {
         await bridge.resolveToolPermission(
@@ -699,12 +785,18 @@ export const useChat = create<ChatState>((set, get) => {
           allow,
           answers,
           reason,
+          rememberForSession,
         );
-        set((s) => ({
+        set((cur) => ({
+          pendingPermissions:
+            cur.pendingPermissions[pending.conversationId]?.permission.id ===
+            pending.permission.id
+              ? omit(cur.pendingPermissions, [pending.conversationId])
+              : cur.pendingPermissions,
           pendingPermission:
-            s.pendingPermission?.permission.id === pending.permission.id
+            cur.pendingPermission?.permission.id === pending.permission.id
               ? null
-              : s.pendingPermission,
+              : cur.pendingPermission,
         }));
       } catch (e) {
         set({ error: String(e) });
@@ -760,7 +852,7 @@ export const useChat = create<ChatState>((set, get) => {
         shouldRefresh = !!result.shouldRefresh;
         return result.patch ?? {};
       });
-      if (shouldStop) void get().stop();
+      if (shouldStop) void get().stop(e.conversationId);
       if (shouldRefresh) void get().refresh();
     },
     remove: async (id) => {
@@ -784,6 +876,8 @@ export const useChat = create<ChatState>((set, get) => {
           drafts: omit(s.drafts, [key]),
           attachmentDrafts: omit(s.attachmentDrafts, [key]),
           draftVersions: omit(s.draftVersions, [key]),
+          activeRuns: omit(s.activeRuns, [id]),
+          pendingPermissions: omit(s.pendingPermissions, [id]),
           active: s.active?.conversationId === id ? null : s.active,
           pendingPermission:
             s.pendingPermission?.conversationId === id
@@ -828,6 +922,8 @@ export const useChat = create<ChatState>((set, get) => {
             attachmentDrafts: omit(s.attachmentDrafts, keys),
             draftVersions: omit(s.draftVersions, keys),
             lastConversations: omit(s.lastConversations, [id]),
+            activeRuns: omit(s.activeRuns, ids),
+            pendingPermissions: omit(s.pendingPermissions, ids),
             active: s.active?.botId === id ? null : s.active,
             pendingPermission:
               s.pendingPermission?.botId === id ? null : s.pendingPermission,
