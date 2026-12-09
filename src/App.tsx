@@ -2,12 +2,14 @@ import {
   lazy,
   Suspense,
   useEffect,
+  useId,
   useRef,
   useState,
   type CSSProperties,
 } from "react";
 import * as Dropdown from "@radix-ui/react-dropdown-menu";
 import * as Dialog from "@radix-ui/react-dialog";
+import { version as appVersion } from "../package.json";
 import {
   PanelLeftClose,
   PanelLeftOpen,
@@ -335,15 +337,30 @@ function WorkspaceDialog({
   onOpenChange: (open: boolean) => void;
 }) {
   const s = useChat();
+  const pathId = useId();
   const [path, setPath] = useState("");
+  const [choosing, setChoosing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const busy = !!s.active || s.workspaceBusy || saving || !s.current;
+  const busy = !!s.active || s.workspaceBusy || saving || choosing || !s.current;
   useEffect(() => {
     if (!open) return;
     setPath(useChat.getState().workspace ?? "");
     setError(null);
-  }, [open]);
+  }, [open, s.current]);
+  const choose = async () => {
+    if (busy) return;
+    setChoosing(true);
+    setError(null);
+    try {
+      const selected = await bridge.chooseWorkspaceDirectory();
+      if (selected !== null && useChat.getState().current === s.current) setPath(selected);
+    } catch (failure) {
+      setError(`无法打开文件夹选择窗口。 ${failure instanceof Error ? failure.message : String(failure)}`);
+    } finally {
+      setChoosing(false);
+    }
+  };
   const save = async (value: string | null) => {
     setSaving(true);
     setError(null);
@@ -355,7 +372,9 @@ function WorkspaceDialog({
     }
   };
   return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+    <Dialog.Root open={open} onOpenChange={(next) => {
+      if (!choosing) onOpenChange(next);
+    }}>
       <Dialog.Portal>
         <Dialog.Overlay className="confirm-overlay" />
         <Dialog.Content className="confirm-dialog workspace-dialog">
@@ -364,19 +383,27 @@ function WorkspaceDialog({
             Claude Code 在该目录启动，目录中的 CLAUDE.md、.claude 设置、Skills、
             Hooks 与 MCP 会随之生效。切换后本对话的 CLI 上下文会重新开始。
           </Dialog.Description>
-          <label className="workspace-field">
-            绝对路径
-            <input
-              value={path}
-              disabled={busy}
-              placeholder="例如 D:\projects\demo；留空恢复 Hino 默认"
-              onChange={(e) => setPath(e.target.value)}
-            />
-          </label>
+          <div className="workspace-field">
+            <label htmlFor={pathId}>绝对路径</label>
+            <div className="workspace-path-row">
+              <input
+                id={pathId}
+                value={path}
+                disabled={busy}
+                placeholder="例如 D:\projects\demo；留空恢复 Hino 默认"
+                onChange={(e) => setPath(e.target.value)}
+              />
+              {desktop && (
+                <button type="button" className="secondary-button" disabled={busy} onClick={() => void choose()}>
+                  {choosing ? "正在选择…" : "选择文件夹…"}
+                </button>
+              )}
+            </div>
+          </div>
           <p className="workspace-current">
             {s.workspace ? `当前：${s.workspace}` : "当前：Hino 默认执行目录"}
           </p>
-          {error && <p className="form-error">{error}</p>}
+          {error && <p className="form-error" role="alert">{error}</p>}
           <div>
             <button
               type="button"
@@ -409,7 +436,7 @@ export default function App() {
   const [magpieLoading, setMagpieLoading] = useState(false);
   const [modelBusy, setModelBusy] = useState(false);
   const [settingsView, setSettingsView] = useState<
-    "appearance" | "agent" | "providers" | "plugins"
+    "appearance" | "agent" | "providers" | "plugins" | "memory"
   >("appearance");
   const [pluginAppearance, setPluginAppearance] =
     useState<AppearanceSnapshot | null>(null);
@@ -596,6 +623,15 @@ export default function App() {
     setCollapsed(true);
     requestAnimationFrame(() => sidebarOpenButton.current?.focus());
   };
+  const openMemory = () => {
+    if (s.legacyMemoryEnabled) {
+      setMemoryOpen(true);
+      return;
+    }
+    if (window.matchMedia("(max-width: 900px)").matches) setCollapsed(true);
+    setSettingsView("memory");
+    setSettings(true);
+  };
   useEffect(() => {
     if (!collapsed && window.matchMedia("(max-width: 900px)").matches)
       sidebarCloseButton.current?.focus();
@@ -774,12 +810,10 @@ export default function App() {
           <Search size={18} />
           <span>搜索对话</span>
         </button>
-        {s.legacyMemoryEnabled && (
-          <button className="memory-entry" onClick={() => setMemoryOpen(true)}>
-            <BookOpen size={16} />
-            <span>记忆</span>
-          </button>
-        )}
+        <button type="button" className="memory-entry" onClick={openMemory}>
+          <BookOpen size={16} />
+          <span>记忆</span>
+        </button>
         <div className="history-label">
           最近的对话<span>{conversations.length || ""}</span>
         </div>
@@ -842,7 +876,7 @@ export default function App() {
           </button>
           <div className="sidebar-bottom">
             <span>
-              hino AI Chat <span>v0.3.0</span>
+              hino AI Chat <span>v{appVersion}</span>
             </span>
             <button
               className="icon-button"
@@ -934,12 +968,10 @@ export default function App() {
               )?.title
             }
           </span>
-          {s.legacyMemoryEnabled && (
-            <button className="topbar-memory" onClick={() => setMemoryOpen(true)}>
-              <BookOpen size={16} />
-              <span>记忆</span>
-            </button>
-          )}
+          <button type="button" className="topbar-memory" aria-label="记忆" onClick={openMemory}>
+            <BookOpen size={16} />
+            <span>记忆</span>
+          </button>
         </header>
         {!desktop && (
           <div className="preview-banner">

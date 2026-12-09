@@ -299,6 +299,7 @@ pub fn run() {
             commands::new_conversation,
             commands::delete_conversation,
             commands::get_agent_workspace,
+            commands::choose_workspace_directory,
             commands::set_agent_workspace,
             commands::save_provider,
             commands::delete_provider,

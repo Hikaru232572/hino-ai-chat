@@ -2039,13 +2039,21 @@ button.attachment-card-main:hover,
 .workspace-dialog {
   width: 440px;
 }
-.workspace-field {
+.workspace-dialog > .workspace-field {
   display: grid;
+  justify-content: stretch;
   gap: 6px;
   font-size: 12px;
   color: var(--muted);
 }
+.workspace-path-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
 .workspace-field input {
+  flex: 1 1 180px;
   width: 100%;
   min-width: 0;
   padding: 9px 10px;
@@ -2063,6 +2071,7 @@ button.attachment-card-main:hover,
 }
 .workspace-dialog .form-error {
   margin: 0 0 12px;
+  color: var(--error);
 }
 @keyframes breathe {
   0%,
@@ -2812,6 +2821,104 @@ button.attachment-card-main:hover,
   font-size: 14px;
   font-weight: 550;
   margin: 0 0 7px;
+}
+.baishou-memory {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+  margin-top: 24px;
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
+}
+.baishou-memory h4,
+.baishou-memory p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.baishou-memory-search {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px;
+}
+.baishou-memory-search label {
+  flex: 1 1 160px;
+}
+.baishou-memory-editor,
+.baishou-memory label {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.baishou-memory-editor {
+  gap: 10px;
+}
+.baishou-memory-editor .primary-button {
+  justify-self: start;
+}
+.baishou-memory input,
+.baishou-memory textarea {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 8px 10px;
+  background: var(--surface);
+  color: var(--ink);
+}
+.baishou-memory input {
+  min-height: 35px;
+}
+.baishou-memory input::placeholder,
+.workspace-field input::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+.baishou-memory textarea {
+  resize: vertical;
+}
+.baishou-memory input:focus-visible,
+.baishou-memory textarea:focus-visible,
+.workspace-field input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.baishou-memory-list {
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+.baishou-memory-list li {
+  display: grid;
+  gap: 7px;
+  padding: 12px 0;
+  border-top: 1px solid var(--line);
+}
+.baishou-memory-content {
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+}
+.baishou-memory-meta,
+.baishou-memory-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+}
+.baishou-memory-meta {
+  color: var(--muted);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.baishou-memory-meta:empty {
+  display: none;
+}
+.baishou-memory-delete,
+.baishou-memory-delete:hover {
+  color: var(--error);
 }
 .theme-options {
   display: flex;

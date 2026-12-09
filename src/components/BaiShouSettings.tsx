@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
-import { bridge, desktop } from "../bridge";
+import { baishouErrorText, bridge, desktop } from "../bridge";
 import type { BaiShouMemoryStatus } from "../types";
 import { useChat } from "../state/chat";
 import { ChatHistoryAuthorization } from "./MemorySettings";
+import BaiShouMemoryManager from "./BaiShouMemoryManager";
 
 const statusLabel: Record<BaiShouMemoryStatus["status"], string> = {
   disabled: "未启用",
@@ -13,15 +14,9 @@ const statusLabel: Record<BaiShouMemoryStatus["status"], string> = {
   unavailable: "不可用",
 };
 
-function errorText(error: unknown): string {
-  if (typeof error === "object" && error && "message" in error && typeof error.message === "string") {
-    return error.message;
-  }
-  return String(error);
-}
-
 export default function BaiShouSettings() {
   const botId = useChat((state) => state.currentBotId);
+  const botName = useChat((state) => state.bots.find((bot) => bot.id === state.currentBotId)?.name);
   const legacyMemoryEnabled = useChat((state) => state.legacyMemoryEnabled);
   const [value, setValue] = useState<BaiShouMemoryStatus>();
   const [busy, setBusy] = useState(false);
@@ -36,7 +31,7 @@ export default function BaiShouSettings() {
         const next = await bridge.baishouMemoryStatus();
         if (active) setValue(next);
       } catch (failure) {
-        if (active) setError(errorText(failure));
+        if (active) setError(baishouErrorText(failure));
       }
     };
     void refresh();
@@ -54,7 +49,7 @@ export default function BaiShouSettings() {
       await action();
       setConfirmed(false);
     } catch (failure) {
-      setError(errorText(failure));
+      setError(baishouErrorText(failure));
     } finally {
       setBusy(false);
     }
@@ -112,6 +107,9 @@ export default function BaiShouSettings() {
             </button>
           </div>
         </>
+      )}
+      {desktop && !legacyMemoryEnabled && value?.status === "ready" && (
+        <BaiShouMemoryManager key={botId} botId={botId} botName={botName} />
       )}
     </section>
   );

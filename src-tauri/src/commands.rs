@@ -180,6 +180,26 @@ pub fn get_agent_workspace(
     })
 }
 #[tauri::command]
+pub async fn choose_workspace_directory(app: AppHandle) -> Result<Option<String>, String> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let mut dialog = app.dialog().file().set_title("选择执行目录");
+    if let Some(window) = app.get_webview_window("main") {
+        dialog = dialog.set_parent(&window);
+    }
+    dialog.pick_folder(move |folder| {
+        let _ = send.send(folder);
+    });
+    let folder = receive.await.map_err(|_| "文件夹选择窗口已关闭。")?;
+    folder
+        .map(|folder| {
+            folder
+                .into_path()
+                .map(|path| path.to_string_lossy().into_owned())
+                .map_err(|_| "请选择本地文件夹。".into())
+        })
+        .transpose()
+}
+#[tauri::command]
 pub fn set_agent_workspace(
     state: State<'_, AppState>,
     conversation_id: String,

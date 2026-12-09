@@ -48,10 +48,21 @@ import type {
   CodexTask,
   CodexTaskChanged,
   Reminder,
+  BaiShouMemoryDeleteResult,
+  BaiShouMemoryListResult,
+  BaiShouMemorySearchResult,
   BaiShouMemoryStatus,
+  BaiShouMemoryStoreResult,
 } from "./types";
 
 export const desktop = isTauri();
+export function baishouErrorText(error: unknown): string {
+  if (typeof error === "object" && error && "message" in error && typeof error.message === "string") {
+    return error.message;
+  }
+  return String(error);
+}
+
 const memoryRequest = <T>(botId: string, request: Promise<T>) =>
   request.finally(() => window.dispatchEvent(new CustomEvent("hino-memory-changed", { detail: botId })));
 const preview: Snapshot = {
@@ -72,6 +83,14 @@ export const bridge = {
     invoke<BaiShouMemoryStatus>("set_baishou_memory_enabled", { enabled }),
   startBaiShou: () => invoke("baishou_status"),
   recoverBaiShou: () => invoke("clear_stale_lock_and_restart", { confirmedExclusive: true }),
+  baishouMemoryList: (botId: string) =>
+    invoke<BaiShouMemoryListResult>("memory_list", { botId }),
+  baishouMemorySearch: (botId: string, query: string, topK?: number) =>
+    invoke<BaiShouMemorySearchResult>("memory_search", { botId, query, topK }),
+  baishouMemoryStore: (botId: string, content: string, tags?: string[]) =>
+    invoke<BaiShouMemoryStoreResult>("memory_store", { botId, content, tags }),
+  baishouMemoryDelete: (botId: string, memoryId: string) =>
+    invoke<BaiShouMemoryDeleteResult>("memory_delete", { botId, memoryId }),
   interpretMemoryControl: (
     botId: string,
     conversationId: string | null,
@@ -193,6 +212,8 @@ export const bridge = {
     desktop
       ? invoke<string | null>("get_agent_workspace", { conversationId })
       : Promise.resolve(null),
+  chooseWorkspaceDirectory: () =>
+    desktop ? invoke<string | null>("choose_workspace_directory") : Promise.resolve(null),
   setAgentWorkspace: (conversationId: string, path: string | null) =>
     desktop
       ? invoke<string | null>("set_agent_workspace", { conversationId, path })

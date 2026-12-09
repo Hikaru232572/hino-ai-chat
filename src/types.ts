@@ -684,10 +684,55 @@ export type ControlResolution =
     }
   | { action: "relocate"; query: string }
   | { action: "cancel" };
+
+export interface BaiShouHostError {
+  code: string;
+  message: string;
+  pid?: number;
+  dataDir?: string;
+}
+
 export interface BaiShouMemoryStatus {
   enabled: boolean;
   recall: boolean;
   write: boolean;
   status: "disabled" | "stopped" | "starting" | "ready" | "stale_lock" | "unavailable";
-  error: { code: string; message: string; pid?: number } | null;
+  error: BaiShouHostError | null;
+}
+
+export interface BaiShouMemoryRecord {
+  id: string;
+  content: string;
+  tags?: string[];
+  createdAt?: number;
+}
+
+export interface BaiShouMemoryListResult {
+  records: BaiShouMemoryRecord[];
+}
+
+export interface BaiShouMemorySearchHit {
+  messageId: string;
+  sessionId?: string | null;
+  chunkText: string;
+  score: number;
+  source: "fts" | "vector";
+  createdAt?: number | null;
+  sourceType?: string | null;
+  sourceId?: string;
+}
+
+export interface BaiShouMemorySearchResult {
+  keyword: BaiShouMemorySearchHit[];
+  vector: BaiShouMemorySearchHit[];
+  embeddingModel: string;
+}
+
+export type BaiShouMemoryStoreResult =
+  | { action: "stored"; id: string; relativePath: string; contentHash: string; preview: string }
+  | { action: "skipped"; reason: "duplicate"; highestSimilarity: number };
+
+export interface BaiShouMemoryDeleteResult {
+  deleted: true;
+  memoryId: string;
 }
