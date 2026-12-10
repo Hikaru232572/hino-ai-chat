@@ -1,5 +1,10 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
-import { AlertCircle, X } from "lucide-react";
+import {
+  AlertCircle,
+  PanelRightClose,
+  PanelRightOpen,
+  X,
+} from "lucide-react";
 import { bridge, desktop } from "./bridge";
 import {
   AttachmentPreviewDialog,
@@ -17,6 +22,9 @@ import Topbar from "./components/layout/Topbar";
 import { useConversationMediaJobs } from "./components/MediaJobCards";
 import Settings from "./components/Settings";
 import WindowControls from "./components/WindowControls";
+import WorkbenchPanel, {
+  useConversationArtifacts,
+} from "./components/workbench/WorkbenchPanel";
 import {
   useAgentModels,
   useCodexTaskSync,
@@ -29,6 +37,7 @@ import {
   retryableAttachmentTurn,
 } from "./state/attachments";
 import { draftKey, useChat } from "./state/chat";
+import { useWorkbench } from "./state/workbench";
 import type { AttachmentLocation, Message } from "./types";
 
 type SettingsView = "appearance" | "agent" | "providers" | "plugins" | "memory";
@@ -54,9 +63,13 @@ export default function App() {
 
   const scroller = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
+  const workspaceBodyRef = useRef<HTMLDivElement>(null);
   const deleteTrigger = useRef<HTMLButtonElement | null>(null);
   const sidebarOpenButton = useRef<HTMLButtonElement>(null);
   const sidebarCloseButton = useRef<HTMLButtonElement>(null);
+
+  const workbenchOpen = useWorkbench((w) => w.open);
+  const artifacts = useConversationArtifacts(s.current);
 
   const models = useAgentModels(settings);
   const appearance = usePluginAppearance();
@@ -133,7 +146,10 @@ export default function App() {
     (c) => c.botId === s.currentBotId,
   );
 
-  useEffect(() => setPreview(null), [scope]);
+  useEffect(() => {
+    setPreview(null);
+    useWorkbench.getState().clearTarget();
+  }, [scope]);
 
   useEffect(() => {
     setAtBottom(true);
@@ -310,6 +326,25 @@ export default function App() {
           onEditBot={(id) => setBotEditor(id)}
           onCreateBot={() => setBotEditor("new")}
           onOpenMemory={openMemory}
+          rightSlot={
+            <button
+              type="button"
+              className={`topbar-memory topbar-workbench ${workbenchOpen ? "active" : ""}`}
+              aria-label="工作台"
+              aria-pressed={workbenchOpen}
+              onClick={() => useWorkbench.getState().toggle()}
+            >
+              {workbenchOpen ? (
+                <PanelRightClose size={16} />
+              ) : (
+                <PanelRightOpen size={16} />
+              )}
+              <span>工作台</span>
+              {artifacts.length > 0 && (
+                <em className="topbar-badge">{artifacts.length}</em>
+              )}
+            </button>
+          }
         />
         {!desktop && (
           <div className="preview-banner">
@@ -325,62 +360,74 @@ export default function App() {
             </button>
           </div>
         )}
-        <div className="chat-stage">
-          <MessageList
-            scrollerRef={scroller}
+        <div
+          className={`workspace-body ${workbenchOpen ? "workbench-open" : ""}`}
+          ref={workspaceBodyRef}
+        >
+          <div className="chat-stage">
+            <MessageList
+              scrollerRef={scroller}
+              messages={messages}
+              currentBot={currentBot}
+              currentBotId={s.currentBotId}
+              older={older}
+              loadingOlder={loadingOlder}
+              copiedId={copied}
+              addAttachmentsEnabled={addAttachmentsEnabled}
+              modeSwitchBusy={modeSwitchBusy}
+              retryableTurn={retryableTurn}
+              mediaJobs={media.jobs}
+              onRefreshMedia={media.refresh}
+              onScroll={() => {
+                const el = scroller.current;
+                if (el) setAtBottom(el.scrollHeight - el.scrollTop - el.clientHeight < 70);
+              }}
+              onLoadOlder={() => void loadOlder()}
+              onPreviewAttachment={(selection) => setPreview({ ...selection, scope })}
+              onOpenAttachment={(location) => void openAttachment(location)}
+              onReferenceAttachment={(conversationId, attachment) => {
+                s.referenceAttachment(conversationId, attachment);
+                input.current?.focus();
+              }}
+              onCopy={(m) => void copyMessage(m)}
+              onRetryTurn={(userId) => void s.retryAttachmentTurn(userId)}
+            />
+            <Composer
+              inputRef={input}
+              hasMessages={messages.length > 0}
+              atBottom={atBottom}
+              onScrollBottom={() => {
+                setAtBottom(true);
+                scroller.current?.scrollTo({ top: scroller.current.scrollHeight, behavior: "smooth" });
+              }}
+              currentBot={currentBot}
+              draft={draft}
+              attachmentDraftId={attachmentDraft?.id}
+              attachments={attachments}
+              attachmentLocked={attachmentLocked}
+              addAttachmentsEnabled={addAttachmentsEnabled}
+              dragActive={dragActive}
+              canSend={canSend}
+              modeSwitchBusy={modeSwitchBusy}
+              agentModels={models.agentModels}
+              magpieStatus={models.magpieStatus}
+              magpieLoading={models.magpieLoading}
+              onRefreshMagpie={models.refreshMagpie}
+              onActivateAgentModel={models.activateAgentModel}
+              onSelectMagpieModel={models.selectMagpieModel}
+              onOpenSettings={(view) => { setSettingsView(view); setSettings(true); }}
+              onOpenPersona={() => setBotEditor(s.currentBotId)}
+              onOpenWorkspace={() => setWorkspaceOpen(true)}
+              onPreviewAttachment={(selection) => setPreview({ ...selection, scope })}
+              onSubmit={() => { if (canSend) void s.send(); }}
+            />
+          </div>
+          <WorkbenchPanel
+            conversationId={s.current}
+            botId={s.currentBotId}
             messages={messages}
-            currentBot={currentBot}
-            currentBotId={s.currentBotId}
-            older={older}
-            loadingOlder={loadingOlder}
-            copiedId={copied}
-            addAttachmentsEnabled={addAttachmentsEnabled}
-            modeSwitchBusy={modeSwitchBusy}
-            retryableTurn={retryableTurn}
-            mediaJobs={media.jobs}
-            onRefreshMedia={media.refresh}
-            onScroll={() => {
-              const el = scroller.current;
-              if (el) setAtBottom(el.scrollHeight - el.scrollTop - el.clientHeight < 70);
-            }}
-            onLoadOlder={() => void loadOlder()}
-            onPreviewAttachment={(selection) => setPreview({ ...selection, scope })}
-            onOpenAttachment={(location) => void openAttachment(location)}
-            onReferenceAttachment={(conversationId, attachment) => {
-              s.referenceAttachment(conversationId, attachment);
-              input.current?.focus();
-            }}
-            onCopy={(m) => void copyMessage(m)}
-            onRetryTurn={(userId) => void s.retryAttachmentTurn(userId)}
-          />
-          <Composer
-            inputRef={input}
-            hasMessages={messages.length > 0}
-            atBottom={atBottom}
-            onScrollBottom={() => {
-              setAtBottom(true);
-              scroller.current?.scrollTo({ top: scroller.current.scrollHeight, behavior: "smooth" });
-            }}
-            currentBot={currentBot}
-            draft={draft}
-            attachmentDraftId={attachmentDraft?.id}
-            attachments={attachments}
-            attachmentLocked={attachmentLocked}
-            addAttachmentsEnabled={addAttachmentsEnabled}
-            dragActive={dragActive}
-            canSend={canSend}
-            modeSwitchBusy={modeSwitchBusy}
-            agentModels={models.agentModels}
-            magpieStatus={models.magpieStatus}
-            magpieLoading={models.magpieLoading}
-            onRefreshMagpie={models.refreshMagpie}
-            onActivateAgentModel={models.activateAgentModel}
-            onSelectMagpieModel={models.selectMagpieModel}
-            onOpenSettings={(view) => { setSettingsView(view); setSettings(true); }}
-            onOpenPersona={() => setBotEditor(s.currentBotId)}
-            onOpenWorkspace={() => setWorkspaceOpen(true)}
-            onPreviewAttachment={(selection) => setPreview({ ...selection, scope })}
-            onSubmit={() => { if (canSend) void s.send(); }}
+            artifacts={artifacts}
+            containerRef={workspaceBodyRef}
           />
         </div>
       </main>

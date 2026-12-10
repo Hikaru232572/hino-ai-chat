@@ -15,6 +15,8 @@ import {
 import BotAvatar from "../BotAvatar";
 import { MediaJobCards } from "../MediaJobCards";
 import { NativeMessageParts } from "../NativeMessageParts";
+import AgentTimeline from "./AgentTimeline";
+import InlineArtifactCard from "./InlineArtifactCard";
 
 const MarkdownMessage = lazy(() => import("../MarkdownMessage"));
 
@@ -100,6 +102,12 @@ export default function MessageItem({
         </div>
       ) : (
         <div className="assistant-body">
+          {!!m.blocks?.length && (
+            <AgentTimeline
+              blocks={m.blocks}
+              streaming={m.status === "streaming"}
+            />
+          )}
           {m.parts?.length || m.nativeMetadata ? (
             <NativeMessageParts message={m} />
           ) : m.content ? (
@@ -109,7 +117,7 @@ export default function MessageItem({
                 streaming={m.status === "streaming"}
               />
             </Suspense>
-          ) : m.status === "streaming" ? (
+          ) : m.status === "streaming" && !m.blocks?.length ? (
             <div className="thinking">
               <span />
               <span />
@@ -117,7 +125,43 @@ export default function MessageItem({
               <span className="thinking-label">正在思考</span>
             </div>
           ) : null}
-          <MediaJobCards jobs={mediaJobs} onChange={onRefreshMedia} />
+          {(() => {
+            const artifactBlocks = (m.blocks ?? []).filter(
+              (b) => b.kind === "artifact_ref",
+            );
+            const coveredMediaIds = new Set(
+              artifactBlocks
+                .map((b) =>
+                  typeof b.payload.mediaJobId === "string"
+                    ? b.payload.mediaJobId
+                    : "",
+                )
+                .filter(Boolean),
+            );
+            const remainingMediaJobs = mediaJobs.filter(
+              (job) => !coveredMediaIds.has(job.id),
+            );
+            return (
+              <>
+                {artifactBlocks.length > 0 && (
+                  <div className="inline-artifacts-list" aria-label="本轮生成产物">
+                    {artifactBlocks.map((block) => (
+                      <InlineArtifactCard
+                        key={block.id}
+                        block={block}
+                        conversationId={m.conversationId}
+                        botId={currentBotId}
+                      />
+                    ))}
+                  </div>
+                )}
+                <MediaJobCards
+                  jobs={remainingMediaJobs}
+                  onChange={onRefreshMedia}
+                />
+              </>
+            );
+          })()}
         </div>
       )}
       {m.role === "assistant" && (

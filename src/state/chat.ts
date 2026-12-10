@@ -28,6 +28,7 @@ import {
   findActiveRun,
   hasAnyActiveRun,
 } from "./run-events";
+import { useWorkbench } from "./workbench";
 
 export { CLAUDE_CODE_MODEL_ID, draftKey } from "./chat-types";
 export type { Active, ChatState, PendingPermission } from "./chat-types";
@@ -852,6 +853,9 @@ export const useChat = create<ChatState>((set, get) => {
         shouldRefresh = !!result.shouldRefresh;
         return result.patch ?? {};
       });
+      if (e.kind === "artifact_created") {
+        useWorkbench.getState().bumpArtifacts();
+      }
       if (shouldStop) void get().stop(e.conversationId);
       if (shouldRefresh) void get().refresh();
     },
