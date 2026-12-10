@@ -4,11 +4,15 @@ use crate::{
     context::PreparedContext,
     db::Db,
     dispatch::DispatchEvent,
-    models::Bot,
+    models::{id, now, Artifact, Bot, MessageBlock},
 };
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 use tokio_util::sync::CancellationToken;
 
 pub const MODEL: &str = "claude-code";
@@ -502,6 +506,447 @@ pub(crate) fn tool_activity(event: &Value) -> Option<String> {
         }
         "tool_progress" => event["tool_name"].as_str().map(|name| format!("工具运行中：{name}")),
         _ => None,
+    }
+}
+
+const MAX_BLOCK_TEXT_BYTES: usize = 16 * 1024;
+const MAX_THINKING_BYTES: usize = 64 * 1024;
+const THINKING_FLUSH_INTERVAL: Duration = Duration::from_millis(350);
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> (String, bool) {
+    if text.len() <= max_bytes {
+        return (text.to_string(), false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (text[..end].to_string(), true)
+}
+
+fn redact_json_value(value: &Value, secrets: &[String], max_str_bytes: usize) -> Value {
+    match value {
+        Value::String(s) => {
+            let clean = crate::claude_sdk::redact(s, secrets);
+            let (trimmed, truncated) = truncate_utf8(&clean, max_str_bytes);
+            if truncated {
+                Value::String(format!("{trimmed}…"))
+            } else {
+                Value::String(trimmed)
+            }
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| redact_json_value(item, secrets, max_str_bytes))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), redact_json_value(v, secrets, max_str_bytes)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn extract_tool_result_text(content: &Value) -> String {
+    if let Some(s) = content.as_str() {
+        return s.to_string();
+    }
+    if let Some(items) = content.as_array() {
+        let mut parts = Vec::new();
+        for item in items {
+            if let Some(text) = item["text"].as_str() {
+                parts.push(text.to_string());
+            } else if let Some(s) = item.as_str() {
+                parts.push(s.to_string());
+            }
+        }
+        if !parts.is_empty() {
+            return parts.join("\n");
+        }
+    }
+    if content.is_null() {
+        String::new()
+    } else {
+        content.to_string()
+    }
+}
+
+fn resolve_workspace_artifact(workspace: &Path, raw_path: &str) -> Option<(PathBuf, String)> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = {
+        let p = PathBuf::from(trimmed);
+        if p.is_absolute() {
+            p
+        } else {
+            workspace.join(p)
+        }
+    };
+    let canonical_root = dunce::canonicalize(workspace).ok()?;
+    let canonical_target = dunce::canonicalize(&candidate).ok()?;
+    if !canonical_target.starts_with(&canonical_root) || !canonical_target.is_file() {
+        return None;
+    }
+    let rel = canonical_target.strip_prefix(&canonical_root).ok()?;
+    let rel_text = rel.to_string_lossy().replace('\\', "/");
+    if rel_text.is_empty() {
+        return None;
+    }
+    Some((canonical_target, rel_text))
+}
+
+struct TrackedToolCall {
+    block: MessageBlock,
+    started: Instant,
+    tool_name: String,
+    raw_file_path: Option<String>,
+}
+
+/// Captures structured thinking, tool calls, approvals, and workspace artifacts
+/// from Claude Agent SDK events into `message_blocks` and `artifacts`.
+pub struct SdkBlockTracker {
+    message_id: String,
+    run_id: Option<String>,
+    conversation_id: String,
+    bot_id: String,
+    workspace: PathBuf,
+    next_seq: i64,
+    thinking_block: Option<MessageBlock>,
+    thinking_dirty: bool,
+    had_streamed_thinking: bool,
+    last_thinking_flush: Instant,
+    tool_calls: HashMap<String, TrackedToolCall>,
+}
+
+impl SdkBlockTracker {
+    pub fn new(
+        db: &Db,
+        message_id: String,
+        run_id: Option<String>,
+        conversation_id: String,
+        bot_id: String,
+        workspace: PathBuf,
+    ) -> Result<Self, String> {
+        let next_seq = db.next_block_seq(&message_id)?;
+        Ok(Self {
+            message_id,
+            run_id,
+            conversation_id,
+            bot_id,
+            workspace,
+            next_seq,
+            thinking_block: None,
+            thinking_dirty: false,
+            had_streamed_thinking: false,
+            last_thinking_flush: Instant::now(),
+            tool_calls: HashMap::new(),
+        })
+    }
+
+    fn alloc_seq(&mut self) -> i64 {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        seq
+    }
+
+    fn finalize_thinking(&mut self, db: &Db) -> Result<Option<MessageBlock>, String> {
+        let Some(mut block) = self.thinking_block.take() else {
+            return Ok(None);
+        };
+        block.status = "done".into();
+        block.updated_at = now();
+        db.upsert_message_block(&block)?;
+        self.thinking_dirty = false;
+        Ok(Some(block))
+    }
+
+    pub fn record_approval(
+        &mut self,
+        db: &Db,
+        kind: &str,
+        title: &str,
+        tool_name: Option<&str>,
+        allow: bool,
+        auto_allowed: bool,
+    ) -> Result<MessageBlock, String> {
+        let stamp = now();
+        let block = MessageBlock {
+            id: id(),
+            message_id: self.message_id.clone(),
+            run_id: self.run_id.clone(),
+            seq: self.alloc_seq(),
+            kind: "approval".into(),
+            status: if allow { "done".into() } else { "error".into() },
+            payload: json!({
+                "kind": kind,
+                "title": title,
+                "toolName": tool_name,
+                "allow": allow,
+                "autoAllowed": auto_allowed,
+            }),
+            created_at: stamp.clone(),
+            updated_at: stamp,
+        };
+        db.upsert_message_block(&block)?;
+        Ok(block)
+    }
+
+    pub fn handle_sdk_event(
+        &mut self,
+        db: &Db,
+        event: &Value,
+        secrets: &[String],
+    ) -> Result<(Vec<MessageBlock>, Vec<Artifact>), String> {
+        let mut emitted_blocks = Vec::new();
+        let mut emitted_artifacts = Vec::new();
+        match event["type"].as_str() {
+            Some("stream_event") => {
+                let ev = &event["event"];
+                if ev["type"] == "content_block_delta"
+                    && ev.pointer("/delta/type").and_then(Value::as_str) == Some("thinking_delta")
+                {
+                    if let Some(raw_delta) = ev.pointer("/delta/thinking").and_then(Value::as_str) {
+                        if !raw_delta.is_empty() {
+                            let clean = crate::claude_sdk::redact(raw_delta, secrets);
+                            self.had_streamed_thinking = true;
+                            if let Some(block) = self.thinking_block.as_mut() {
+                                let existing = block.payload["text"].as_str().unwrap_or("");
+                                if existing.len() < MAX_THINKING_BYTES {
+                                    let remaining = MAX_THINKING_BYTES - existing.len();
+                                    let (append, _) = truncate_utf8(&clean, remaining);
+                                    let mut next = String::with_capacity(existing.len() + append.len());
+                                    next.push_str(existing);
+                                    next.push_str(&append);
+                                    block.payload["text"] = Value::String(next);
+                                    block.updated_at = now();
+                                    self.thinking_dirty = true;
+                                }
+                                if self.thinking_dirty
+                                    && self.last_thinking_flush.elapsed() >= THINKING_FLUSH_INTERVAL
+                                {
+                                    db.upsert_message_block(block)?;
+                                    emitted_blocks.push(block.clone());
+                                    self.thinking_dirty = false;
+                                    self.last_thinking_flush = Instant::now();
+                                }
+                            } else {
+                                let (initial, _) = truncate_utf8(&clean, MAX_THINKING_BYTES);
+                                let stamp = now();
+                                let block = MessageBlock {
+                                    id: id(),
+                                    message_id: self.message_id.clone(),
+                                    run_id: self.run_id.clone(),
+                                    seq: self.alloc_seq(),
+                                    kind: "thinking".into(),
+                                    status: "running".into(),
+                                    payload: json!({ "text": initial }),
+                                    created_at: stamp.clone(),
+                                    updated_at: stamp,
+                                };
+                                db.upsert_message_block(&block)?;
+                                emitted_blocks.push(block.clone());
+                                self.thinking_block = Some(block);
+                                self.thinking_dirty = false;
+                                self.last_thinking_flush = Instant::now();
+                            }
+                        }
+                    }
+                } else if ev["type"] == "content_block_stop" && self.thinking_block.is_some() {
+                    if let Some(done) = self.finalize_thinking(db)? {
+                        emitted_blocks.push(done);
+                    }
+                }
+            }
+            Some("assistant") => {
+                if let Some(done) = self.finalize_thinking(db)? {
+                    emitted_blocks.push(done);
+                }
+                if let Some(items) = event.pointer("/message/content").and_then(Value::as_array) {
+                    for item in items {
+                        match item["type"].as_str() {
+                            Some("thinking") if !self.had_streamed_thinking => {
+                                if let Some(raw) = item["thinking"].as_str() {
+                                    if !raw.trim().is_empty() {
+                                        let clean = crate::claude_sdk::redact(raw, secrets);
+                                        let (text, _) = truncate_utf8(&clean, MAX_THINKING_BYTES);
+                                        let stamp = now();
+                                        let block = MessageBlock {
+                                            id: id(),
+                                            message_id: self.message_id.clone(),
+                                            run_id: self.run_id.clone(),
+                                            seq: self.alloc_seq(),
+                                            kind: "thinking".into(),
+                                            status: "done".into(),
+                                            payload: json!({ "text": text }),
+                                            created_at: stamp.clone(),
+                                            updated_at: stamp,
+                                        };
+                                        db.upsert_message_block(&block)?;
+                                        emitted_blocks.push(block);
+                                    }
+                                }
+                            }
+                            Some("tool_use") => {
+                                let tool_use_id = item["id"]
+                                    .as_str()
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned)
+                                    .unwrap_or_else(id);
+                                if self.tool_calls.contains_key(&tool_use_id) {
+                                    continue;
+                                }
+                                let tool_name = item["name"]
+                                    .as_str()
+                                    .unwrap_or("unknown")
+                                    .to_string();
+                                let raw_file_path = item["input"]["file_path"]
+                                    .as_str()
+                                    .or_else(|| item["input"]["path"].as_str())
+                                    .map(str::to_owned);
+                                let input_redacted =
+                                    redact_json_value(&item["input"], secrets, MAX_BLOCK_TEXT_BYTES);
+                                let stamp = now();
+                                let block = MessageBlock {
+                                    id: id(),
+                                    message_id: self.message_id.clone(),
+                                    run_id: self.run_id.clone(),
+                                    seq: self.alloc_seq(),
+                                    kind: "tool_call".into(),
+                                    status: "running".into(),
+                                    payload: json!({
+                                        "toolUseId": tool_use_id,
+                                        "toolName": tool_name,
+                                        "input": input_redacted,
+                                    }),
+                                    created_at: stamp.clone(),
+                                    updated_at: stamp,
+                                };
+                                db.upsert_message_block(&block)?;
+                                emitted_blocks.push(block.clone());
+                                self.tool_calls.insert(
+                                    tool_use_id,
+                                    TrackedToolCall {
+                                        block,
+                                        started: Instant::now(),
+                                        tool_name,
+                                        raw_file_path,
+                                    },
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                self.had_streamed_thinking = false;
+            }
+            Some("user") => {
+                if let Some(items) = event.pointer("/message/content").and_then(Value::as_array) {
+                    for item in items {
+                        if item["type"] != "tool_result" {
+                            continue;
+                        }
+                        let Some(tool_use_id) = item["tool_use_id"].as_str() else {
+                            continue;
+                        };
+                        let Some(mut tracked) = self.tool_calls.remove(tool_use_id) else {
+                            continue;
+                        };
+                        let is_error = item["is_error"].as_bool().unwrap_or(false);
+                        let raw_output = extract_tool_result_text(&item["content"]);
+                        let redacted_output = crate::claude_sdk::redact(&raw_output, secrets);
+                        let (output, truncated) =
+                            truncate_utf8(&redacted_output, MAX_BLOCK_TEXT_BYTES);
+                        let duration_ms = tracked.started.elapsed().as_millis() as u64;
+                        tracked.block.status = if is_error { "error".into() } else { "done".into() };
+                        tracked.block.updated_at = now();
+                        if let Some(obj) = tracked.block.payload.as_object_mut() {
+                            obj.insert("output".into(), Value::String(output));
+                            obj.insert("truncated".into(), Value::Bool(truncated));
+                            obj.insert("isError".into(), Value::Bool(is_error));
+                            obj.insert("durationMs".into(), json!(duration_ms));
+                        }
+                        db.upsert_message_block(&tracked.block)?;
+                        emitted_blocks.push(tracked.block.clone());
+
+                        // Automatically register workspace files created/edited by Write/Edit as artifacts.
+                        if !is_error && matches!(tracked.tool_name.as_str(), "Write" | "Edit") {
+                            if let Some(raw_path) = tracked.raw_file_path.as_deref() {
+                                if let Some((abs_path, rel_path)) =
+                                    resolve_workspace_artifact(&self.workspace, raw_path)
+                                {
+                                    if let Ok(meta) = std::fs::metadata(&abs_path) {
+                                        let (kind, mime, _) =
+                                            crate::artifacts::classify_file(&abs_path);
+                                        let title = abs_path
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or(&rel_path)
+                                            .to_string();
+                                        if let Ok(artifact) = db.register_artifact(
+                                            &self.conversation_id,
+                                            &self.bot_id,
+                                            self.run_id.as_deref(),
+                                            Some(&self.message_id),
+                                            kind,
+                                            &title,
+                                            mime,
+                                            meta.len(),
+                                            &rel_path,
+                                            "workspace",
+                                        ) {
+                                            let stamp = now();
+                                            let ref_block = MessageBlock {
+                                                id: id(),
+                                                message_id: self.message_id.clone(),
+                                                run_id: self.run_id.clone(),
+                                                seq: self.alloc_seq(),
+                                                kind: "artifact_ref".into(),
+                                                status: "done".into(),
+                                                payload: json!({
+                                                    "artifactId": artifact.id,
+                                                    "title": artifact.title,
+                                                    "kind": artifact.kind,
+                                                    "mimeType": artifact.mime_type,
+                                                    "byteSize": artifact.byte_size,
+                                                    "storagePath": artifact.storage_path,
+                                                    "sourceKind": artifact.source_kind,
+                                                    "version": artifact.version,
+                                                }),
+                                                created_at: stamp.clone(),
+                                                updated_at: stamp,
+                                            };
+                                            db.upsert_message_block(&ref_block)?;
+                                            emitted_blocks.push(ref_block);
+                                            emitted_artifacts.push(artifact);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Some("result") => {
+                if let Some(done) = self.finalize_thinking(db)? {
+                    emitted_blocks.push(done);
+                }
+            }
+            _ => {}
+        }
+        Ok((emitted_blocks, emitted_artifacts))
+    }
+
+    pub fn flush_pending(&mut self, db: &Db) -> Result<Vec<MessageBlock>, String> {
+        let mut flushed = Vec::new();
+        if let Some(done) = self.finalize_thinking(db)? {
+            flushed.push(done);
+        }
+        Ok(flushed)
     }
 }
 

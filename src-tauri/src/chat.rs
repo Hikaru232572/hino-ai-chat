@@ -776,6 +776,22 @@ where
         }
     };
     event.message_id = assistant.clone();
+    event.run_id = Some(request.clone());
+    let engine_name = if model == crate::claude::MODEL {
+        "claude_sdk"
+    } else {
+        "http"
+    };
+    let _ = state.with_db(|db| {
+        db.create_agent_run(
+            &request,
+            conversation,
+            prepared.scope.id(),
+            &assistant,
+            engine_name,
+            &label,
+        )
+    });
     event.kind = "started".into();
     if tracks_commit {
         event.submitted = Some(true);
@@ -857,6 +873,18 @@ where
                     progress.status = Some(activity.into());
                     return target.publish(state, &prepared, &cancel, progress);
                 }
+                crate::dispatch::DispatchEvent::BlockUpsert(block) => {
+                    let mut blk = event.clone();
+                    blk.kind = "block_upsert".into();
+                    blk.block = Some(block.clone());
+                    return target.publish(state, &prepared, &cancel, blk);
+                }
+                crate::dispatch::DispatchEvent::ArtifactCreated(artifact) => {
+                    let mut art = event.clone();
+                    art.kind = "artifact_created".into();
+                    art.artifact = Some(artifact.clone());
+                    return target.publish(state, &prepared, &cancel, art);
+                }
                 crate::dispatch::DispatchEvent::Text(text) => text,
             };
             let mut delta = event.clone();
@@ -926,6 +954,7 @@ where
             }
             db.finish(&assistant, &content, &status, error.as_deref())?;
         }
+        let _ = db.finish_agent_run(&request, &status, error.as_deref(), None, None);
         // End the in-flight lifetime atomically with final persistence. A later
         // privacy mutation applies to history, not a half-finalized request.
         state.release(&request);

@@ -655,6 +655,21 @@ pub async fn dispatch(
     on_event(DispatchEvent::Ready)?;
     let mut output = crate::claude::Output::default();
     let mut registered: Option<String> = None;
+    let run_id = state.active_run(&prepared.conversation).map(|a| a.request_id);
+    let mut tracker = if let Some(assistant_id) = prepared.submitted_assistant_id() {
+        Some(state.with_db(|db| {
+            crate::claude::SdkBlockTracker::new(
+                db,
+                assistant_id.to_string(),
+                run_id.clone(),
+                prepared.conversation.clone(),
+                prepared.scope.id().to_string(),
+                workspace.clone(),
+            )
+        })?)
+    } else {
+        None
+    };
     let mut progress =
         crate::stream_progress::StreamProgress::new(std::time::Instant::now());
     let mut clock = tokio::time::interval(std::time::Duration::from_millis(1000));
@@ -727,6 +742,15 @@ pub async fn dispatch(
                     );
                     let request = permission_event(&value)?;
                     let kind = request.action["kind"].as_str().unwrap_or("").to_string();
+                    let perm_tool_name = request.action["tool_name"].as_str().map(str::to_owned);
+                    let perm_title = match kind.as_str() {
+                        "ask" => "向你提问".to_string(),
+                        "plan" => "执行计划审批".to_string(),
+                        _ => format!(
+                            "工具授权：{}",
+                            perm_tool_name.as_deref().unwrap_or("未命名工具")
+                        ),
+                    };
                     let decision = crate::tool_permission::request(
                         state,
                         &prepared.conversation,
@@ -736,6 +760,21 @@ pub async fn dispatch(
                     )
                     .await?;
                     let allow = decision["allow"].as_bool().unwrap_or(false);
+                    let auto_allowed = decision["autoAllowed"].as_bool().unwrap_or(false);
+                    if let Some(t) = tracker.as_mut() {
+                        if let Ok(block) = state.with_db(|db| {
+                            t.record_approval(
+                                db,
+                                &kind,
+                                &perm_title,
+                                perm_tool_name.as_deref(),
+                                allow,
+                                auto_allowed,
+                            )
+                        }) {
+                            let _ = on_event(DispatchEvent::BlockUpsert(&block));
+                        }
+                    }
                     let mut reply = json!({"type":"decision","requestId":request.request_id});
                     if allow && kind == "ask" {
                         reply["allow"] = json!(true);
@@ -802,6 +841,18 @@ pub async fn dispatch(
                         })?;
                         on_event(DispatchEvent::Activity(&activity))?;
                     }
+                    if let Some(t) = tracker.as_mut() {
+                        let (blocks, artifacts) = state.with_db(|db| {
+                            db.validate_context(prepared).map_err(|e| e.to_string())?;
+                            t.handle_sdk_event(db, message, &secrets)
+                        })?;
+                        for block in &blocks {
+                            on_event(DispatchEvent::BlockUpsert(block))?;
+                        }
+                        for artifact in &artifacts {
+                            on_event(DispatchEvent::ArtifactCreated(artifact))?;
+                        }
+                    }
                 }
                 other => {
                     return Err(format!("Agent 桥返回未知事件：{}", other.unwrap_or("缺少类型")));
@@ -810,6 +861,13 @@ pub async fn dispatch(
         }
     }
     .await;
+    if let Some(t) = tracker.as_mut() {
+        if let Ok(flushed) = state.with_db(|db| t.flush_pending(db)) {
+            for block in &flushed {
+                let _ = on_event(DispatchEvent::BlockUpsert(block));
+            }
+        }
+    }
     // Give the bridge a short cancellation window to abort SDK and resolve cards.
     // This deadline applies only to cleanup, never to a running turn.
     let cancelled = cancel.is_cancelled();

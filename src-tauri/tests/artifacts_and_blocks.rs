@@ -1,5 +1,6 @@
 use hino_chat_core::{
     artifacts::{preview_file, valid_rel_path},
+    claude::SdkBlockTracker,
     db::Db,
     models::{id, now, MessageBlock},
 };
@@ -170,4 +171,156 @@ async fn workspace_listing_artifacts_and_path_traversal_guards_work() {
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
     assert_eq!(ver, 32);
+}
+
+#[test]
+fn sdk_block_tracker_persists_redacted_blocks_and_workspace_artifacts() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(workspace.join("notes")).unwrap();
+    let target_file = workspace.join("notes").join("plan.md");
+    std::fs::write(&target_file, "# 计划\n步骤一").unwrap();
+    let outside_file = dir.path().join("escaped.txt");
+    std::fs::write(&outside_file, "should-not-register").unwrap();
+
+    let db = Db::open(&dir.path().join("chat.sqlite")).unwrap();
+    let conv = db.new_conversation(None).unwrap();
+    let (assistant_id, _, _, _) = db.start_turn(&conv.id, "claude-code", "写个计划").unwrap();
+    let run_id = id();
+    db.create_agent_run(&run_id, &conv.id, "hino", &assistant_id, "claude_sdk", "Claude")
+        .unwrap();
+
+    let secrets = vec!["TOP_SECRET_API_KEY_999".to_string()];
+    let mut tracker = SdkBlockTracker::new(
+        &db,
+        assistant_id.clone(),
+        Some(run_id.clone()),
+        conv.id.clone(),
+        "hino".into(),
+        workspace.clone(),
+    )
+    .unwrap();
+
+    // 1. Streaming thinking delta with secret must be redacted.
+    let (b_think, a_think) = tracker
+        .handle_sdk_event(
+            &db,
+            &json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta",
+                    "delta": { "type": "thinking_delta", "thinking": "Checking key TOP_SECRET_API_KEY_999..." }
+                }
+            }),
+            &secrets,
+        )
+        .unwrap();
+    assert_eq!(b_think.len(), 1);
+    assert!(a_think.is_empty());
+    assert_eq!(b_think[0].kind, "thinking");
+    assert_eq!(b_think[0].status, "running");
+    assert!(!b_think[0].payload["text"].as_str().unwrap().contains("TOP_SECRET_API_KEY_999"));
+    assert!(b_think[0].payload["text"].as_str().unwrap().contains("<redacted>"));
+
+    // 2. Approval event recorded.
+    let approval = tracker
+        .record_approval(&db, "native_tool", "工具授权：Write", Some("Write"), true, false)
+        .unwrap();
+    assert_eq!(approval.kind, "approval");
+    assert_eq!(approval.payload["allow"], true);
+
+    // 3. Assistant tool_use finalizes thinking and records running tool_call.
+    let (b_use, _) = tracker
+        .handle_sdk_event(
+            &db,
+            &json!({
+                "type": "assistant",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "tu-1",
+                            "name": "Write",
+                            "input": {
+                                "file_path": target_file.to_string_lossy(),
+                                "content": "secret TOP_SECRET_API_KEY_999"
+                            }
+                        },
+                        {
+                            "type": "tool_use",
+                            "id": "tu-outside",
+                            "name": "Write",
+                            "input": {
+                                "file_path": outside_file.to_string_lossy(),
+                                "content": "outside"
+                            }
+                        }
+                    ]
+                }
+            }),
+            &secrets,
+        )
+        .unwrap();
+    assert!(b_use.iter().any(|b| b.kind == "thinking" && b.status == "done"));
+    let write_block = b_use
+        .iter()
+        .find(|b| b.kind == "tool_call" && b.payload["toolUseId"] == "tu-1")
+        .unwrap();
+    assert_eq!(write_block.status, "running");
+    assert!(!write_block.payload["input"]["content"]
+        .as_str()
+        .unwrap()
+        .contains("TOP_SECRET_API_KEY_999"));
+
+    // 4. User tool_result completes tool_call, redacts output, registers workspace artifact, and ignores outside file.
+    let (b_res, artifacts) = tracker
+        .handle_sdk_event(
+            &db,
+            &json!({
+                "type": "user",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "tu-1",
+                            "is_error": false,
+                            "content": "Wrote file with TOP_SECRET_API_KEY_999"
+                        },
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "tu-outside",
+                            "is_error": false,
+                            "content": "ok"
+                        }
+                    ]
+                }
+            }),
+            &secrets,
+        )
+        .unwrap();
+    assert_eq!(artifacts.len(), 1);
+    assert_eq!(artifacts[0].title, "plan.md");
+    assert_eq!(artifacts[0].kind, "markdown");
+    assert_eq!(artifacts[0].storage_path, "notes/plan.md");
+    assert_eq!(artifacts[0].source_kind, "workspace");
+
+    let done_tool = b_res
+        .iter()
+        .find(|b| b.kind == "tool_call" && b.payload["toolUseId"] == "tu-1")
+        .unwrap();
+    assert_eq!(done_tool.status, "done");
+    assert!(!done_tool.payload["output"]
+        .as_str()
+        .unwrap()
+        .contains("TOP_SECRET_API_KEY_999"));
+    assert!(b_res.iter().any(|b| b.kind == "artifact_ref" && b.payload["artifactId"] == artifacts[0].id));
+
+    // Reload message from SQLite and verify ordered blocks are hydrated.
+    let loaded = db.messages(&conv.id, None).unwrap();
+    let msg = loaded.iter().find(|m| m.id == assistant_id).unwrap();
+    assert_eq!(msg.blocks.len(), 5); // thinking, approval, tu-1, tu-outside, artifact_ref
+    assert_eq!(msg.blocks[0].kind, "thinking");
+    assert_eq!(msg.blocks[0].status, "done");
+    assert_eq!(msg.blocks[1].kind, "approval");
+    assert_eq!(msg.blocks[4].kind, "artifact_ref");
 }

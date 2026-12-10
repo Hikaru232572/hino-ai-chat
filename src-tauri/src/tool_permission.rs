@@ -45,7 +45,6 @@ pub struct Permission {
 
 pub(crate) struct Pending {
     pub request_id: String,
-    pub conversation_id: String,
     pub id: String,
     reply: oneshot::Sender<serde_json::Value>,
 }
@@ -106,7 +105,6 @@ pub(crate) async fn request(
             permission.id.clone(),
             Pending {
                 request_id: request_id.clone(),
-                conversation_id: conversation_id.to_owned(),
                 id: permission.id.clone(),
                 reply: tx,
             },
