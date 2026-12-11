@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { Plus, Search, Sparkles, Tag, Trash2, X } from "lucide-react";
 import { baishouErrorText, bridge } from "../bridge";
 import type { BaiShouMemoryRecord, BaiShouMemorySearchResult } from "../types";
 
@@ -7,7 +8,10 @@ type MemoryList =
   | { status: "ready"; records: BaiShouMemoryRecord[] }
   | { status: "error"; message: string };
 
-const recordTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+const recordTime = new Intl.DateTimeFormat(undefined, {
+  dateStyle: "medium",
+  timeStyle: "short",
+});
 
 export function matchBaiShouMemoryRecords(
   records: BaiShouMemoryRecord[],
@@ -28,12 +32,19 @@ export function matchBaiShouMemoryRecords(
   return matches;
 }
 
-export default function BaiShouMemoryManager({ botId, botName }: { botId: string; botName?: string }) {
+export default function BaiShouMemoryManager({
+  botId,
+  botName,
+}: {
+  botId: string;
+  botName?: string;
+}) {
   const headingId = useId();
   const searchInput = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
   const [request, setRequest] = useState({ query: "" });
   const [list, setList] = useState<MemoryList>({ status: "loading" });
+  const [composerOpen, setComposerOpen] = useState(false);
   const [content, setContent] = useState("");
   const [tags, setTags] = useState("");
   const [deleteId, setDeleteId] = useState<string | null>(null);
@@ -46,14 +57,20 @@ export default function BaiShouMemoryManager({ botId, botName }: { botId: string
     let active = true;
     const load = async () => {
       try {
-        const hits = request.query ? await bridge.baishouMemorySearch(botId, request.query) : null;
+        const hits = request.query
+          ? await bridge.baishouMemorySearch(botId, request.query)
+          : null;
         if (!active) return;
         const { records } = await bridge.baishouMemoryList(botId);
         if (active) {
-          setList({ status: "ready", records: hits ? matchBaiShouMemoryRecords(records, hits) : records });
+          setList({
+            status: "ready",
+            records: hits ? matchBaiShouMemoryRecords(records, hits) : records,
+          });
         }
       } catch (error) {
-        if (active) setList({ status: "error", message: baishouErrorText(error) });
+        if (active)
+          setList({ status: "error", message: baishouErrorText(error) });
       }
     };
     void load();
@@ -73,20 +90,28 @@ export default function BaiShouMemoryManager({ botId, botName }: { botId: string
     event.preventDefault();
     const text = content.trim();
     if (!text || mutation) return;
-    const labels = tags.split(/[,，]/).map((tag) => tag.trim()).filter(Boolean);
+    const labels = tags
+      .split(/[,，]/)
+      .map((tag) => tag.trim())
+      .filter(Boolean);
     setMutation("store");
     setStoreError("");
     setNotice("");
     try {
-      const result = await bridge.baishouMemoryStore(botId, text, labels.length ? labels : undefined);
+      const result = await bridge.baishouMemoryStore(
+        botId,
+        text,
+        labels.length ? labels : undefined,
+      );
       if (result.action === "skipped") {
         setNotice("已有相近的记忆，已保留本次输入。");
       } else {
         setContent("");
         setTags("");
         setQuery("");
+        setComposerOpen(false);
         reload("");
-        setNotice("记忆已保存。");
+        setNotice("记忆已安全写入本机。");
       }
     } catch (error) {
       setStoreError(baishouErrorText(error));
@@ -112,90 +137,228 @@ export default function BaiShouMemoryManager({ botId, botName }: { botId: string
     }
   };
 
+  const count = list.status === "ready" ? list.records.length : 0;
+
   return (
-    <section className="baishou-memory" aria-labelledby={headingId}>
-      <h4 id={headingId}>{botName ? `${botName}的记忆` : "当前人物的记忆"}</h4>
-      <form className="baishou-memory-search" onSubmit={(event) => {
-        event.preventDefault();
-        if (!mutation) reload(query.trim());
-      }}>
-        <label>
-          搜索记忆
-          <input ref={searchInput} type="search" value={query} onChange={(event) => setQuery(event.target.value)} />
-        </label>
-        <button className="secondary-button" type="submit" disabled={!!mutation}>搜索</button>
-        {request.query && (
-          <button className="text-button" type="button" disabled={!!mutation} onClick={() => {
-            setQuery("");
-            reload("");
-          }}>查看全部</button>
-        )}
-      </form>
-
-      <form className="baishou-memory-editor" onSubmit={(event) => void store(event)}>
-        <label>
-          记忆内容
-          <textarea rows={3} value={content} disabled={!!mutation} onChange={(event) => setContent(event.target.value)} />
-        </label>
-        <label>
-          标签（选填）
-          <input value={tags} disabled={!!mutation} placeholder="多个标签用逗号分隔" onChange={(event) => setTags(event.target.value)} />
-        </label>
-        <button className="primary-button" type="submit" disabled={!!mutation || !content.trim()}>
-          {mutation === "store" ? "正在添加…" : "添加记忆"}
+    <section className="v2-mem-manager" aria-labelledby={headingId}>
+      <div className="v2-mem-head">
+        <div className="v2-mem-title-row">
+          <h4 id={headingId}>
+            {botName ? `${botName} 的记忆库` : "当前人物的记忆库"}
+          </h4>
+          {list.status === "ready" && (
+            <span className="v2-mini-tag tabular-nums">{count} 条</span>
+          )}
+        </div>
+        <button
+          type="button"
+          className={`v2-btn-ghost ${composerOpen ? "is-open" : ""}`}
+          onClick={() => setComposerOpen((v) => !v)}
+        >
+          {composerOpen ? <X size={13} /> : <Plus size={13} />}
+          <span>{composerOpen ? "收起录入" : "记下一条"}</span>
         </button>
-        {storeError && <p className="form-error" role="alert">添加失败。{storeError}</p>}
+      </div>
+
+      {/* Sleek Search Bar */}
+      <form
+        className="v2-mem-search-bar"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (!mutation) reload(query.trim());
+        }}
+      >
+        <Search size={14} className="v2-mem-search-icon" />
+        <input
+          ref={searchInput}
+          type="search"
+          aria-label="搜索记忆"
+          placeholder="搜索关键词或语义片段…"
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+        />
+        {request.query && (
+          <button
+            type="button"
+            className="v2-mem-clear"
+            disabled={!!mutation}
+            onClick={() => {
+              setQuery("");
+              reload("");
+            }}
+          >
+            全部
+          </button>
+        )}
+        <button
+          type="submit"
+          className="v2-btn-ghost v2-mem-search-submit"
+          disabled={!!mutation}
+        >
+          搜索
+        </button>
       </form>
 
-      {notice && <p className="field-hint" role="status">{notice}</p>}
-      {list.status === "loading" && (
-        <p className="field-hint" role="status">{request.query ? "正在搜索记忆…" : "正在读取记忆…"}</p>
+      {/* Collapsible Add Memory Card */}
+      {composerOpen && (
+        <form
+          className="v2-mem-composer"
+          onSubmit={(event) => void store(event)}
+        >
+          <label className="v2-field">
+            <span>记忆内容</span>
+            <textarea
+              rows={3}
+              value={content}
+              disabled={!!mutation}
+              placeholder="例如：我更喜欢简洁克制的界面设计，周末常去咖啡馆写代码…"
+              onChange={(event) => setContent(event.target.value)}
+            />
+          </label>
+          <div className="v2-mem-composer-foot">
+            <div className="v2-mem-tag-input">
+              <Tag size={13} />
+              <input
+                value={tags}
+                disabled={!!mutation}
+                placeholder="标签（可选，逗号分隔）"
+                onChange={(event) => setTags(event.target.value)}
+              />
+            </div>
+            <button
+              className="v2-pill-cta"
+              type="submit"
+              disabled={!!mutation || !content.trim()}
+            >
+              {mutation === "store" ? "正在保存…" : "保存记忆"}
+            </button>
+          </div>
+          {storeError && (
+            <p className="form-error" role="alert">
+              添加失败。{storeError}
+            </p>
+          )}
+        </form>
       )}
+
+      {notice && (
+        <p className="v2-notice-ok" role="status">
+          {notice}
+        </p>
+      )}
+
+      {list.status === "loading" && (
+        <p className="v2-field-hint" role="status">
+          {request.query ? "正在检索记忆…" : "正在读取记忆…"}
+        </p>
+      )}
+
       {list.status === "error" && (
-        <div>
-          <p className="form-error" role="alert">{request.query ? "搜索失败。" : "读取失败。"}{list.message}</p>
-          <button className="text-button" type="button" disabled={!!mutation} onClick={() => reload(request.query)}>重试</button>
+        <div className="v2-mem-error-row">
+          <p className="form-error" role="alert">
+            {request.query ? "搜索失败。" : "读取失败。"}
+            {list.message}
+          </p>
+          <button
+            className="v2-btn-ghost"
+            type="button"
+            disabled={!!mutation}
+            onClick={() => reload(request.query)}
+          >
+            重试
+          </button>
         </div>
       )}
-      {list.status === "ready" && (list.records.length ? (
-        <ul className="baishou-memory-list" aria-label={request.query ? "记忆搜索结果" : "人物记忆列表"}>
-          {list.records.map((record) => {
-            const confirming = deleteId === record.id;
-            const time = record.createdAt == null ? null : new Date(record.createdAt);
-            const labels = record.tags ?? [];
-            return (
-              <li key={record.id}>
-                <p className="baishou-memory-content">{record.content}</p>
-                <div className="baishou-memory-meta">
-                  {labels.length > 0 && <span>标签 · {labels.join("、")}</span>}
-                  {time && Number.isFinite(time.getTime()) && (
-                    <time dateTime={time.toISOString()}>{recordTime.format(time)}</time>
+
+      {list.status === "ready" &&
+        (list.records.length > 0 ? (
+          <ul
+            className="v2-mem-cards"
+            aria-label={request.query ? "记忆搜索结果" : "人物记忆列表"}
+          >
+            {list.records.map((record) => {
+              const confirming = deleteId === record.id;
+              const time =
+                record.createdAt == null ? null : new Date(record.createdAt);
+              const labels = record.tags ?? [];
+              return (
+                <li key={record.id} className="v2-mem-card">
+                  <p className="v2-mem-card-text">{record.content}</p>
+                  <div className="v2-mem-card-foot">
+                    <div className="v2-mem-card-meta">
+                      {labels.map((lbl) => (
+                        <span key={lbl} className="v2-mem-pill">
+                          #{lbl}
+                        </span>
+                      ))}
+                      {time && Number.isFinite(time.getTime()) && (
+                        <time
+                          className="v2-mem-time tabular-nums"
+                          dateTime={time.toISOString()}
+                        >
+                          {recordTime.format(time)}
+                        </time>
+                      )}
+                    </div>
+                    <div className="v2-mem-card-actions">
+                      {confirming ? (
+                        <>
+                          <button
+                            type="button"
+                            className="v2-btn-ghost"
+                            disabled={!!mutation}
+                            onClick={() => {
+                              setDeleteError("");
+                              setDeleteId(null);
+                            }}
+                          >
+                            取消
+                          </button>
+                          <button
+                            type="button"
+                            className="v2-btn-danger"
+                            disabled={!!mutation}
+                            onClick={() => void remove(record.id)}
+                          >
+                            {mutation === "delete" ? "删除中…" : "确认删除"}
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="v2-icon-btn v2-mem-del-icon"
+                          title="删除这条记忆"
+                          aria-label="删除记忆"
+                          disabled={!!mutation}
+                          onClick={() => {
+                            setDeleteError("");
+                            setDeleteId(record.id);
+                          }}
+                        >
+                          <Trash2 size={13.5} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {confirming && deleteError && (
+                    <p className="form-error" role="alert">
+                      删除失败。{deleteError}
+                    </p>
                   )}
-                </div>
-                {confirming && <p className="field-hint">删除这条记忆后无法恢复。</p>}
-                {confirming && deleteError && <p className="form-error" role="alert">删除失败。{deleteError}</p>}
-                <div className="baishou-memory-actions">
-                  <button className="text-button" type="button" disabled={!!mutation} onClick={() => {
-                    setDeleteError("");
-                    setDeleteId(confirming ? null : record.id);
-                  }}>
-                    {confirming ? "取消" : "删除"}
-                  </button>
-                  {confirming && (
-                    <button className="text-button baishou-memory-delete" type="button" disabled={!!mutation} onClick={() => void remove(record.id)}>
-                      {mutation === "delete" ? "正在删除…" : "确认删除"}
-                    </button>
-                  )}
-                </div>
-              </li>
-            );
-          })}
-        </ul>
-      ) : (
-        <p className="field-hint" role="status">
-          {request.query ? `未找到与“${request.query}”匹配的记忆。` : "当前人物还没有记忆。可以在上方手动添加。"}
-        </p>
-      ))}
+                </li>
+              );
+            })}
+          </ul>
+        ) : (
+          <div className="v2-mem-empty">
+            <Sparkles size={16} />
+            <p role="status">
+              {request.query
+                ? `未找到与「${request.query}」匹配的记忆。`
+                : "这里还很安静。对话后 Hino 会沉淀记忆，也可以点右上角手动记下一条。"}
+            </p>
+          </div>
+        ))}
     </section>
   );
 }

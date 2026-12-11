@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Download, FolderSearch, RefreshCw } from "lucide-react";
+import { Download, FolderSearch } from "lucide-react";
 import { bridge, desktop } from "../bridge";
 import type { ImportPreview, ImportReport } from "../types";
 
@@ -18,7 +18,8 @@ export default function ImportClaudeSettings() {
     setReport(null);
     setBusy(true);
     try {
-      if (!desktop) throw new Error("请在桌面应用中导入本机 Claude Code 配置。");
+      if (!desktop)
+        throw new Error("请在桌面应用中导入本机 Claude Code 配置。");
       const result = await bridge.previewClaudeImport(source.trim() || null);
       setPreview(result);
       setSelected(
@@ -35,6 +36,7 @@ export default function ImportClaudeSettings() {
       setBusy(false);
     }
   };
+
   const run = async () => {
     setError("");
     setBusy(true);
@@ -58,122 +60,142 @@ export default function ImportClaudeSettings() {
       setBusy(false);
     }
   };
+
   const total = preview?.categories.reduce(
     (sum, category) => sum + category.items.length,
     0,
   );
 
   return (
-    <div className="provider-form">
-      <div className="form-heading">
-        <h3>导入本机 Claude Code</h3>
-        <span>只读复制 · 单向</span>
+    <section className="v2-settings-pane">
+      <div className="v2-pane-header">
+        <span className="mono-label v2-pane-tag">CLAUDE CODE IMPORT</span>
+        <h3 className="prompt-serif v2-pane-title">导入本机 Claude Code 扩展</h3>
+        <p className="v2-pane-sub">
+          单向只读复制到 Hino 隔离配置根，绝不写回源目录，也不读取凭证、聊天记录或缓存。
+        </p>
       </div>
-      <label>
-        源目录{" "}
-        <span className="optional">留空使用 %USERPROFILE%\.claude</span>
-        <input
-          value={source}
-          onChange={(e) => {
-            setSource(e.target.value);
-            setPreview(null);
-            setReport(null);
-          }}
-          placeholder="C:\Users\你\.claude"
-          autoCapitalize="off"
-          spellCheck={false}
-        />
-      </label>
-      <p className="field-hint">
-        只读取你选择的目录，不写回源目录，也不读取凭证、聊天转录或缓存。每次导入前
-        先扫描预览，确认分类与冲突后再复制到 Hino 的隔离配置根。
-      </p>
-      <div className="import-actions">
-        <button
-          type="button"
-          className="text-button"
-          disabled={busy}
-          onClick={() => void scan()}
-        >
-          <FolderSearch size={14} />
-          扫描预览
-        </button>
-        {preview && (
-          <span className="field-hint import-summary">
-            {total} 个条目 · 源 {preview.sourceRoot}
+
+      <div className="v2-form-card">
+        <label className="v2-field">
+          <span>
+            源目录{" "}
+            <em className="v2-field-opt">留空默认使用 %USERPROFILE%\.claude</em>
           </span>
-        )}
+          <input
+            className="v2-mono-input"
+            value={source}
+            onChange={(e) => {
+              setSource(e.target.value);
+              setPreview(null);
+              setReport(null);
+            }}
+            placeholder="C:\Users\你\.claude"
+            autoCapitalize="off"
+            spellCheck={false}
+          />
+        </label>
+
+        <div className="v2-form-footer">
+          <div className="v2-form-footer-left">
+            <button
+              type="button"
+              className="v2-btn-ghost"
+              disabled={busy}
+              onClick={() => void scan()}
+            >
+              <FolderSearch size={13.5} />
+              <span>{preview ? "重新扫描" : "扫描预览"}</span>
+            </button>
+            {preview && (
+              <span className="v2-mini-tag">
+                发现 {total} 项 · {preview.sourceRoot}
+              </span>
+            )}
+          </div>
+          {preview && (
+            <button
+              type="button"
+              className="v2-pill-cta"
+              disabled={busy}
+              onClick={() => void run()}
+            >
+              <Download size={13.5} />
+              <span>{busy ? "导入中…" : "开始导入"}</span>
+            </button>
+          )}
+        </div>
       </div>
 
       {preview && (
-        <div className="import-categories">
-          {preview.categories.map((category) => (
-            <label
-              key={category.id}
-              className={`import-category ${category.items.length ? "" : "empty"}`}
-            >
-              <input
-                type="checkbox"
-                checked={selected[category.id] ?? false}
-                disabled={category.items.length === 0}
-                onChange={(e) =>
-                  setSelected((value) => ({
-                    ...value,
-                    [category.id]: e.target.checked,
-                  }))
-                }
-              />
-              <div>
-                <strong>
-                  {category.label}
-                  <span>{category.items.length}</span>
-                </strong>
-                <ul>
-                  {category.items.slice(0, 8).map((item) => (
-                    <li key={`${item.name}-${item.source}`}>
-                      {item.name}
-                      {item.conflict && <em>已存在</em>}
-                    </li>
-                  ))}
-                  {category.items.length > 8 && (
-                    <li>… 另有 {category.items.length - 8} 个</li>
-                  )}
-                  {category.items.length === 0 && <li>未发现可导入条目</li>}
-                </ul>
-              </div>
-            </label>
-          ))}
-        </div>
-      )}
+        <div className="v2-form-card">
+          <div className="import-categories">
+            {preview.categories.map((category) => (
+              <label
+                key={category.id}
+                className={`import-category ${category.items.length ? "" : "empty"}`}
+              >
+                <input
+                  type="checkbox"
+                  checked={selected[category.id] ?? false}
+                  disabled={category.items.length === 0}
+                  onChange={(e) =>
+                    setSelected((value) => ({
+                      ...value,
+                      [category.id]: e.target.checked,
+                    }))
+                  }
+                />
+                <div>
+                  <strong>
+                    {category.label}
+                    <span>{category.items.length}</span>
+                  </strong>
+                  <ul>
+                    {category.items.slice(0, 8).map((item) => (
+                      <li key={`${item.name}-${item.source}`}>
+                        {item.name}
+                        {item.conflict && <em>已存在</em>}
+                      </li>
+                    ))}
+                    {category.items.length > 8 && (
+                      <li>… 另有 {category.items.length - 8} 个</li>
+                    )}
+                    {category.items.length === 0 && <li>未发现可导入条目</li>}
+                  </ul>
+                </div>
+              </label>
+            ))}
+          </div>
 
-      {preview && (
-        <div className="import-options">
-          <label className="inline-check">
-            <input
-              type="checkbox"
-              checked={overwrite}
-              onChange={(e) => {
-                setOverwrite(e.target.checked);
-                setOverwriteConfirmed(false);
-              }}
-            />
-            覆盖 Hino 配置根中的同名目标
-          </label>
-          {overwrite && (
-            <label className="inline-check warning">
+          <div className="import-options">
+            <label className="v2-approval-remember">
               <input
                 type="checkbox"
-                checked={overwriteConfirmed}
-                onChange={(e) => setOverwriteConfirmed(e.target.checked)}
+                checked={overwrite}
+                onChange={(e) => {
+                  setOverwrite(e.target.checked);
+                  setOverwriteConfirmed(false);
+                }}
               />
-              我确认覆盖，此操作不会自动备份
+              <span>覆盖 Hino 配置根中的同名目标</span>
             </label>
-          )}
+            {overwrite && (
+              <label className="v2-approval-remember">
+                <input
+                  type="checkbox"
+                  checked={overwriteConfirmed}
+                  onChange={(e) => setOverwriteConfirmed(e.target.checked)}
+                />
+                <span>我确认覆盖，此操作不会自动备份</span>
+              </label>
+            )}
+          </div>
         </div>
       )}
 
       {preview?.skipped.length ? (
-        <details className="import-skipped">
+        <details className="v2-form-card import-skipped">
           <summary>未导入项（{preview.skipped.length}）</summary>
           <ul>
             {preview.skipped.map((item) => (
@@ -187,31 +209,12 @@ export default function ImportClaudeSettings() {
       ) : null}
 
       {report && (
-        <div className="import-report" role="status">
-          <strong>已写入 Hino 配置根</strong>
-          <p>
-            {report.imported.length} 个条目已完成；Skills {report.written.skills} ·
-            Agents {report.written.agents} · Commands {report.written.commands} ·
-            Plugins {report.written.plugins} · rules {report.written.rules} ·
-            Hooks {report.written.hooks} · MCP {report.written.mcp}
-            {report.written.claudeMd ? " · CLAUDE.md" : ""}
-          </p>
-          <p className="field-hint">
-            导入只完成文件写入；实际 CLI 加载在下一回合生效，本次导入未调用模型验证。
-          </p>
-          {report.skipped.length > 0 && (
-            <details>
-              <summary>导入时未覆盖/跳过 {report.skipped.length} 项</summary>
-              <ul>
-                {report.skipped.map((item) => (
-                  <li key={`${item.path}-${item.reason}`}>
-                    <code>{item.path}</code>
-                    <span>{item.reason}</span>
-                  </li>
-                ))}
-              </ul>
-            </details>
-          )}
+        <div className="v2-notice-ok" role="status">
+          <strong>已写入 Hino 配置根</strong> · 完成 {report.imported.length} 项
+          （Skills {report.written.skills} · Agents {report.written.agents} ·
+          Commands {report.written.commands} · Plugins {report.written.plugins} ·
+          MCP {report.written.mcp}
+          {report.written.claudeMd ? " · CLAUDE.md" : ""}），下一回合自动生效。
         </div>
       )}
 
@@ -220,26 +223,6 @@ export default function ImportClaudeSettings() {
           {error}
         </p>
       )}
-      <footer className="form-footer">
-        <button
-          type="button"
-          className="text-button"
-          disabled={busy}
-          onClick={() => void scan()}
-        >
-          <RefreshCw size={14} />
-          重新扫描
-        </button>
-        <button
-          className="primary-button"
-          type="button"
-          disabled={busy || !preview}
-          onClick={() => void run()}
-        >
-          <Download size={14} />
-          {busy ? "导入中…" : "开始导入"}
-        </button>
-      </footer>
-    </div>
+    </section>
   );
 }

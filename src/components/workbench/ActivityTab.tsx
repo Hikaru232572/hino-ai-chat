@@ -8,6 +8,8 @@ import {
   ShieldX,
   Wrench,
 } from "lucide-react";
+import { t } from "../../i18n/messages";
+import { useLocale } from "../../state/locale";
 import { useWorkbench } from "../../state/workbench";
 import type { Message, MessageBlock } from "../../types";
 
@@ -31,6 +33,7 @@ export interface ActivityTabProps {
 }
 
 export default function ActivityTab({ messages }: ActivityTabProps) {
+  const locale = useLocale((s) => s.locale);
   const openBlock = useWorkbench((s) => s.openBlock);
 
   const items = useMemo(() => {
@@ -47,8 +50,8 @@ export default function ActivityTab({ messages }: ActivityTabProps) {
   if (items.length === 0) {
     return (
       <div className="wb-empty-state">
-        <p>当前对话还没有记录到工具调用或思考步骤。</p>
-        <small>当 Agent 读取文件、修改代码或执行工具时，完整过程会按时间顺序显示在这里。</small>
+        <p>{t(locale, "wb.noActivityTitle")}</p>
+        <small>{t(locale, "wb.noActivitySub")}</small>
       </div>
     );
   }
@@ -59,9 +62,9 @@ export default function ActivityTab({ messages }: ActivityTabProps) {
         const duration = formatDuration(block.payload.durationMs);
         const title =
           block.kind === "thinking"
-            ? "思考过程"
+            ? t(locale, "timeline.thinking")
             : block.kind === "approval"
-              ? String(block.payload.title ?? "操作审批")
+              ? String(block.payload.title ?? "Approval")
               : shortToolName(String(block.payload.toolName ?? block.kind));
         const subtitle =
           block.kind === "thinking"

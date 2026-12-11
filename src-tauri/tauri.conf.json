@@ -19,11 +19,11 @@
         "minWidth": 720,
         "minHeight": 540,
         "decorations": false,
-        "backgroundColor": "#faf9f6"
+        "backgroundColor": "#f7f5f0"
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src ipc: http://ipc.localhost; frame-src 'self' hino-plugin: http://hino-plugin.localhost"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self'; connect-src ipc: http://ipc.localhost; frame-src 'self' hino-plugin: http://hino-plugin.localhost"
     }
   },
   "bundle": {

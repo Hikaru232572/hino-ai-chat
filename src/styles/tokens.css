@@ -1,0 +1,992 @@
+/* ============================================================================
+   Hino V2 Editorial Washi Workbench — Warm Glass & Sculptural Amber Orb
+   Light: 和纸浅色 (#F7F5F0) + 暖白毛玻璃 + 陶土琥珀柔光
+   Dark:  暖炭深色 (#171614) + 烟熏暖玻璃 + 暖陶土微光
+   ============================================================================ */
+
+:root,
+:root[data-theme="light"] {
+  /* Claude-inspired Multilingual Editorial Typography:
+     - Default (zh-CN): Georgia + Noto Serif SC (with Noto Serif JP fallback)
+     - Japanese (ja):   Georgia + Noto Serif JP / Yu Mincho + proportional palt kerning
+     - English (en):    Georgia / Cambria Editorial Serif + Segoe UI Variable Text
+     - Code & telemetry mono: Cascadia Mono */
+  --font-display:
+    Georgia, "Noto Serif SC", "Noto Serif JP", "Source Han Serif SC", "Songti SC", serif;
+  --font-serif:
+    Georgia, "Noto Serif SC", "Noto Serif JP", "Source Han Serif SC", "Songti SC", serif;
+  --font-sans:
+    "Segoe UI Variable Text", "Noto Sans SC", "Noto Sans JP", "Segoe UI",
+    "Microsoft YaHei UI", -apple-system, sans-serif;
+  --font-mono:
+    "Cascadia Mono", "IBM Plex Mono", Consolas, ui-monospace, monospace;
+
+  /* V2 Washi Light Palette + Frosted Glass Layers */
+  --bg-washi: #f7f5f0;
+  --bg-washi-85: rgba(247, 245, 240, 0.84);
+  --bg-glass: rgba(255, 254, 250, 0.78);
+  --bg-card: #ffffff;
+  --bg-card-90: rgba(255, 254, 251, 0.92);
+  --bg-stone: #f0ede6;
+  --bg-term: #f2efe9;
+  --ink: #181816;
+  --ink-80: rgba(24, 24, 22, 0.84);
+  --ink-04: rgba(24, 24, 22, 0.042);
+  --ink-08: rgba(24, 24, 22, 0.085);
+  --stone: #6e6b64;
+  --muted: #9a968c;
+  --hairline: rgba(24, 24, 22, 0.082);
+  --hairline-strong: rgba(24, 24, 22, 0.15);
+  --specular: rgba(255, 255, 255, 0.88);
+
+  /* Signature Warm Ink CTA + Terracotta Amber Glow */
+  --cta-bg: #181816;
+  --cta-ink: #f7f5f0;
+  --cta-hover: #d95d39;
+  --terracotta: #d95d39;
+  --terracotta-soft: rgba(217, 93, 57, 0.11);
+  --amber: #ff6b4a;
+  --mark-hi: #eb9d60;
+  --mark-mid: #d95d39;
+  --mark-lo: #b44122;
+  --prism-1: rgba(255, 134, 84, 0.22);
+  --prism-2: rgba(243, 198, 132, 0.24);
+  --prism-3: rgba(217, 93, 57, 0.12);
+  --crosshair: rgba(24, 24, 22, 0.16);
+
+  --diff-add-bg: #eaf3ec;
+  --diff-add-text: #275935;
+  --diff-del-bg: #f9ece8;
+  --diff-del-text: #a63d24;
+  --shadow-card:
+    0 1px 2px rgba(24, 24, 22, 0.03),
+    0 12px 30px -14px rgba(24, 24, 22, 0.09);
+  --shadow-pop:
+    0 2px 6px rgba(24, 24, 22, 0.04),
+    0 24px 56px -14px rgba(24, 24, 22, 0.16);
+  --shadow-glass:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 16px 38px -16px rgba(24, 24, 22, 0.1);
+
+  /* Legacy Variable Mapping — 100% unified Washi tone */
+  --canvas: var(--bg-washi);
+  --sidebar: var(--bg-washi);
+  --surface: var(--bg-card);
+  --line: #e4e0d7;
+  --hover: #edeae2;
+  --accent: var(--terracotta);
+  --accent-soft: #f5e6df;
+  --code: var(--bg-term);
+  --error: #b63d2a;
+  --user: var(--bg-stone);
+  --shadow: var(--shadow-pop);
+
+  font-family: var(--font-sans);
+  color: var(--ink);
+  background-color: var(--bg-washi);
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  /* V2 Warm Charcoal Dark Palette + Smoked Glass */
+  --bg-washi: #171614;
+  --bg-washi-85: rgba(23, 22, 20, 0.84);
+  --bg-glass: rgba(33, 32, 29, 0.78);
+  --bg-card: #21201d;
+  --bg-card-90: rgba(33, 32, 29, 0.92);
+  --bg-stone: #2a2824;
+  --bg-term: #1c1b18;
+  --ink: #efece4;
+  --ink-80: rgba(239, 236, 228, 0.85);
+  --ink-04: rgba(239, 236, 228, 0.052);
+  --ink-08: rgba(239, 236, 228, 0.105);
+  --stone: #a7a298;
+  --muted: #78746a;
+  --hairline: rgba(239, 236, 228, 0.09);
+  --hairline-strong: rgba(239, 236, 228, 0.17);
+  --specular: rgba(255, 248, 236, 0.09);
+
+  --cta-bg: #efece4;
+  --cta-ink: #171614;
+  --cta-hover: #e47452;
+  --terracotta: #e47452;
+  --terracotta-soft: rgba(228, 116, 82, 0.16);
+  --amber: #ff8263;
+  --mark-hi: #f5c38a;
+  --mark-mid: #e57551;
+  --mark-lo: #c85433;
+  --prism-1: rgba(228, 116, 82, 0.2);
+  --prism-2: rgba(242, 185, 112, 0.14);
+  --prism-3: rgba(217, 93, 57, 0.12);
+  --crosshair: rgba(239, 236, 228, 0.16);
+
+  --diff-add-bg: rgba(45, 105, 63, 0.24);
+  --diff-add-text: #8ad09e;
+  --diff-del-bg: rgba(166, 61, 36, 0.26);
+  --diff-del-text: #f2a08d;
+  --shadow-card:
+    inset 0 1px 0 rgba(255, 248, 236, 0.04),
+    0 14px 34px -14px rgba(0, 0, 0, 0.52);
+  --shadow-pop:
+    inset 0 1px 0 rgba(255, 248, 236, 0.06),
+    0 24px 58px -14px rgba(0, 0, 0, 0.68);
+  --shadow-glass:
+    inset 0 1px 0 rgba(255, 248, 236, 0.08),
+    0 18px 44px -14px rgba(0, 0, 0, 0.58);
+
+  /* Legacy Variable Mapping */
+  --canvas: var(--bg-washi);
+  --sidebar: var(--bg-washi);
+  --surface: var(--bg-card);
+  --line: #33312c;
+  --hover: #2c2a26;
+  --accent: var(--terracotta);
+  --accent-soft: #3a2923;
+  --code: var(--bg-term);
+  --error: #f2a08d;
+  --user: var(--bg-stone);
+  --shadow: var(--shadow-pop);
+
+  color-scheme: dark;
+}
+
+/* Language-specific Editorial Typography (Offline Windows Native Fonts) */
+:root[data-locale="ja"],
+:root[lang="ja"] {
+  --font-display:
+    Georgia, "Noto Serif JP", "Yu Mincho", "BIZ UDMincho", "Noto Serif SC", serif;
+  --font-serif:
+    Georgia, "Noto Serif JP", "Yu Mincho", "BIZ UDMincho", "Noto Serif SC", serif;
+  --font-sans:
+    "Segoe UI Variable Text", "Noto Sans JP", "Yu Gothic UI", "Meiryo UI",
+    "Noto Sans SC", -apple-system, sans-serif;
+  font-feature-settings: "palt" 1;
+}
+
+:root[data-locale="en"],
+:root[lang="en"] {
+  --font-display:
+    Georgia, Cambria, "Times New Roman", "Noto Serif SC", "Noto Serif JP", serif;
+  --font-serif:
+    Georgia, Cambria, "Times New Roman", "Noto Serif SC", "Noto Serif JP", serif;
+  --font-sans:
+    "Segoe UI Variable Text", "Segoe UI", -apple-system, "Noto Sans SC",
+    "Noto Sans JP", sans-serif;
+  font-kerning: normal;
+}
+
+body {
+  margin: 0;
+  background-color: var(--bg-washi);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  overflow: hidden;
+  transition:
+    background-color 0.25s ease,
+    color 0.25s ease;
+}
+
+/* Editorial Typography (Claude-like serene literary serif) */
+.prompt-serif {
+  font-family: var(--font-serif);
+  font-weight: 400;
+  letter-spacing: 0.012em;
+  text-wrap: balance;
+  font-feature-settings: "kern" 1, "liga" 1;
+}
+
+.mono-label {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Warm Luminous Washi Ambient Light Field */
+.v2-ambient-glow {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  overflow: hidden;
+}
+
+.v2-ambient-glow::before {
+  content: "";
+  position: absolute;
+  top: -175px;
+  right: 9%;
+  width: 660px;
+  height: 420px;
+  background: radial-gradient(
+    ellipse at 50% 45%,
+    var(--prism-1) 0%,
+    var(--prism-2) 48%,
+    transparent 74%
+  );
+  filter: blur(48px);
+  opacity: 0.82;
+}
+
+.v2-ambient-glow::after {
+  content: "";
+  position: absolute;
+  bottom: -210px;
+  left: 16%;
+  width: 560px;
+  height: 340px;
+  background: radial-gradient(
+    ellipse at center,
+    var(--prism-3) 0%,
+    transparent 72%
+  );
+  filter: blur(56px);
+  opacity: 0.65;
+}
+
+/* Thin Scrollbars */
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--hairline-strong);
+  border-radius: 999px;
+}
+
+/* ============================================================================
+   3D Translucent Amber Glass Living Orb (Washi Signature + Luminous Halo)
+   ============================================================================ */
+.mini-orb {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: radial-gradient(
+    circle at 30% 26%,
+    rgba(255, 232, 210, 0.98) 0%,
+    rgba(255, 124, 74, 0.92) 44%,
+    rgba(217, 74, 38, 0.96) 82%,
+    rgba(154, 38, 14, 1) 100%
+  );
+  box-shadow:
+    0 5px 12px -2px rgba(217, 93, 57, 0.42),
+    inset 0 1.5px 3.5px rgba(255, 255, 255, 0.82),
+    inset 0 -3px 6px rgba(130, 30, 10, 0.42);
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2.5px;
+  flex-shrink: 0;
+}
+
+.mini-orb.orb-xs {
+  width: 19px;
+  height: 19px;
+  gap: 2px;
+}
+
+.mini-orb.orb-xs .mini-orb-eye {
+  width: 2px;
+  height: 4.5px;
+}
+
+.mini-orb-eye {
+  width: 2.3px;
+  height: 5.5px;
+  background: #ffffff;
+  border-radius: 999px;
+  box-shadow: 0 0 4px rgba(255, 255, 255, 0.7);
+}
+
+/* Sculptural Glass Orb Stage (Orb + Soft Amber Halo + Fine Orbital Ring) */
+.orb-sculpture {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.orb-sculpture.size-welcome {
+  width: 124px;
+  height: 124px;
+}
+
+.orb-sculpture.size-dock {
+  width: 60px;
+  height: 60px;
+}
+
+.orb-sculpture.size-preview {
+  width: 66px;
+  height: 66px;
+}
+
+.orb-sculpture.is-interactive {
+  cursor: pointer;
+  user-select: none;
+}
+
+.orb-aura {
+  position: absolute;
+  inset: -14%;
+  border-radius: 50%;
+  background: radial-gradient(
+    circle at 38% 36%,
+    rgba(255, 134, 84, 0.36) 0%,
+    rgba(246, 200, 138, 0.24) 48%,
+    transparent 74%
+  );
+  filter: blur(16px);
+  opacity: 0.92;
+  animation: orbAuraDrift 6.8s ease-in-out infinite;
+  pointer-events: none;
+}
+
+.orb-sculpture.is-active .orb-aura {
+  animation-duration: 2.2s;
+  opacity: 1;
+}
+
+/* 3D Spherical Orbiting Light Satellites (genuinely pass behind & in front of the orb) */
+.orb-satellite {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 7px;
+  height: 7px;
+  margin-top: -3.5px;
+  margin-left: -3.5px;
+  border-radius: 50%;
+  pointer-events: none;
+  will-change: transform, opacity;
+}
+
+.orb-sculpture.size-dock .orb-satellite {
+  width: 5px;
+  height: 5px;
+  margin-top: -2.5px;
+  margin-left: -2.5px;
+}
+
+.orb-satellite.sat-amber {
+  background: radial-gradient(
+    circle at 32% 30%,
+    #fff6eb 0%,
+    #ff9868 48%,
+    #d95d39 100%
+  );
+  box-shadow:
+    0 0 12px 2px rgba(217, 93, 57, 0.55),
+    0 0 4px rgba(255, 240, 224, 0.9);
+}
+
+.orb-satellite.sat-gold {
+  width: 5.5px;
+  height: 5.5px;
+  margin-top: -2.75px;
+  margin-left: -2.75px;
+  background: radial-gradient(
+    circle at 32% 30%,
+    #fffdf7 0%,
+    #f5ca82 55%,
+    #d89448 100%
+  );
+  box-shadow:
+    0 0 10px 2px rgba(240, 184, 104, 0.58),
+    0 0 3px rgba(255, 250, 240, 0.92);
+}
+
+.orb-sculpture.size-dock .orb-satellite.sat-gold {
+  width: 4px;
+  height: 4px;
+  margin-top: -2px;
+  margin-left: -2px;
+}
+
+/* Unified 3D spring-physics body: sphere + back/front accessories move in harmony */
+.orb-body-float {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 2;
+  transform-style: preserve-3d;
+  will-change: transform;
+}
+
+.orb-acc-depth {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  will-change: transform;
+}
+
+.orb-acc-depth-back {
+  z-index: 1;
+}
+
+.orb-acc-depth-front {
+  z-index: 3;
+}
+
+.living-orb {
+  width: 46px;
+  height: 46px;
+  border-radius: 50%;
+  position: relative;
+  overflow: hidden;
+  background: radial-gradient(
+    circle at 30% 25%,
+    rgba(255, 236, 218, 0.98) 0%,
+    rgba(255, 132, 82, 0.9) 36%,
+    rgba(217, 78, 38, 0.92) 74%,
+    rgba(156, 38, 14, 0.96) 100%
+  );
+  backdrop-filter: blur(3px);
+  box-shadow:
+    0 18px 34px -8px rgba(217, 93, 57, 0.44),
+    0 6px 14px -4px rgba(217, 93, 57, 0.24),
+    inset 0 2px 6px rgba(255, 255, 255, 0.86),
+    inset 0 -7px 14px rgba(128, 30, 10, 0.44);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 2;
+}
+
+.living-orb.orb-welcome {
+  width: 78px;
+  height: 78px;
+}
+
+.living-orb.orb-preview {
+  width: 38px;
+  height: 38px;
+  box-shadow:
+    0 8px 16px -4px rgba(217, 93, 57, 0.34),
+    inset 0 1.5px 4px rgba(255, 255, 255, 0.84),
+    inset 0 -5px 10px rgba(128, 30, 10, 0.4);
+}
+
+.living-orb.orb-preview .orb-eyes {
+  gap: 4.5px;
+}
+
+.living-orb.orb-preview .orb-eye {
+  width: 3.4px;
+  height: 8px;
+  animation: none;
+}
+
+.living-orb.orb-welcome .orb-eyes {
+  gap: 9.5px;
+}
+
+.living-orb.orb-welcome .orb-eye {
+  width: 6px;
+  height: 15px;
+}
+
+/* Scale-invariant 3D accessory overlays (120 / 68 = 176.47% maps r=34 onto exact sphere) */
+.orb-acc-svg {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 176.47%;
+  height: 176.47%;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  overflow: visible;
+}
+
+.orb-acc-back {
+  z-index: 1;
+}
+
+.orb-acc-front {
+  z-index: 3;
+}
+
+.orb-acc-glasses-track {
+  transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Subtle organic secondary motion for orb accessories */
+.acc-float-crown {
+  animation: accFloatCrown 3.6s ease-in-out infinite;
+}
+
+.acc-sway-halo {
+  animation: accSwayHalo 5.2s ease-in-out infinite;
+}
+
+.acc-sway-sprout {
+  animation: accSwaySprout 4.2s ease-in-out infinite;
+}
+
+.acc-swing-star {
+  transform-box: fill-box;
+  transform-origin: 50% 0%;
+  animation: accSwingStar 3.8s ease-in-out infinite;
+}
+
+.orb-acc-ear-left {
+  transform-box: fill-box;
+  transform-origin: 50% 92%;
+  animation: accEarTwitchL 7.5s ease-in-out infinite;
+}
+
+.orb-acc-ear-right {
+  transform-box: fill-box;
+  transform-origin: 50% 92%;
+  animation: accEarTwitchR 9.2s ease-in-out infinite;
+}
+
+.orb-body-float.orb-preview .orb-acc-svg,
+.orb-body-float.orb-preview .acc-swing-star,
+.orb-body-float.orb-preview .orb-acc-ear-left,
+.orb-body-float.orb-preview .orb-acc-ear-right {
+  animation: none;
+}
+
+/* Transient Easter egg toast when double-clicking the orb */
+.orb-swap-toast {
+  position: absolute;
+  bottom: -26px;
+  left: 50%;
+  transform: translateX(-50%);
+  white-space: nowrap;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  color: var(--ink);
+  background: var(--bg-card-90);
+  border: 1px solid var(--hairline-strong);
+  box-shadow: var(--shadow-card);
+  backdrop-filter: blur(12px);
+  pointer-events: none;
+  z-index: 8;
+  animation: orbToastFade 1.55s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.orb-sculpture.size-dock .orb-swap-toast {
+  bottom: auto;
+  top: -28px;
+  left: auto;
+  right: 0;
+  transform: none;
+  animation-name: orbToastFadeDock;
+}
+
+/* Specular liquid-glass reflection */
+.living-orb::before {
+  content: "";
+  position: absolute;
+  top: 7%;
+  left: 14%;
+  width: 48%;
+  height: 23%;
+  border-radius: 50%;
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.84) 0%,
+    rgba(255, 255, 255, 0) 100%
+  );
+  transform: rotate(-18deg);
+  pointer-events: none;
+}
+
+/* Crisp warm glass rim */
+.living-orb::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 240, 224, 0.42);
+  pointer-events: none;
+}
+
+.orb-eyes {
+  display: flex;
+  align-items: center;
+  gap: 5.5px;
+  will-change: transform;
+  z-index: 2;
+}
+
+.orb-eye {
+  width: 4.5px;
+  height: 10.5px;
+  background: #ffffff;
+  border-radius: 999px;
+  box-shadow: 0 0 6px rgba(255, 255, 255, 0.72);
+  animation: eyeBlink 5s infinite;
+}
+
+@keyframes orbFloat {
+  0%,
+  100% {
+    transform: translateY(0) scale(1);
+  }
+  50% {
+    transform: translateY(-4.5px) scale(1.016);
+  }
+}
+
+@keyframes orbPulse {
+  0%,
+  100% {
+    transform: translateY(0) scale(1);
+  }
+  50% {
+    transform: translateY(-2px) scale(1.065);
+  }
+}
+
+@keyframes orbSwapPop {
+  0% {
+    transform: scale(1, 1);
+  }
+  26% {
+    transform: scale(1.13, 0.87) translateY(2px);
+  }
+  58% {
+    transform: scale(0.93, 1.09) translateY(-6px);
+  }
+  82% {
+    transform: scale(1.03, 0.98) translateY(0);
+  }
+  100% {
+    transform: scale(1, 1) translateY(0);
+  }
+}
+
+@keyframes accFloatCrown {
+  0%,
+  100% {
+    transform: translate(-50%, -50%) translateY(0);
+  }
+  50% {
+    transform: translate(-50%, -50%) translateY(-2.2px);
+  }
+}
+
+@keyframes accSwayHalo {
+  0%,
+  100% {
+    transform: translate(-50%, -50%) rotate(0deg);
+  }
+  50% {
+    transform: translate(-50%, -50%) rotate(3.2deg) translateY(-1.4px);
+  }
+}
+
+@keyframes accSwaySprout {
+  0%,
+  100% {
+    transform: translate(-50%, -50%) rotate(-2deg);
+  }
+  50% {
+    transform: translate(-50%, -50%) rotate(3.5deg);
+  }
+}
+
+@keyframes accSwingStar {
+  0%,
+  100% {
+    transform: rotate(-7deg);
+  }
+  50% {
+    transform: rotate(8deg);
+  }
+}
+
+@keyframes accEarTwitchL {
+  0%,
+  88%,
+  100% {
+    transform: rotate(0deg);
+  }
+  92% {
+    transform: rotate(-8deg);
+  }
+  96% {
+    transform: rotate(2deg);
+  }
+}
+
+@keyframes accEarTwitchR {
+  0%,
+  90%,
+  100% {
+    transform: rotate(0deg);
+  }
+  94% {
+    transform: rotate(7deg);
+  }
+  98% {
+    transform: rotate(-2deg);
+  }
+}
+
+@keyframes orbToastFade {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, 6px) scale(0.94);
+  }
+  16% {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+  78% {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -4px) scale(0.97);
+  }
+}
+
+@keyframes orbToastFadeDock {
+  0% {
+    opacity: 0;
+    transform: translateY(5px) scale(0.94);
+  }
+  16% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  78% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.97);
+  }
+}
+
+@keyframes orbRingSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes orbAuraDrift {
+  0%,
+  100% {
+    transform: scale(1) rotate(0deg);
+  }
+  50% {
+    transform: scale(1.08) rotate(18deg);
+  }
+}
+
+@keyframes eyeBlink {
+  0%,
+  93%,
+  100% {
+    transform: scaleY(1);
+  }
+  96% {
+    transform: scaleY(0.1);
+  }
+  98.5% {
+    transform: scaleY(1);
+  }
+}
+
+@keyframes v2FadeUp {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes v2DotPulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.42;
+    transform: scale(0.84);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .living-orb,
+  .living-orb.is-active,
+  .orb-eye,
+  .orb-ring,
+  .orb-aura {
+    animation: none !important;
+  }
+}
+
+/* ============================================================================
+   Cinematic Feathered Day / Night Theme Transitions (View Transitions API)
+   - Light -> Dark: Twilight ink blooms smoothly outward from the moon button
+   - Dark -> Light: Golden dawn rises at the distant horizon, wraps the entire
+     canvas with a soft glowing edge, and converges into the sun button
+   ============================================================================ */
+@property --vt-r {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 0px;
+}
+
+html.theme-transitioning,
+html.theme-transitioning body {
+  transition: none !important;
+}
+
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+/* 1. Day -> Night: Dark UI blooms out from (x, y) with 280px feathered twilight blend */
+html.theme-to-dark::view-transition-old(root) {
+  z-index: 1;
+  animation: vtDuskSoften 880ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+html.theme-to-dark::view-transition-new(root) {
+  z-index: 2;
+  --vt-r: 0px;
+  -webkit-mask-image: radial-gradient(
+    circle at var(--vt-x, 120px) var(--vt-y, 92vh),
+    #000 0px,
+    #000 max(0px, calc(var(--vt-r) - 280px)),
+    rgba(0, 0, 0, 0.78) max(0px, calc(var(--vt-r) - 165px)),
+    rgba(0, 0, 0, 0.32) max(0px, calc(var(--vt-r) - 72px)),
+    transparent var(--vt-r)
+  );
+  mask-image: radial-gradient(
+    circle at var(--vt-x, 120px) var(--vt-y, 92vh),
+    #000 0px,
+    #000 max(0px, calc(var(--vt-r) - 280px)),
+    rgba(0, 0, 0, 0.78) max(0px, calc(var(--vt-r) - 165px)),
+    rgba(0, 0, 0, 0.32) max(0px, calc(var(--vt-r) - 72px)),
+    transparent var(--vt-r)
+  );
+  animation: vtBloomToDark 880ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes vtBloomToDark {
+  from {
+    --vt-r: 0px;
+  }
+  to {
+    --vt-r: var(--vt-max, 2200px);
+  }
+}
+
+@keyframes vtDuskSoften {
+  from {
+    filter: brightness(1) sepia(0);
+  }
+  to {
+    filter: brightness(0.9) sepia(0.12);
+  }
+}
+
+/* 2. Night -> Day: Warm golden dawn breaks from the distant horizon, wraps the screen
+      with a 290px feathered glow, and gently converges into the sun button (x, y) */
+html.theme-to-light::view-transition-new(root) {
+  z-index: 1;
+  animation: vtDawnGlow 980ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+html.theme-to-light::view-transition-old(root) {
+  z-index: 2;
+  --vt-r: var(--vt-max, 2200px);
+  -webkit-mask-image: radial-gradient(
+    circle at var(--vt-x, 120px) var(--vt-y, 92vh),
+    #000 0px,
+    #000 max(0px, calc(var(--vt-r) - 290px)),
+    rgba(0, 0, 0, 0.72) max(0px, calc(var(--vt-r) - 170px)),
+    rgba(0, 0, 0, 0.26) max(0px, calc(var(--vt-r) - 75px)),
+    transparent var(--vt-r)
+  );
+  mask-image: radial-gradient(
+    circle at var(--vt-x, 120px) var(--vt-y, 92vh),
+    #000 0px,
+    #000 max(0px, calc(var(--vt-r) - 290px)),
+    rgba(0, 0, 0, 0.72) max(0px, calc(var(--vt-r) - 170px)),
+    rgba(0, 0, 0, 0.26) max(0px, calc(var(--vt-r) - 75px)),
+    transparent var(--vt-r)
+  );
+  animation: vtDawnConverge 960ms cubic-bezier(0.32, 0.04, 0.2, 1) forwards;
+}
+
+@keyframes vtDawnConverge {
+  from {
+    --vt-r: var(--vt-max, 2200px);
+  }
+  to {
+    --vt-r: 0px;
+  }
+}
+
+@keyframes vtDawnGlow {
+  0% {
+    filter: brightness(1.14) sepia(0.22) saturate(1.25);
+  }
+  55% {
+    filter: brightness(1.05) sepia(0.08) saturate(1.08);
+  }
+  100% {
+    filter: brightness(1) sepia(0) saturate(1);
+  }
+}
+
+/* Keep 3D LivingOrb live (unfrozen) floating above the shifting day/night sky */
+html.theme-orb-live .orb-sculpture.size-welcome {
+  view-transition-name: hino-welcome-orb;
+}
+
+html.theme-orb-live .orb-sculpture.size-dock {
+  view-transition-name: hino-dock-orb;
+}
+
+::view-transition-group(hino-welcome-orb),
+::view-transition-group(hino-dock-orb) {
+  z-index: 3;
+  animation: none;
+}
+
+::view-transition-old(hino-welcome-orb),
+::view-transition-old(hino-dock-orb) {
+  display: none;
+}
+
+::view-transition-new(hino-welcome-orb),
+::view-transition-new(hino-dock-orb) {
+  animation: none;
+}

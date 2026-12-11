@@ -4,13 +4,20 @@ import {
   BookOpen,
   Check,
   ChevronDown,
+  FolderOpen,
+  PanelLeftClose,
   PanelLeftOpen,
   Pencil,
   Plus,
+  Search,
 } from "lucide-react";
 import { desktop } from "../../bridge";
+import { t } from "../../i18n/messages";
+import { useLocale } from "../../state/locale";
 import type { Bot } from "../../types";
 import BotAvatar from "../BotAvatar";
+import HinoMark from "../common/HinoMark";
+import WindowControls from "../WindowControls";
 
 export interface TopbarProps {
   collapsed: boolean;
@@ -19,11 +26,14 @@ export interface TopbarProps {
   currentBot: Bot | undefined;
   currentBotId: string;
   deletingBots: string[];
-  conversationTitle?: string;
-  onExpandSidebar: () => void;
+  workspace: string | null;
+  hasConversation: boolean;
+  onToggleSidebar: () => void;
   onSelectBot: (botId: string) => void;
   onEditBot: (botId: string) => void;
   onCreateBot: () => void;
+  onOpenWorkspace: () => void;
+  onOpenPalette: () => void;
   onOpenMemory: () => void;
   rightSlot?: ReactNode;
 }
@@ -35,89 +45,148 @@ export default function Topbar({
   currentBot,
   currentBotId,
   deletingBots,
-  conversationTitle,
-  onExpandSidebar,
+  workspace,
+  hasConversation,
+  onToggleSidebar,
   onSelectBot,
   onEditBot,
   onCreateBot,
+  onOpenWorkspace,
+  onOpenPalette,
   onOpenMemory,
   rightSlot,
 }: TopbarProps) {
+  const locale = useLocale((s) => s.locale);
+  const workspaceLabel = workspace
+    ? (workspace.split(/[\\/]/).filter(Boolean).pop() ?? workspace)
+    : t(locale, "topbar.defaultWorkspace");
+  const isHino = currentBotId === "hino";
+
   return (
-    <header className="topbar" data-tauri-drag-region={desktop || undefined}>
-      <div className="topbar-left">
-        {collapsed && (
-          <button
-            className="icon-button"
-            ref={openButtonRef}
-            aria-label="展开侧栏"
-            onClick={onExpandSidebar}
+    <header
+      className="v2-topbar"
+      data-tauri-drag-region={desktop || undefined}
+    >
+      <div className="v2-topbar-left">
+        <button
+          type="button"
+          className="v2-icon-btn"
+          ref={openButtonRef}
+          aria-label={collapsed ? t(locale, "topbar.expandSidebar") : t(locale, "topbar.collapseSidebar")}
+          title={`${collapsed ? t(locale, "topbar.expandSidebar") : t(locale, "topbar.collapseSidebar")} (Ctrl+B)`}
+          onClick={onToggleSidebar}
+        >
+          {collapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
+        </button>
+
+        <Dropdown.Root>
+          <Dropdown.Trigger
+            className="v2-executor-pill"
+            aria-label={t(locale, "topbar.selectSpace")}
           >
-            <PanelLeftOpen size={19} />
-          </button>
-        )}
-        <div className="bot-switcher">
-          <Dropdown.Root>
-            <Dropdown.Trigger className="bot-trigger" aria-label="选择人物">
-              {currentBot && <BotAvatar bot={currentBot} />}
-              <span>{currentBot?.name ?? "Hino"}</span>
-              <ChevronDown size={14} />
-            </Dropdown.Trigger>
-            <Dropdown.Portal>
-              <Dropdown.Content
-                className="model-dropdown bot-dropdown"
-                sideOffset={6}
-                align="start"
-              >
-                <Dropdown.Label className="dropdown-label">
-                  人物空间
-                </Dropdown.Label>
-                {bots.map((bot) => (
-                  <Dropdown.Item
-                    key={bot.id}
-                    className="dropdown-item bot-option"
-                    disabled={deletingBots.includes(bot.id)}
-                    onSelect={() => onSelectBot(bot.id)}
-                  >
+            {isHino ? (
+              <HinoMark size={20} />
+            ) : (
+              currentBot && <BotAvatar bot={currentBot} />
+            )}
+            <span className="v2-executor-name">{currentBot?.name ?? "Hino"}</span>
+            <ChevronDown size={12} className="v2-chevron" />
+          </Dropdown.Trigger>
+          <Dropdown.Portal>
+            <Dropdown.Content
+              className="model-dropdown bot-dropdown"
+              sideOffset={6}
+              align="start"
+            >
+              <Dropdown.Label className="dropdown-label">
+                {t(locale, "topbar.spaces")}
+              </Dropdown.Label>
+              {bots.map((bot) => (
+                <Dropdown.Item
+                  key={bot.id}
+                  className="dropdown-item bot-option"
+                  disabled={deletingBots.includes(bot.id)}
+                  onSelect={() => onSelectBot(bot.id)}
+                >
+                  {bot.id === "hino" ? (
+                    <HinoMark size={20} />
+                  ) : (
                     <BotAvatar bot={bot} />
-                    <span>{bot.name}</span>
-                    {bot.id === "hino" && <small>默认</small>}
-                    {bot.id === currentBotId && <Check size={15} />}
-                  </Dropdown.Item>
-                ))}
-                <Dropdown.Separator className="dropdown-separator" />
-                {currentBot && currentBot.id !== "hino" && (
-                  <Dropdown.Item
-                    className="dropdown-item manage-models"
-                    onSelect={() => onEditBot(currentBot.id)}
-                  >
-                    <Pencil size={15} />
-                    编辑当前人物
-                  </Dropdown.Item>
-                )}
+                  )}
+                  <span>{bot.name}</span>
+                  {bot.id === "hino" && <small>{t(locale, "topbar.primarySpace")}</small>}
+                  {bot.id === currentBotId && <Check size={15} />}
+                </Dropdown.Item>
+              ))}
+              <Dropdown.Separator className="dropdown-separator" />
+              {currentBot && currentBot.id !== "hino" && (
                 <Dropdown.Item
                   className="dropdown-item manage-models"
-                  onSelect={onCreateBot}
+                  onSelect={() => onEditBot(currentBot.id)}
                 >
-                  <Plus size={15} />
-                  创建人物
+                  <Pencil size={15} />
+                  {t(locale, "topbar.editBot")}
                 </Dropdown.Item>
-              </Dropdown.Content>
-            </Dropdown.Portal>
-          </Dropdown.Root>
-        </div>
+              )}
+              <Dropdown.Item
+                className="dropdown-item manage-models"
+                onSelect={onCreateBot}
+              >
+                <Plus size={15} />
+                {t(locale, "topbar.newBot")}
+              </Dropdown.Item>
+            </Dropdown.Content>
+          </Dropdown.Portal>
+        </Dropdown.Root>
+
+        <span className="v2-topbar-slash" aria-hidden="true">
+          /
+        </span>
+
+        <button
+          type="button"
+          className="v2-workspace-chip"
+          title={t(locale, "topbar.workspaceTitle", { dir: workspaceLabel })}
+          aria-label={t(locale, "topbar.workspaceTitle", { dir: workspaceLabel })}
+          disabled={!hasConversation}
+          onClick={onOpenWorkspace}
+        >
+          <FolderOpen size={13} />
+          <span>{workspaceLabel}</span>
+        </button>
       </div>
-      <span className="topbar-title">{conversationTitle}</span>
-      {rightSlot}
-      <button
-        type="button"
-        className="topbar-memory"
-        aria-label="记忆"
-        onClick={onOpenMemory}
-      >
-        <BookOpen size={16} />
-        <span>记忆</span>
-      </button>
+
+      <div className="v2-topbar-right">
+        <button
+          type="button"
+          className="v2-topbar-cmd-btn"
+          title={t(locale, "topbar.searchTitle")}
+          aria-label={t(locale, "topbar.searchTitle")}
+          onClick={onOpenPalette}
+        >
+          <Search size={13.5} />
+          <kbd>Ctrl K</kbd>
+        </button>
+
+        <button
+          type="button"
+          className="topbar-memory"
+          aria-label={t(locale, "topbar.memory")}
+          title={t(locale, "topbar.memoryTitle", { name: currentBot?.name ?? "Hino" })}
+          onClick={onOpenMemory}
+        >
+          <BookOpen size={14.5} />
+          <span>{t(locale, "topbar.memory")}</span>
+        </button>
+
+        {rightSlot}
+
+        {desktop && (
+          <div className="v2-topbar-win-wrap">
+            <WindowControls inline />
+          </div>
+        )}
+      </div>
     </header>
   );
 }

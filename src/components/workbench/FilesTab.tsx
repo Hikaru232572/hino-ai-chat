@@ -13,6 +13,8 @@ import {
   Video,
 } from "lucide-react";
 import { bridge, desktop } from "../../bridge";
+import { t } from "../../i18n/messages";
+import { useLocale } from "../../state/locale";
 import { useWorkbench } from "../../state/workbench";
 import type {
   Attachment,
@@ -56,6 +58,7 @@ export default function FilesTab({
   botId,
   messages,
 }: FilesTabProps) {
+  const locale = useLocale((s) => s.locale);
   const openWorkspaceFile = useWorkbench((s) => s.openWorkspaceFile);
   const openAttachment = useWorkbench((s) => s.openAttachment);
   const [relPath, setRelPath] = useState("");
@@ -116,10 +119,12 @@ export default function FilesTab({
     <div className="wb-files">
       <section className="wb-section">
         <div className="wb-section-head">
-          <h4>本对话附件（{conversationAttachments.length}）</h4>
+          <h4>
+            {t(locale, "wb.convAttachments")} ({conversationAttachments.length})
+          </h4>
         </div>
         {conversationAttachments.length === 0 ? (
-          <p className="wb-muted">本对话还没有发送过附件。</p>
+          <p className="wb-muted">{t(locale, "wb.noAttachments")}</p>
         ) : (
           <ul className="wb-list">
             {conversationAttachments.map((att) => {
@@ -159,13 +164,13 @@ export default function FilesTab({
       <section className="wb-section">
         <div className="wb-section-head">
           <h4>
-            工作区文件
+            {t(locale, "wb.workspaceFiles")}
             {listing?.rootLabel ? ` · ${listing.rootLabel}` : ""}
           </h4>
           <button
             type="button"
             className="icon-button"
-            title="刷新目录"
+            title="Refresh"
             disabled={loading || !conversationId}
             onClick={() => void loadWorkspace()}
           >
@@ -174,7 +179,7 @@ export default function FilesTab({
         </div>
 
         {!conversationId ? (
-          <p className="wb-muted">开始对话后，这里会显示当前执行目录中的文件。</p>
+          <p className="wb-muted">{t(locale, "wb.workspaceEmpty")}</p>
         ) : !desktop ? (
           <p className="wb-muted">工作区文件浏览仅在桌面端可用。</p>
         ) : (

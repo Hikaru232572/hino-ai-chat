@@ -15,13 +15,13 @@ import Composer from "./components/chat/Composer";
 import MessageList from "./components/chat/MessageList";
 import WorkspaceDialog from "./components/chat/WorkspaceDialog";
 import ConversationSearch from "./components/ConversationSearch";
+import CommandPalette from "./components/layout/CommandPalette";
 import DeleteConversationDialog from "./components/layout/DeleteConversationDialog";
 import PluginBackground from "./components/layout/PluginBackground";
 import Sidebar from "./components/layout/Sidebar";
 import Topbar from "./components/layout/Topbar";
 import { useConversationMediaJobs } from "./components/MediaJobCards";
 import Settings from "./components/Settings";
-import WindowControls from "./components/WindowControls";
 import WorkbenchPanel, {
   useConversationArtifacts,
 } from "./components/workbench/WorkbenchPanel";
@@ -37,15 +37,23 @@ import {
   retryableAttachmentTurn,
 } from "./state/attachments";
 import { draftKey, useChat } from "./state/chat";
+import { t } from "./i18n/messages";
+import { applyDocumentLocale, useLocale } from "./state/locale";
 import { useWorkbench } from "./state/workbench";
-import type { AttachmentLocation, Message } from "./types";
+import { transitionTheme } from "./utils/themeTransition";
+import type { AttachmentLocation, Conversation, Message } from "./types";
 
 type SettingsView = "appearance" | "agent" | "providers" | "plugins" | "memory";
 
 export default function App() {
   const s = useChat();
+  const locale = useLocale((st) => st.locale);
+  useEffect(() => {
+    applyDocumentLocale(locale);
+  }, [locale]);
   const [settings, setSettings] = useState(false);
   const [settingsView, setSettingsView] = useState<SettingsView>("appearance");
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
   const [botEditor, setBotEditor] = useState<string | null>(null);
@@ -122,6 +130,7 @@ export default function App() {
     addAttachmentsEnabled &&
     !sidebarOverlay &&
     !settings &&
+    !paletteOpen &&
     !searchOpen &&
     !workspaceOpen &&
     !botEditor &&
@@ -197,14 +206,30 @@ export default function App() {
 
   useEffect(() => {
     const shortcut = (event: KeyboardEvent) => {
+      const mod = event.ctrlKey || event.metaKey;
+      const key = event.key.toLowerCase();
+      if (mod && key === "k") {
+        event.preventDefault();
+        setPaletteOpen((v) => !v);
+        return;
+      }
       if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+      if (mod && key === "b") {
+        event.preventDefault();
+        setCollapsed((v) => !v);
+      } else if (mod && event.key === "\\") {
+        event.preventDefault();
+        useWorkbench.getState().toggle();
+      } else if (mod && key === "n") {
         event.preventDefault();
         void useChat.getState().newChat();
         input.current?.focus();
-      }
-      if (event.key === "Escape" && window.matchMedia("(max-width: 900px)").matches)
+      } else if (
+        event.key === "Escape" &&
+        window.matchMedia("(max-width: 900px)").matches
+      ) {
         closeSidebar();
+      }
     };
     window.addEventListener("keydown", shortcut);
     return () => window.removeEventListener("keydown", shortcut);
@@ -214,6 +239,13 @@ export default function App() {
     if (window.matchMedia("(max-width: 900px)").matches) setCollapsed(true);
     setSettingsView("memory");
     setSettings(true);
+  };
+
+  const openConversation = async (conversation: Conversation) => {
+    if (conversation.botId !== useChat.getState().currentBotId) {
+      await s.enterBot(conversation.botId);
+    }
+    await s.open(conversation.id);
   };
 
   const openAttachment = async (location: AttachmentLocation) => {
@@ -244,13 +276,22 @@ export default function App() {
     try {
       const h = scroller.current?.scrollHeight ?? 0;
       const rows = await bridge.messages(target, messages[0].id);
-      if (useChat.getState().navVersion !== navigation || !useChat.getState().conversations.some((c) => c.id === target)) return;
+      if (
+        useChat.getState().navVersion !== navigation ||
+        !useChat.getState().conversations.some((c) => c.id === target)
+      )
+        return;
       if (rows.length === 0) setOlder(true);
       else {
         useChat.setState((v) => ({
           messages: {
             ...v.messages,
-            [target]: [...rows.filter((m) => !(v.messages[target] ?? []).some((o) => o.id === m.id)), ...(v.messages[target] ?? [])],
+            [target]: [
+              ...rows.filter(
+                (m) => !(v.messages[target] ?? []).some((o) => o.id === m.id),
+              ),
+              ...(v.messages[target] ?? []),
+            ],
           },
         }));
         requestAnimationFrame(() => {
@@ -259,7 +300,8 @@ export default function App() {
         });
       }
     } catch (e) {
-      if (useChat.getState().navVersion === navigation) useChat.setState({ error: String(e) });
+      if (useChat.getState().navVersion === navigation)
+        useChat.setState({ error: String(e) });
     } finally {
       setLoadingOlder(false);
     }
@@ -274,9 +316,12 @@ export default function App() {
 
   return (
     <div
-      className={`app-shell ${desktop ? "native-shell" : ""} ${collapsed ? "sidebar-collapsed" : ""} ${appearance.activeAppearance ? "has-plugin-appearance" : ""}`}
+      className={`v2-app-shell app-shell ${desktop ? "native-shell" : ""} ${collapsed ? "sidebar-collapsed" : ""} ${appearance.activeAppearance ? "has-plugin-appearance" : ""}`}
       style={pluginStyle}
     >
+      {!appearance.activeAppearance && (
+        <div className="v2-ambient-glow" aria-hidden="true" />
+      )}
       <PluginBackground
         pluginAppearance={appearance.pluginAppearance}
         activeAppearance={appearance.activeAppearance}
@@ -284,157 +329,261 @@ export default function App() {
         failureMessage={appearance.failureMessage}
         onSurfaceError={appearance.reportError}
       />
-      <WindowControls />
-      {!collapsed && (
-        <button className="sidebar-backdrop" aria-label="关闭侧栏" onClick={closeSidebar} />
-      )}
-      <Sidebar
+
+      {/* Full-Width Single-Line 48px Topbar */}
+      <Topbar
         collapsed={collapsed}
-        closeButtonRef={sidebarCloseButton}
-        conversations={conversations}
-        currentConversationId={s.current}
-        activeConversationIds={activeConversationIds}
-        pendingPermissionConversationIds={pendingPermissionConversationIds}
-        hasActiveAgentModel={models.agentModels.some((model) => model.active)}
-        actualTheme={actualTheme}
-        onNewChat={() => void s.newChat()}
-        onClose={closeSidebar}
-        onOpenSearch={() => {
-          setSearchOpen(true);
-          setCollapsed(window.matchMedia("(max-width: 900px)").matches);
-        }}
+        openButtonRef={sidebarOpenButton}
+        bots={s.bots}
+        currentBot={currentBot}
+        currentBotId={s.currentBotId}
+        deletingBots={s.deletingBots}
+        workspace={s.workspace}
+        hasConversation={!!s.current}
+        onToggleSidebar={() => setCollapsed((v) => !v)}
+        onSelectBot={(id) => void s.enterBot(id)}
+        onEditBot={(id) => setBotEditor(id)}
+        onCreateBot={() => setBotEditor("new")}
+        onOpenWorkspace={() => setWorkspaceOpen(true)}
+        onOpenPalette={() => setPaletteOpen(true)}
         onOpenMemory={openMemory}
-        onOpenConversation={(id) => void s.open(id)}
-        onRequestDelete={(id, trigger) => {
-          deleteTrigger.current = trigger;
-          setDeleteId(id);
-        }}
-        onOpenSettings={() => { setSettingsView("appearance"); setSettings(true); }}
-        onToggleTheme={() => s.setTheme(actualTheme === "dark" ? "light" : "dark")}
+        rightSlot={
+          <button
+            type="button"
+            className={`v2-topbar-wb-btn ${workbenchOpen ? "is-active" : ""}`}
+            aria-label={t(locale, "topbar.workbenchTitle")}
+            aria-pressed={workbenchOpen}
+            title={t(locale, "topbar.workbenchTitle")}
+            onClick={() => useWorkbench.getState().toggle()}
+          >
+            {workbenchOpen ? (
+              <PanelRightClose size={15} />
+            ) : (
+              <PanelRightOpen size={15} />
+            )}
+            <span>{t(locale, "topbar.workbench")}</span>
+            {artifacts.length > 0 && (
+              <em className="v2-topbar-badge tabular-nums">{artifacts.length}</em>
+            )}
+          </button>
+        }
       />
-      <main className={`main-panel ${messages.length ? "has-messages" : "is-empty"}`} inert={sidebarOverlay}>
-        <Topbar
+
+      {/* 3-Column Editorial Workbench Shell */}
+      <div className="v2-workbench-shell" ref={workspaceBodyRef}>
+        {!collapsed && (
+          <button
+            type="button"
+            className="sidebar-backdrop v2-sidebar-backdrop"
+            aria-label="关闭侧栏"
+            onClick={closeSidebar}
+          />
+        )}
+
+        <Sidebar
           collapsed={collapsed}
-          openButtonRef={sidebarOpenButton}
+          closeButtonRef={sidebarCloseButton}
           bots={s.bots}
-          currentBot={currentBot}
           currentBotId={s.currentBotId}
           deletingBots={s.deletingBots}
-          conversationTitle={conversations.find((c) => c.id === s.current)?.title}
-          onExpandSidebar={() => setCollapsed(false)}
+          conversations={conversations}
+          allConversations={s.conversations}
+          currentConversationId={s.current}
+          activeConversationIds={activeConversationIds}
+          pendingPermissionConversationIds={pendingPermissionConversationIds}
+          hasActiveAgentModel={models.agentModels.some((model) => model.active)}
+          actualTheme={actualTheme}
           onSelectBot={(id) => void s.enterBot(id)}
           onEditBot={(id) => setBotEditor(id)}
           onCreateBot={() => setBotEditor("new")}
+          onNewChat={() => {
+            void s.newChat();
+            input.current?.focus();
+          }}
+          onOpenSearch={() => {
+            setSearchOpen(true);
+            setCollapsed(window.matchMedia("(max-width: 900px)").matches);
+          }}
           onOpenMemory={openMemory}
-          rightSlot={
-            <button
-              type="button"
-              className={`topbar-memory topbar-workbench ${workbenchOpen ? "active" : ""}`}
-              aria-label="工作台"
-              aria-pressed={workbenchOpen}
-              onClick={() => useWorkbench.getState().toggle()}
-            >
-              {workbenchOpen ? (
-                <PanelRightClose size={16} />
-              ) : (
-                <PanelRightOpen size={16} />
-              )}
-              <span>工作台</span>
-              {artifacts.length > 0 && (
-                <em className="topbar-badge">{artifacts.length}</em>
-              )}
-            </button>
+          onOpenConversation={(c) => void openConversation(c)}
+          onRequestDelete={(id, trigger) => {
+            deleteTrigger.current = trigger;
+            setDeleteId(id);
+          }}
+          onOpenSettings={(view = "appearance") => {
+            setSettingsView(view);
+            setSettings(true);
+          }}
+          onToggleTheme={(origin) =>
+            transitionTheme(
+              actualTheme === "dark" ? "light" : "dark",
+              (next) => s.setTheme(next),
+              origin,
+            )
           }
         />
-        {!desktop && (
-          <div className="preview-banner">
-            浏览器仅用于界面预览。请打开 Windows 应用，通过本机 Claude Code 开始聊天。
-          </div>
-        )}
-        {s.error && (
-          <div className="global-error" role="alert">
-            <AlertCircle size={17} />
-            <span>{s.error}</span>
-            <button className="icon-button" aria-label="关闭提示" onClick={() => useChat.setState({ error: null })}>
-              <X size={16} />
-            </button>
-          </div>
-        )}
-        <div
-          className={`workspace-body ${workbenchOpen ? "workbench-open" : ""}`}
-          ref={workspaceBodyRef}
+
+        <main
+          className={`v2-center-stage main-panel ${messages.length ? "has-messages" : "is-empty"}`}
+          inert={sidebarOverlay}
         >
-          <div className="chat-stage">
-            <MessageList
-              scrollerRef={scroller}
-              messages={messages}
-              currentBot={currentBot}
-              currentBotId={s.currentBotId}
-              older={older}
-              loadingOlder={loadingOlder}
-              copiedId={copied}
-              addAttachmentsEnabled={addAttachmentsEnabled}
-              modeSwitchBusy={modeSwitchBusy}
-              retryableTurn={retryableTurn}
-              mediaJobs={media.jobs}
-              onRefreshMedia={media.refresh}
-              onScroll={() => {
-                const el = scroller.current;
-                if (el) setAtBottom(el.scrollHeight - el.scrollTop - el.clientHeight < 70);
-              }}
-              onLoadOlder={() => void loadOlder()}
-              onPreviewAttachment={(selection) => setPreview({ ...selection, scope })}
-              onOpenAttachment={(location) => void openAttachment(location)}
-              onReferenceAttachment={(conversationId, attachment) => {
-                s.referenceAttachment(conversationId, attachment);
-                input.current?.focus();
-              }}
-              onCopy={(m) => void copyMessage(m)}
-              onRetryTurn={(userId) => void s.retryAttachmentTurn(userId)}
-            />
-            <Composer
-              inputRef={input}
-              hasMessages={messages.length > 0}
-              atBottom={atBottom}
-              onScrollBottom={() => {
-                setAtBottom(true);
-                scroller.current?.scrollTo({ top: scroller.current.scrollHeight, behavior: "smooth" });
-              }}
-              currentBot={currentBot}
-              draft={draft}
-              attachmentDraftId={attachmentDraft?.id}
-              attachments={attachments}
-              attachmentLocked={attachmentLocked}
-              addAttachmentsEnabled={addAttachmentsEnabled}
-              dragActive={dragActive}
-              canSend={canSend}
-              modeSwitchBusy={modeSwitchBusy}
-              agentModels={models.agentModels}
-              magpieStatus={models.magpieStatus}
-              magpieLoading={models.magpieLoading}
-              onRefreshMagpie={models.refreshMagpie}
-              onActivateAgentModel={models.activateAgentModel}
-              onSelectMagpieModel={models.selectMagpieModel}
-              onOpenSettings={(view) => { setSettingsView(view); setSettings(true); }}
-              onOpenPersona={() => setBotEditor(s.currentBotId)}
-              onOpenWorkspace={() => setWorkspaceOpen(true)}
-              onPreviewAttachment={(selection) => setPreview({ ...selection, scope })}
-              onSubmit={() => { if (canSend) void s.send(); }}
-            />
-          </div>
-          <WorkbenchPanel
-            conversationId={s.current}
-            botId={s.currentBotId}
+          {!desktop && (
+            <div className="v2-banner-preview">
+              浏览器仅用于界面预览。请打开 Windows 应用，通过本机 Claude Code 开始工作。
+            </div>
+          )}
+          {s.error && (
+            <div className="v2-global-error" role="alert">
+              <AlertCircle size={15} />
+              <span>{s.error}</span>
+              <button
+                type="button"
+                className="v2-icon-btn"
+                aria-label="关闭提示"
+                onClick={() => useChat.setState({ error: null })}
+              >
+                <X size={14} />
+              </button>
+            </div>
+          )}
+
+          <MessageList
+            scrollerRef={scroller}
             messages={messages}
-            artifacts={artifacts}
-            containerRef={workspaceBodyRef}
+            currentBot={currentBot}
+            currentBotId={s.currentBotId}
+            isRunning={!!currentActive}
+            older={older}
+            loadingOlder={loadingOlder}
+            copiedId={copied}
+            addAttachmentsEnabled={addAttachmentsEnabled}
+            modeSwitchBusy={modeSwitchBusy}
+            retryableTurn={retryableTurn}
+            mediaJobs={media.jobs}
+            onRefreshMedia={media.refresh}
+            onScroll={() => {
+              const el = scroller.current;
+              if (el)
+                setAtBottom(
+                  el.scrollHeight - el.scrollTop - el.clientHeight < 70,
+                );
+            }}
+            onLoadOlder={() => void loadOlder()}
+            onPickSuggestion={(prompt) => {
+              s.setDraft(prompt);
+              input.current?.focus();
+            }}
+            onPreviewAttachment={(selection) =>
+              setPreview({ ...selection, scope })
+            }
+            onOpenAttachment={(location) => void openAttachment(location)}
+            onReferenceAttachment={(conversationId, attachment) => {
+              s.referenceAttachment(conversationId, attachment);
+              input.current?.focus();
+            }}
+            onCopy={(m) => void copyMessage(m)}
+            onRetryTurn={(userId) => void s.retryAttachmentTurn(userId)}
           />
-        </div>
-      </main>
-      {previewOpen && preview && <AttachmentPreviewDialog selection={preview} onClose={() => setPreview(null)} />}
-      <ConversationSearch open={searchOpen} onClose={() => setSearchOpen(false)} />
-      <Settings open={settings} initialView={settingsView} onClose={() => setSettings(false)} />
-      <BotEditor open={botEditor !== null} bot={s.bots.find((b) => b.id === botEditor)} onClose={() => setBotEditor(null)} />
+
+          <Composer
+            inputRef={input}
+            hasMessages={messages.length > 0}
+            atBottom={atBottom}
+            onScrollBottom={() => {
+              setAtBottom(true);
+              scroller.current?.scrollTo({
+                top: scroller.current.scrollHeight,
+                behavior: "smooth",
+              });
+            }}
+            currentBot={currentBot}
+            draft={draft}
+            attachmentDraftId={attachmentDraft?.id}
+            attachments={attachments}
+            attachmentLocked={attachmentLocked}
+            addAttachmentsEnabled={addAttachmentsEnabled}
+            dragActive={dragActive}
+            canSend={canSend}
+            modeSwitchBusy={modeSwitchBusy}
+            agentModels={models.agentModels}
+            magpieStatus={models.magpieStatus}
+            magpieLoading={models.magpieLoading}
+            onRefreshMagpie={models.refreshMagpie}
+            onActivateAgentModel={models.activateAgentModel}
+            onSelectMagpieModel={models.selectMagpieModel}
+            onOpenSettings={(view) => {
+              setSettingsView(view);
+              setSettings(true);
+            }}
+            onOpenPersona={() => setBotEditor(s.currentBotId)}
+            onOpenWorkspace={() => setWorkspaceOpen(true)}
+            onPreviewAttachment={(selection) =>
+              setPreview({ ...selection, scope })
+            }
+            onSubmit={() => {
+              if (canSend) void s.send();
+            }}
+          />
+        </main>
+
+        <WorkbenchPanel
+          conversationId={s.current}
+          botId={s.currentBotId}
+          isRunning={!!currentActive}
+          messages={messages}
+          artifacts={artifacts}
+          containerRef={workspaceBodyRef}
+        />
+      </div>
+
+      {previewOpen && preview && (
+        <AttachmentPreviewDialog
+          selection={preview}
+          onClose={() => setPreview(null)}
+        />
+      )}
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        bots={s.bots}
+        conversations={s.conversations}
+        currentBotId={s.currentBotId}
+        actualTheme={actualTheme}
+        onNewChat={() => {
+          void s.newChat();
+          input.current?.focus();
+        }}
+        onSelectBot={(id) => void s.enterBot(id)}
+        onOpenConversation={(c) => void openConversation(c)}
+        onOpenFullSearch={() => setSearchOpen(true)}
+        onOpenWorkspace={() => setWorkspaceOpen(true)}
+        onOpenMemory={openMemory}
+        onOpenSettings={() => {
+          setSettingsView("agent");
+          setSettings(true);
+        }}
+        onToggleTheme={() =>
+          transitionTheme(
+            actualTheme === "dark" ? "light" : "dark",
+            (next) => s.setTheme(next),
+          )
+        }
+        onToggleWorkbench={() => useWorkbench.getState().toggle()}
+      />
+      <ConversationSearch
+        open={searchOpen}
+        onClose={() => setSearchOpen(false)}
+      />
+      <Settings
+        open={settings}
+        initialView={settingsView}
+        onClose={() => setSettings(false)}
+      />
+      <BotEditor
+        open={botEditor !== null}
+        bot={s.bots.find((b) => b.id === botEditor)}
+        onClose={() => setBotEditor(null)}
+      />
       <WorkspaceDialog open={workspaceOpen} onOpenChange={setWorkspaceOpen} />
       <DeleteConversationDialog
         deleteId={deleteId}

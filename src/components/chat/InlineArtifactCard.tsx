@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import {
+  ArrowUpRight,
   ExternalLink,
   FileCode2,
   FileSpreadsheet,
@@ -10,6 +11,7 @@ import {
   Maximize2,
   PanelRightOpen,
   Video,
+  X,
 } from "lucide-react";
 import { bridge, desktop } from "../../bridge";
 import { useWorkbench } from "../../state/workbench";
@@ -106,23 +108,23 @@ export default function InlineArtifactCard({
         ? `data:${preview.mime};base64,${preview.base64}`
         : null;
     return (
-      <div className="inline-artifact inline-artifact-image">
+      <div className="v2-artifact-media">
         {src ? (
-          <div className="inline-image-frame">
+          <div className="v2-artifact-img-card">
             <img
               src={src}
               alt={title}
-              className="inline-image-thumb"
+              className="v2-artifact-img"
               onClick={() => setZoomed(true)}
             />
-            <div className="inline-image-bar">
-              <span className="inline-artifact-title" title={title}>
+            <div className="v2-artifact-img-bar">
+              <span className="v2-artifact-img-title" title={title}>
                 {title}
               </span>
-              <div className="inline-artifact-actions">
+              <div className="v2-artifact-actions">
                 <button
                   type="button"
-                  className="icon-button"
+                  className="v2-icon-btn"
                   title="放大查看"
                   onClick={() => setZoomed(true)}
                 >
@@ -130,15 +132,15 @@ export default function InlineArtifactCard({
                 </button>
                 <button
                   type="button"
-                  className="icon-button"
-                  title="在工作台查看"
+                  className="v2-icon-btn"
+                  title="在画布查看"
                   onClick={() => openArtifact(syntheticArtifact)}
                 >
                   <PanelRightOpen size={13} />
                 </button>
                 <button
                   type="button"
-                  className="icon-button"
+                  className="v2-icon-btn"
                   title="在文件夹中显示"
                   onClick={() => void bridge.revealArtifactInFolder(artifactId)}
                 >
@@ -148,7 +150,7 @@ export default function InlineArtifactCard({
             </div>
           </div>
         ) : error ? (
-          <div className="inline-artifact-fallback">
+          <div className="v2-artifact-fallback">
             <ImageIcon size={15} />
             <span>{title}（预览加载失败：{error}）</span>
             <button
@@ -160,20 +162,34 @@ export default function InlineArtifactCard({
             </button>
           </div>
         ) : (
-          <div className="inline-artifact-loading">正在加载图片：{title}…</div>
+          <div className="v2-artifact-loading">正在加载图片：{title}…</div>
         )}
         {zoomed && src && (
           <div
-            className="image-lightbox"
+            className="v2-lightbox"
             role="dialog"
             aria-label={title}
             onClick={() => setZoomed(false)}
           >
-            <img
-              src={src}
-              alt={title}
+            <div
+              className="v2-lightbox-card"
               onClick={(e) => e.stopPropagation()}
-            />
+            >
+              <div className="v2-lightbox-head">
+                <span>{title}</span>
+                <button
+                  type="button"
+                  className="v2-icon-btn"
+                  aria-label="关闭预览"
+                  onClick={() => setZoomed(false)}
+                >
+                  <X size={15} />
+                </button>
+              </div>
+              <div className="v2-lightbox-body">
+                <img src={src} alt={title} />
+              </div>
+            </div>
           </div>
         )}
       </div>
@@ -182,31 +198,33 @@ export default function InlineArtifactCard({
 
   if (kind === "video" && preview?.kind === "video") {
     return (
-      <div className="inline-artifact inline-artifact-video">
-        <video
-          controls
-          className="inline-video-player"
-          src={`data:${preview.mime};base64,${preview.base64}`}
-        />
-        <div className="inline-image-bar">
-          <span className="inline-artifact-title">{title}</span>
-          <div className="inline-artifact-actions">
-            <button
-              type="button"
-              className="icon-button"
-              title="在工作台查看"
-              onClick={() => openArtifact(syntheticArtifact)}
-            >
-              <PanelRightOpen size={13} />
-            </button>
-            <button
-              type="button"
-              className="icon-button"
-              title="系统打开"
-              onClick={() => void bridge.openArtifact(artifactId)}
-            >
-              <ExternalLink size={13} />
-            </button>
+      <div className="v2-artifact-media">
+        <div className="v2-artifact-img-card">
+          <video
+            controls
+            className="v2-artifact-video"
+            src={`data:${preview.mime};base64,${preview.base64}`}
+          />
+          <div className="v2-artifact-img-bar">
+            <span className="v2-artifact-img-title">{title}</span>
+            <div className="v2-artifact-actions">
+              <button
+                type="button"
+                className="v2-icon-btn"
+                title="在画布查看"
+                onClick={() => openArtifact(syntheticArtifact)}
+              >
+                <PanelRightOpen size={13} />
+              </button>
+              <button
+                type="button"
+                className="v2-icon-btn"
+                title="系统打开"
+                onClick={() => void bridge.openArtifact(artifactId)}
+              >
+                <ExternalLink size={13} />
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -214,39 +232,40 @@ export default function InlineArtifactCard({
   }
 
   return (
-    <div className="inline-artifact inline-artifact-card">
+    <div className="v2-artifact-card">
       <button
         type="button"
-        className="inline-artifact-main"
+        className="v2-artifact-main"
         onClick={() => openArtifact(syntheticArtifact)}
       >
-        <span className="inline-artifact-icon">
+        <span className="v2-artifact-icon">
           <ArtifactIcon kind={kind} />
         </span>
-        <span className="inline-artifact-info">
+        <span className="v2-artifact-info">
           <strong>{title}</strong>
           <small>
             {kind.toUpperCase()}
             {byteSize ? ` · ${formatSize(byteSize)}` : ""} · 点击在工作台预览
           </small>
         </span>
+        <ArrowUpRight size={14} className="v2-artifact-arrow" />
       </button>
-      <div className="inline-artifact-actions">
+      <div className="v2-artifact-actions">
         <button
           type="button"
-          className="icon-button"
+          className="v2-icon-btn"
           title="在文件夹中显示"
           onClick={() => void bridge.revealArtifactInFolder(artifactId)}
         >
-          <FolderOpen size={14} />
+          <FolderOpen size={13.5} />
         </button>
         <button
           type="button"
-          className="icon-button"
+          className="v2-icon-btn"
           title="系统软件打开"
           onClick={() => void bridge.openArtifact(artifactId)}
         >
-          <ExternalLink size={14} />
+          <ExternalLink size={13.5} />
         </button>
       </div>
     </div>

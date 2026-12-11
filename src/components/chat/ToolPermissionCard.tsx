@@ -1,5 +1,4 @@
 import { lazy, Suspense, useEffect, useState } from "react";
-import { AlertCircle } from "lucide-react";
 import { useChat } from "../../state/chat";
 
 const MarkdownMessage = lazy(() => import("../MarkdownMessage"));
@@ -12,23 +11,26 @@ export default function ToolPermissionCard() {
   const [answers, setAnswers] = useState<Record<string, string | string[]>>({});
   const [freeText, setFreeText] = useState<Record<string, string>>({});
   const [rememberForSession, setRememberForSession] = useState(false);
+
   useEffect(() => {
     setAnswers({});
     setFreeText({});
     setRememberForSession(false);
   }, [pending?.permission.id]);
+
   if (
     !pending ||
     s.current !== pending.conversationId ||
     s.currentBotId !== pending.botId
   )
     return null;
+
   const action = pending.permission.action;
   const title =
     action.kind === "media_task"
-      ? "媒体请求"
+      ? "媒体生成请求"
       : action.kind === "native_tool"
-        ? `原生工具：${action.tool_name}`
+        ? `工具调用 · ${action.tool_name}`
         : action.kind === "delegate_codex"
           ? "委托 Codex 研究"
           : action.kind === "create_reminder"
@@ -36,8 +38,9 @@ export default function ToolPermissionCard() {
             : action.kind === "cancel_reminder"
               ? "取消提醒"
               : action.kind === "ask"
-                ? "回答 Agent 的问题"
-                : "计划审批";
+                ? "等待你的补充回答"
+                : "执行计划确认";
+
   const questions =
     action.kind === "ask"
       ? action.questions.map((question) => ({
@@ -53,6 +56,7 @@ export default function ToolPermissionCard() {
         }))
       : [];
   const askReady = action.kind === "ask" && questions.every((q) => q.resolved);
+
   const select = (question: string, label: string, multi: boolean) => {
     setFreeText((text) => ({ ...text, [question]: "" }));
     setAnswers((current) => {
@@ -68,6 +72,7 @@ export default function ToolPermissionCard() {
       };
     });
   };
+
   const submitAsk = () => {
     const result: Record<string, string | string[]> = {};
     for (const question of action.kind === "ask" ? action.questions : []) {
@@ -83,215 +88,219 @@ export default function ToolPermissionCard() {
     }
     void s.resolvePermission(true, result);
   };
+
   return (
     <div
-      className="tool-permission-card"
+      className="v2-approval-card tool-permission-card"
       aria-label={`${title}授权，需要你的决定`}
     >
-      <div className="tool-permission-head">
-        <AlertCircle size={15} />
-        <span>{title}需要授权</span>
+      <div className="v2-approval-head">
+        <span className="v2-approval-dot" aria-hidden="true" />
+        <span className="mono-label v2-approval-tag">APPROVAL</span>
+        <strong className="v2-approval-title">{title}</strong>
       </div>
-      {action.kind === "delegate_codex" ? (
-        <>
-          <p className="tool-permission-path">任务：{action.task}</p>
-          <p className="tool-permission-path">目录：{action.project_path}</p>
-          <p>
-            交给本机 Codex
-            只读研究，不修改项目文件；应用退出后停止，不会自动继续。
-          </p>
-        </>
-      ) : action.kind === "media_task" ? (
-        <>
-          <p className="tool-permission-path">
-            {action.plan.operationId} · {action.plan.modelId}
-          </p>
-          <p className="tool-permission-path">
-            接收方：{action.plan.recipient}
-          </p>
-          <p className="tool-permission-path">
-            附件：
-            {action.plan.approvedAssets.map((asset) => asset.name).join("、") ||
-              "无"}
-          </p>
-          <p className="tool-permission-path">{action.plan.prompt}</p>
-          <p>供应商可能对本次请求计费。</p>
-        </>
-      ) : action.kind === "create_reminder" ? (
-        <>
-          <p className="tool-permission-path">内容：{action.message}</p>
-          <p className="tool-permission-path">时间：{action.at}</p>
-          <p>
-            只注册单次本机桌面弹窗/声音提醒；关闭 Hino
-            仍可触发，但需电脑开机且当前 Windows
-            用户已登录。关机/睡眠不能保证准时，系统可能延迟补触发。
-          </p>
-          <p>授权后才会创建，不代表注册成功。</p>
-        </>
-      ) : action.kind === "cancel_reminder" ? (
-        <p className="tool-permission-path">提醒 ID：{action.id}</p>
-      ) : action.kind === "plan" ? (
-        action.plan ? (
-          <div className="tool-permission-plan">
-            <Suspense
-              fallback={
-                <pre className="tool-permission-json">{action.plan}</pre>
-              }
-            >
-              <MarkdownMessage text={action.plan} streaming={false} />
-            </Suspense>
-          </div>
-        ) : (
-          <p>
-            未能从当前会话取得计划正文，不能批准。请拒绝并让 Agent
-            重新提交计划。
-          </p>
-        )
-      ) : action.kind === "ask" ? (
-        <div className="tool-permission-questions">
-          {action.questions.map((question) => (
-            <div key={question.question} className="tool-permission-question">
-              {question.header ? (
-                <p className="tool-permission-path">{question.header}</p>
-              ) : null}
-              <p>{question.question}</p>
-              {question.options.map((option) => (
-                <label key={option.label} className="tool-permission-option">
-                  <input
-                    type={question.multiSelect ? "checkbox" : "radio"}
-                    name={question.question}
-                    checked={
-                      question.multiSelect
-                        ? Array.isArray(answers[question.question]) &&
-                          (answers[question.question] as string[]).includes(
-                            option.label,
-                          )
-                        : answers[question.question] === option.label
-                    }
-                    disabled={s.permissionBusy}
-                    onChange={() =>
-                      select(
-                        question.question,
-                        option.label,
-                        !!question.multiSelect,
-                      )
-                    }
-                  />
-                  <span>
-                    {option.label}
-                    {option.description ? ` — ${option.description}` : ""}
-                  </span>
-                </label>
-              ))}
-              <input
-                className="tool-permission-free-text"
-                type="text"
-                placeholder="或输入自定义回答"
-                value={freeText[question.question] ?? ""}
-                disabled={s.permissionBusy}
-                onChange={(event) => {
-                  const value = event.target.value;
-                  setAnswers((current) => {
-                    const next = { ...current };
-                    if (question.multiSelect) {
-                      next[question.question] = Array.isArray(
-                        next[question.question],
-                      )
-                        ? (next[question.question] as string[])
-                        : [];
-                    } else {
-                      delete next[question.question];
-                    }
-                    return next;
-                  });
-                  setFreeText((text) => ({
-                    ...text,
-                    [question.question]: value,
-                  }));
-                }}
-              />
-            </div>
-          ))}
-        </div>
-      ) : (
-        (() => {
-          const inputObj =
-            action.input && typeof action.input === "object"
-              ? (action.input as Record<string, unknown>)
-              : null;
-          const filePath =
-            typeof inputObj?.file_path === "string"
-              ? inputObj.file_path
-              : typeof inputObj?.path === "string"
-                ? inputObj.path
-                : null;
-          const oldStr =
-            typeof inputObj?.old_string === "string"
-              ? inputObj.old_string
-              : null;
-          const newStr =
-            typeof inputObj?.new_string === "string"
-              ? inputObj.new_string
-              : typeof inputObj?.content === "string"
-                ? inputObj.content
-                : null;
-          const isEditDiff =
-            (action.tool_name === "Edit" || action.tool_name === "Write") &&
-            (oldStr !== null || newStr !== null);
-          return isEditDiff ? (
-            <div className="tool-permission-diff">
-              {filePath && (
-                <p className="tool-permission-path">文件：{filePath}</p>
-              )}
-              {oldStr !== null && (
-                <pre className="diff-block diff-del">
-                  {oldStr
-                    .split("\n")
-                    .slice(0, 40)
-                    .map((line) => `- ${line}`)
-                    .join("\n")}
-                </pre>
-              )}
-              {newStr !== null && (
-                <pre className="diff-block diff-add">
-                  {newStr
-                    .split("\n")
-                    .slice(0, 60)
-                    .map((line) => `+ ${line}`)
-                    .join("\n")}
-                </pre>
-              )}
-              <p>请核对文件路径和修改内容，再决定是否允许本次写入。</p>
+
+      <div className="v2-approval-body">
+        {action.kind === "delegate_codex" ? (
+          <>
+            <p className="v2-approval-path">任务：{action.task}</p>
+            <p className="v2-approval-path">目录：{action.project_path}</p>
+            <p className="v2-approval-note">
+              交给本机 Codex 只读研究，不修改项目文件；应用退出后停止，不会自动继续。
+            </p>
+          </>
+        ) : action.kind === "media_task" ? (
+          <>
+            <p className="v2-approval-path">
+              {action.plan.operationId} · {action.plan.modelId}
+            </p>
+            <p className="v2-approval-path">接收方：{action.plan.recipient}</p>
+            <p className="v2-approval-path">
+              附件：
+              {action.plan.approvedAssets.map((asset) => asset.name).join("、") ||
+                "无"}
+            </p>
+            <p className="v2-approval-path">{action.plan.prompt}</p>
+            <p className="v2-approval-note">供应商可能对本次媒体请求计费。</p>
+          </>
+        ) : action.kind === "create_reminder" ? (
+          <>
+            <p className="v2-approval-path">内容：{action.message}</p>
+            <p className="v2-approval-path">时间：{action.at}</p>
+            <p className="v2-approval-note">
+              注册单次本机桌面提醒；关闭 Hino 仍可触发，需电脑开机且当前 Windows 用户已登录。
+            </p>
+          </>
+        ) : action.kind === "cancel_reminder" ? (
+          <p className="v2-approval-path">提醒 ID：{action.id}</p>
+        ) : action.kind === "plan" ? (
+          action.plan ? (
+            <div className="v2-approval-plan">
+              <Suspense
+                fallback={
+                  <pre className="v2-approval-code">{action.plan}</pre>
+                }
+              >
+                <MarkdownMessage text={action.plan} streaming={false} />
+              </Suspense>
             </div>
           ) : (
-            <>
-              <pre className="tool-permission-json">
-                {JSON.stringify(action.input, null, 2)}
-              </pre>
-              <p>请核对命令、路径和修改内容，再决定是否允许本次操作。</p>
-            </>
-          );
-        })()
-      )}
-      {((action.kind === "native_tool" &&
-        !["Bash", "PowerShell", "powershell", "bash"].includes(
-          action.tool_name,
-        )) ||
-        action.kind === "create_reminder") && (
-        <label className="tool-permission-remember">
-          <input
-            type="checkbox"
-            checked={rememberForSession}
-            disabled={s.permissionBusy}
-            onChange={(e) => setRememberForSession(e.target.checked)}
-          />
-          <span>本会话自动允许此类工具，不再重复询问</span>
-        </label>
-      )}
-      <div className="tool-permission-actions">
+            <p className="v2-approval-note">
+              未能从当前会话取得计划正文，不能批准。请拒绝并让 Agent 重新提交计划。
+            </p>
+          )
+        ) : action.kind === "ask" ? (
+          <div className="v2-approval-questions">
+            {action.questions.map((question) => (
+              <div key={question.question} className="v2-approval-question">
+                {question.header && (
+                  <p className="v2-approval-path">{question.header}</p>
+                )}
+                <p className="v2-approval-qtext">{question.question}</p>
+                {question.options.map((option) => (
+                  <label key={option.label} className="v2-approval-option">
+                    <input
+                      type={question.multiSelect ? "checkbox" : "radio"}
+                      name={question.question}
+                      checked={
+                        question.multiSelect
+                          ? Array.isArray(answers[question.question]) &&
+                            (answers[question.question] as string[]).includes(
+                              option.label,
+                            )
+                          : answers[question.question] === option.label
+                      }
+                      disabled={s.permissionBusy}
+                      onChange={() =>
+                        select(
+                          question.question,
+                          option.label,
+                          !!question.multiSelect,
+                        )
+                      }
+                    />
+                    <span>
+                      {option.label}
+                      {option.description ? ` — ${option.description}` : ""}
+                    </span>
+                  </label>
+                ))}
+                <input
+                  className="v2-approval-input"
+                  type="text"
+                  placeholder="或输入自定义回答…"
+                  value={freeText[question.question] ?? ""}
+                  disabled={s.permissionBusy}
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    setAnswers((current) => {
+                      const next = { ...current };
+                      if (question.multiSelect) {
+                        next[question.question] = Array.isArray(
+                          next[question.question],
+                        )
+                          ? (next[question.question] as string[])
+                          : [];
+                      } else {
+                        delete next[question.question];
+                      }
+                      return next;
+                    });
+                    setFreeText((text) => ({
+                      ...text,
+                      [question.question]: value,
+                    }));
+                  }}
+                />
+              </div>
+            ))}
+          </div>
+        ) : (
+          (() => {
+            const inputObj =
+              action.input && typeof action.input === "object"
+                ? (action.input as Record<string, unknown>)
+                : null;
+            const filePath =
+              typeof inputObj?.file_path === "string"
+                ? inputObj.file_path
+                : typeof inputObj?.path === "string"
+                  ? inputObj.path
+                  : null;
+            const oldStr =
+              typeof inputObj?.old_string === "string"
+                ? inputObj.old_string
+                : null;
+            const newStr =
+              typeof inputObj?.new_string === "string"
+                ? inputObj.new_string
+                : typeof inputObj?.content === "string"
+                  ? inputObj.content
+                  : null;
+            const isEditDiff =
+              (action.tool_name === "Edit" || action.tool_name === "Write") &&
+              (oldStr !== null || newStr !== null);
+            return isEditDiff ? (
+              <div className="v2-approval-diff">
+                {filePath && (
+                  <p className="v2-approval-path">文件：{filePath}</p>
+                )}
+                {oldStr !== null && (
+                  <pre className="v2-diff-block v2-diff-del">
+                    {oldStr
+                      .split("\n")
+                      .slice(0, 40)
+                      .map((line) => `- ${line}`)
+                      .join("\n")}
+                  </pre>
+                )}
+                {newStr !== null && (
+                  <pre className="v2-diff-block v2-diff-add">
+                    {newStr
+                      .split("\n")
+                      .slice(0, 60)
+                      .map((line) => `+ ${line}`)
+                      .join("\n")}
+                  </pre>
+                )}
+                <p className="v2-approval-note">
+                  请核对文件路径和修改内容，再决定是否允许本次写入。
+                </p>
+              </div>
+            ) : (
+              <>
+                <pre className="v2-approval-code">
+                  {JSON.stringify(action.input, null, 2)}
+                </pre>
+                <p className="v2-approval-note">
+                  请核对命令、路径和参数，再决定是否允许本次操作。
+                </p>
+              </>
+            );
+          })()
+        )}
+
+        {((action.kind === "native_tool" &&
+          !["Bash", "PowerShell", "powershell", "bash"].includes(
+            action.tool_name,
+          )) ||
+          action.kind === "create_reminder") && (
+          <label className="v2-approval-remember">
+            <input
+              type="checkbox"
+              checked={rememberForSession}
+              disabled={s.permissionBusy}
+              onChange={(e) => setRememberForSession(e.target.checked)}
+            />
+            <span>本会话自动允许此类工具，不再重复询问</span>
+          </label>
+        )}
+      </div>
+
+      <div className="v2-approval-actions">
         <button
           type="button"
-          className="secondary-button"
+          className="v2-btn-ghost"
           disabled={s.permissionBusy}
           onClick={() => void s.resolvePermission(false)}
         >
@@ -300,7 +309,7 @@ export default function ToolPermissionCard() {
         {action.kind === "ask" ? (
           <button
             type="button"
-            className="primary-button"
+            className="v2-btn-ink"
             disabled={s.permissionBusy || !askReady}
             onClick={submitAsk}
           >
@@ -309,7 +318,7 @@ export default function ToolPermissionCard() {
         ) : (
           <button
             type="button"
-            className="primary-button"
+            className="v2-btn-ink"
             disabled={
               s.permissionBusy || (action.kind === "plan" && !action.plan)
             }

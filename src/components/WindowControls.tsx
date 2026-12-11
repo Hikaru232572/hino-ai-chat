@@ -7,7 +7,7 @@ import { useChat } from "../state/chat";
 const reportWindowError = (error: unknown) =>
   useChat.setState({ error: `窗口操作失败：${String(error)}` });
 
-export default function WindowControls() {
+export default function WindowControls({ inline = false }: { inline?: boolean }) {
   const [maximized, setMaximized] = useState(false);
   useEffect(() => {
     if (!desktop) return;
@@ -39,37 +39,41 @@ export default function WindowControls() {
   if (!desktop) return null;
   const appWindow = getCurrentWindow();
   return (
-    <div className="window-controls" role="group" aria-label="窗口控制">
+    <div
+      className={inline ? "v2-win-controls" : "window-controls"}
+      role="group"
+      aria-label="窗口控制"
+    >
       <button
         type="button"
-        className="window-control"
+        className={inline ? "v2-win-btn" : "window-control"}
         aria-label="最小化窗口"
         title="最小化"
         onClick={() => void appWindow.minimize().catch(reportWindowError)}
       >
-        <Minus size={15} aria-hidden="true" />
+        <Minus size={14} aria-hidden="true" />
       </button>
       <button
         type="button"
-        className="window-control"
+        className={inline ? "v2-win-btn" : "window-control"}
         aria-label={maximized ? "还原窗口" : "最大化窗口"}
         title={maximized ? "还原" : "最大化"}
         onClick={() => void appWindow.toggleMaximize().catch(reportWindowError)}
       >
         {maximized ? (
-          <Copy size={13} aria-hidden="true" />
+          <Copy size={12} aria-hidden="true" />
         ) : (
-          <Square size={13} aria-hidden="true" />
+          <Square size={12} aria-hidden="true" />
         )}
       </button>
       <button
         type="button"
-        className="window-control window-close"
+        className={inline ? "v2-win-btn v2-win-close" : "window-control window-close"}
         aria-label="关闭窗口"
         title="关闭"
         onClick={() => void appWindow.close().catch(reportWindowError)}
       >
-        <X size={17} aria-hidden="true" />
+        <X size={15} aria-hidden="true" />
       </button>
     </div>
   );

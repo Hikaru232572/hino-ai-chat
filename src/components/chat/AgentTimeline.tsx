@@ -100,32 +100,32 @@ export default function AgentTimeline({
 
   return (
     <section
-      className={`agent-timeline ${streaming ? "is-running" : ""} ${hasError ? "has-error" : ""}`}
+      className={`v2-timeline ${streaming || runningStep ? "is-running" : ""} ${hasError ? "has-error" : ""}`}
       aria-label="Agent 工作过程"
     >
       <button
         type="button"
-        className="agent-timeline-summary"
+        className="v2-timeline-head"
         aria-expanded={expanded}
         onClick={() => setExpanded((v) => !v)}
       >
-        <span className="agent-timeline-icon">
+        <span className="v2-timeline-icon">
           {streaming || runningStep ? (
-            <Loader2 size={14} className="spin" />
+            <Loader2 size={13.5} className="spin" />
           ) : hasError ? (
-            <AlertCircle size={14} />
+            <AlertCircle size={13.5} />
           ) : (
-            <CheckCircle2 size={14} />
+            <CheckCircle2 size={13.5} />
           )}
         </span>
-        <span className="agent-timeline-title">{summaryText}</span>
-        <span className="agent-timeline-chevron">
-          {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+        <span className="v2-timeline-summary">{summaryText}</span>
+        <span className="v2-timeline-chev">
+          {expanded ? <ChevronDown size={13.5} /> : <ChevronRight size={13.5} />}
         </span>
       </button>
 
       {expanded && (
-        <ol className="agent-timeline-steps">
+        <ol className="v2-timeline-steps">
           {steps.map((step) => {
             const isOpen = !!openStepIds[step.id];
             if (step.kind === "thinking") {
@@ -133,18 +133,18 @@ export default function AgentTimeline({
               const preview =
                 text.length > 90 ? `${text.slice(0, 90)}…` : text || "思考中…";
               return (
-                <li key={step.id} className="timeline-step timeline-thinking">
+                <li key={step.id} className="v2-step v2-step-thinking">
                   <button
                     type="button"
-                    className="timeline-step-head"
+                    className="v2-step-head"
                     onClick={() => toggleStep(step.id)}
                   >
-                    <Brain size={13} />
-                    <span className="timeline-step-label">思考过程</span>
-                    <span className="timeline-step-detail">{preview}</span>
+                    <Brain size={12.5} />
+                    <span className="v2-step-label">思考过程</span>
+                    <span className="v2-step-detail">{preview}</span>
                   </button>
                   {isOpen && text && (
-                    <pre className="timeline-step-body">{text}</pre>
+                    <pre className="v2-step-body">{text}</pre>
                   )}
                 </li>
               );
@@ -153,11 +153,11 @@ export default function AgentTimeline({
               const allowed = step.payload.allow === true;
               const label = String(step.payload.title ?? step.payload.kind ?? "操作审批");
               return (
-                <li key={step.id} className="timeline-step timeline-approval">
-                  <div className="timeline-step-head">
-                    {allowed ? <ShieldCheck size={13} /> : <ShieldX size={13} />}
-                    <span className="timeline-step-label">{label}</span>
-                    <span className="timeline-step-detail">
+                <li key={step.id} className="v2-step v2-step-approval">
+                  <div className="v2-step-head">
+                    {allowed ? <ShieldCheck size={12.5} /> : <ShieldX size={12.5} />}
+                    <span className="v2-step-label">{label}</span>
+                    <span className="v2-step-detail">
                       {step.payload.autoAllowed
                         ? "已按本会话规则自动允许"
                         : allowed
@@ -182,50 +182,54 @@ export default function AgentTimeline({
             return (
               <li
                 key={step.id}
-                className={`timeline-step timeline-tool status-${step.status}`}
+                className={`v2-step v2-step-tool status-${step.status}`}
               >
-                <div className="timeline-step-row">
+                <div className="v2-step-row">
                   <button
                     type="button"
-                    className="timeline-step-head"
+                    className="v2-step-head"
                     onClick={() => toggleStep(step.id)}
                   >
                     {step.status === "running" ? (
-                      <Loader2 size={13} className="spin" />
+                      <Loader2 size={12.5} className="spin" />
                     ) : step.status === "error" ? (
-                      <AlertCircle size={13} />
+                      <AlertCircle size={12.5} />
                     ) : (
-                      <Wrench size={13} />
+                      <Wrench size={12.5} />
                     )}
-                    <span className="timeline-step-label">{toolName}</span>
+                    <span className="v2-step-label">{toolName}</span>
                     {argSummary && (
-                      <span className="timeline-step-detail">{argSummary}</span>
+                      <span className="v2-step-detail">{argSummary}</span>
                     )}
                     {duration && (
-                      <span className="timeline-step-duration">{duration}</span>
+                      <span className="v2-step-dur tabular-nums">{duration}</span>
                     )}
                   </button>
                   <button
                     type="button"
-                    className="timeline-inspect-btn"
-                    title="在右侧工作台查看详情"
+                    className="v2-step-inspect"
+                    title="在右侧工作台 LOG 查看详情"
                     onClick={() => openBlock(step)}
                   >
-                    详情
+                    画布详情
                   </button>
                 </div>
                 {isOpen && (
-                  <div className="timeline-step-body">
+                  <div className="v2-step-body-wrap">
                     {step.payload.input !== undefined && (
-                      <div className="timeline-kv">
+                      <div className="v2-step-kv">
                         <small>输入参数</small>
                         <pre>{JSON.stringify(step.payload.input, null, 2)}</pre>
                       </div>
                     )}
                     {output && (
-                      <div className="timeline-kv">
+                      <div className="v2-step-kv">
                         <small>{step.status === "error" ? "错误输出" : "返回结果"}</small>
-                        <pre>{output.length > 2000 ? `${output.slice(0, 2000)}\n…（点击“详情”在工作台查看完整内容）` : output}</pre>
+                        <pre>
+                          {output.length > 2000
+                            ? `${output.slice(0, 2000)}\n…（点击“画布详情”在工作台查看完整内容）`
+                            : output}
+                        </pre>
                       </div>
                     )}
                   </div>

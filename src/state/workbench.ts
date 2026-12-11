@@ -18,10 +18,12 @@ interface WorkbenchState {
   open: boolean;
   tab: WorkbenchTab;
   widthPct: number;
+  orbVisible: boolean;
   target: WorkbenchTarget | null;
   artifactsVersion: number;
   setOpen: (open: boolean) => void;
   toggle: () => void;
+  toggleOrb: () => void;
   setTab: (tab: WorkbenchTab) => void;
   setWidthPct: (pct: number) => void;
   openArtifact: (artifact: Artifact) => void;
@@ -40,6 +42,7 @@ interface WorkbenchState {
 }
 
 const WIDTH_KEY = "hino.workbench.widthPct";
+const ORB_KEY = "hino.workbench.orbVisible";
 
 function loadWidth(): number {
   if (typeof window === "undefined" || !window.localStorage) return 44;
@@ -47,14 +50,33 @@ function loadWidth(): number {
   return Number.isFinite(raw) && raw >= 28 && raw <= 65 ? raw : 44;
 }
 
+function loadOrbVisible(): boolean {
+  if (typeof window === "undefined" || !window.localStorage) return true;
+  const raw = window.localStorage.getItem(ORB_KEY);
+  return raw === null ? true : raw !== "false";
+}
+
 export const useWorkbench = create<WorkbenchState>((set) => ({
   open: false,
   tab: "artifacts",
   widthPct: loadWidth(),
+  orbVisible: loadOrbVisible(),
   target: null,
   artifactsVersion: 0,
   setOpen: (open) => set({ open }),
   toggle: () => set((s) => ({ open: !s.open })),
+  toggleOrb: () =>
+    set((s) => {
+      const next = !s.orbVisible;
+      if (typeof window !== "undefined" && window.localStorage) {
+        try {
+          window.localStorage.setItem(ORB_KEY, String(next));
+        } catch {
+          /* ignore storage quota errors */
+        }
+      }
+      return { orbVisible: next };
+    }),
   setTab: (tab) => set({ tab, open: true }),
   setWidthPct: (pct) => {
     const clamped = Math.max(28, Math.min(65, Math.round(pct)));

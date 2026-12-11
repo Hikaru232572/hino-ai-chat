@@ -1,29 +1,49 @@
 import { useEffect, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import {
-  X,
-  Plus,
-  Trash2,
-  Check,
-  Server,
-  Sun,
-  Moon,
-  Monitor,
-  Sparkles,
-  Download,
-  Puzzle,
   Brain,
+  Check,
+  Download,
+  Monitor,
+  Moon,
+  Plus,
+  Puzzle,
+  Server,
+  Sparkles,
+  Sun,
+  Trash2,
+  X,
 } from "lucide-react";
 import { bridge, desktop } from "../bridge";
 import { useChat } from "../state/chat";
+import { useProfile } from "../state/profile";
+import {
+  getLocalizedAutoReason,
+  getOrbAccessoryCopy,
+  t,
+} from "../i18n/messages";
+import { LOCALE_OPTIONS, useLocale } from "../state/locale";
+import {
+  ORB_ACCESSORIES,
+  resolveOrbAccessory,
+  useOrbAppearance,
+} from "../state/orbAppearance";
+import { transitionTheme } from "../utils/themeTransition";
 import type { Provider, ProviderInput } from "../types";
-import ModelBudget, { BudgetDefaultsPanel } from "./ModelBudget";
+import LivingOrb from "./common/LivingOrb";
 import AgentModelSettings from "./AgentModelSettings";
-import ImportClaudeSettings from "./ImportClaudeSettings";
-import PluginManager from "./PluginManager";
 import BaiShouSettings from "./BaiShouSettings";
+import ImportClaudeSettings from "./ImportClaudeSettings";
+import ModelBudget, { BudgetDefaultsPanel } from "./ModelBudget";
+import PluginManager from "./PluginManager";
 
-type SettingsView = "appearance" | "providers" | "agent" | "import" | "plugins" | "memory";
+type SettingsView =
+  | "appearance"
+  | "providers"
+  | "agent"
+  | "import"
+  | "plugins"
+  | "memory";
 
 const blank = (): ProviderInput => ({
   name: "",
@@ -31,6 +51,31 @@ const blank = (): ProviderInput => ({
   apiKey: "",
   models: [{ name: "", modelId: "" }],
 });
+
+const THEME_CARDS = [
+  {
+    value: "light" as const,
+    icon: Sun,
+    title: "和纸浅色",
+    sub: "Washi Paper · 暖白柔光",
+    modeClass: "is-light",
+  },
+  {
+    value: "dark" as const,
+    icon: Moon,
+    title: "暖炭深色",
+    sub: "Warm Charcoal · 沉静暖光",
+    modeClass: "is-dark",
+  },
+  {
+    value: "system" as const,
+    icon: Monitor,
+    title: "跟随系统",
+    sub: "Adaptive · 自动昼夜",
+    modeClass: "is-system",
+  },
+];
+
 export default function Settings({
   open,
   onClose,
@@ -41,12 +86,21 @@ export default function Settings({
   initialView?: SettingsView;
 }) {
   const { providers, theme, setTheme, refresh } = useChat();
+  const locale = useLocale((s) => s.locale);
+  const setLocale = useLocale((s) => s.setLocale);
+  const displayName = useProfile((p) => p.displayName);
+  const setDisplayName = useProfile((p) => p.setDisplayName);
+  const orbMode = useOrbAppearance((s) => s.mode);
+  const setOrbMode = useOrbAppearance((s) => s.setMode);
+  const doubleClickCycle = useOrbAppearance((s) => s.doubleClickCycle);
+  const setDoubleClickCycle = useOrbAppearance((s) => s.setDoubleClickCycle);
   const [view, setView] = useState<SettingsView>(initialView);
   const [input, setInput] = useState<ProviderInput>(blank);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+
   const edit = (p?: Provider) => {
     setInput(
       p
@@ -66,16 +120,19 @@ export default function Settings({
     setSaved(false);
     setConfirmDelete(false);
   };
+
   useEffect(() => {
     if (open) {
       setView(initialView);
       if (initialView === "providers") edit(providers[0]);
     }
   }, [open, initialView]);
+
   const update = (patch: Partial<ProviderInput>) => {
     setInput((v) => ({ ...v, ...patch }));
     setSaved(false);
   };
+
   const save = async () => {
     setError("");
     setSaving(true);
@@ -91,6 +148,7 @@ export default function Settings({
       setSaving(false);
     }
   };
+
   return (
     <Dialog.Root
       open={open}
@@ -103,317 +161,539 @@ export default function Settings({
       }}
     >
       <Dialog.Portal>
-        <Dialog.Overlay className="dialog-overlay" />
+        <Dialog.Overlay className="v2-dialog-overlay" />
         <Dialog.Content
-          className="settings-dialog"
+          className="v2-settings-modal"
           onOpenAutoFocus={() => {
             if (view === "providers" && providers[0] && !input.id)
               edit(providers[0]);
           }}
         >
-          <header className="settings-header">
-            <div>
-              <Dialog.Title>设置</Dialog.Title>
-              <Dialog.Description>
-                管理模型、扩展与个人偏好。
+          <div className="v2-settings-glow" aria-hidden="true" />
+          <header className="v2-settings-header">
+            <div className="v2-settings-heading">
+              <span className="mono-label v2-settings-eyebrow">
+                HINO // CONSOLE
+              </span>
+              <Dialog.Title className="v2-settings-title">
+                {t(locale, "settings.title")}
+              </Dialog.Title>
+              <Dialog.Description className="v2-settings-desc">
+                {t(locale, "settings.desc")}
               </Dialog.Description>
             </div>
-            <Dialog.Close className="icon-button" aria-label="关闭设置">
-              <X size={19} />
+            <Dialog.Close
+              className="v2-modal-close"
+              aria-label={t(locale, "settings.close")}
+            >
+              <X size={16} />
             </Dialog.Close>
           </header>
-          <div className="settings-content">
-            <aside className="settings-nav" aria-label="设置分类">
-              <button
-                className={`provider-item ${view === "appearance" ? "selected" : ""}`}
-                aria-current={view === "appearance" ? "page" : undefined}
-                onClick={() => setView("appearance")}
-              >
-                <Sun size={15} />
-                <span>外观</span>
-              </button>
-              <button
-                className={"provider-item" + (view === "memory" ? " selected" : "")}
-                aria-current={view === "memory" ? "page" : undefined}
-                onClick={() => setView("memory")}
-              >
-                <Brain size={15} />
-                <span>记忆</span>
-              </button>
-              <div className="section-label nav-separator">Agent</div>
-              <button
-                className={`provider-item ${view === "agent" ? "selected" : ""}`}
-                onClick={() => setView("agent")}
-              >
-                <Sparkles size={15} />
-                <span>全局模型</span>
-              </button>
-              <button
-                className={`provider-item ${view === "import" ? "selected" : ""}`}
-                onClick={() => setView("import")}
-              >
-                <Download size={15} />
-                <span>导入 Claude Code</span>
-              </button>
-              <div className="section-label nav-separator">扩展</div>
-              <button
-                className={`provider-item ${view === "plugins" ? "selected" : ""}`}
-                onClick={() => setView("plugins")}
-              >
-                <Puzzle size={15} />
-                <span>插件</span>
-              </button>
-              <div className="section-label nav-separator">服务商</div>
-              {providers.map((p) => (
+
+          <div className="v2-settings-body">
+            <aside className="v2-settings-rail" aria-label={t(locale, "settings.title")}>
+              <div className="v2-rail-group">
+                <span className="mono-label v2-rail-label">STUDIO</span>
                 <button
-                  key={p.id}
-                  className={`provider-item ${
-                    view === "providers" && input.id === p.id ? "selected" : ""
-                  }`}
-                  onClick={() => {
-                    setView("providers");
-                    edit(p);
-                  }}
+                  type="button"
+                  className={`v2-rail-item ${view === "appearance" ? "is-active" : ""}`}
+                  aria-current={view === "appearance" ? "page" : undefined}
+                  onClick={() => setView("appearance")}
                 >
-                  <Server size={15} />
-                  <span>{p.name}</span>
+                  <Sun size={15} />
+                  <span>{t(locale, "settings.navAppearance")}</span>
                 </button>
-              ))}
-              <button
-                className="provider-item add-provider"
-                onClick={() => {
-                  setView("providers");
-                  edit();
-                }}
-              >
-                <Plus size={15} />
-                添加服务商
-              </button>
-            </aside>
-            {view === "appearance" && (
-              <section className="appearance-page">
-                <h3>让这里更像你的空间</h3>
-                <p className="appearance-description">
-                  选择舒服的颜色，照顾每一次阅读。
-                </p>
-                <h4>主题</h4>
-                <p className="field-hint">跟随你的习惯，也照顾夜晚的眼睛。</p>
-                <div className="theme-options">
-                  {(
-                    [
-                      ["light", Sun, "浅色"],
-                      ["dark", Moon, "深色"],
-                      ["system", Monitor, "跟随系统"],
-                    ] as const
-                  ).map(([value, Icon, label]) => (
+                <button
+                  type="button"
+                  className={`v2-rail-item ${view === "agent" ? "is-active" : ""}`}
+                  aria-current={view === "agent" ? "page" : undefined}
+                  onClick={() => setView("agent")}
+                >
+                  <Sparkles size={15} />
+                  <span>{t(locale, "settings.navAgent")}</span>
+                </button>
+                <button
+                  type="button"
+                  className={`v2-rail-item ${view === "memory" ? "is-active" : ""}`}
+                  aria-current={view === "memory" ? "page" : undefined}
+                  onClick={() => setView("memory")}
+                >
+                  <Brain size={15} />
+                  <span>{t(locale, "settings.navMemory")}</span>
+                </button>
+              </div>
+
+              <div className="v2-rail-group">
+                <span className="mono-label v2-rail-label">ECOSYSTEM</span>
+                <button
+                  type="button"
+                  className={`v2-rail-item ${view === "plugins" ? "is-active" : ""}`}
+                  aria-current={view === "plugins" ? "page" : undefined}
+                  onClick={() => setView("plugins")}
+                >
+                  <Puzzle size={15} />
+                  <span>{t(locale, "settings.navPlugins")}</span>
+                </button>
+                <button
+                  type="button"
+                  className={`v2-rail-item ${view === "import" ? "is-active" : ""}`}
+                  aria-current={view === "import" ? "page" : undefined}
+                  onClick={() => setView("import")}
+                >
+                  <Download size={15} />
+                  <span>{t(locale, "settings.navImport")}</span>
+                </button>
+              </div>
+
+              {(providers.length > 0 || view === "providers") && (
+                <div className="v2-rail-group v2-rail-legacy">
+                  <span className="mono-label v2-rail-label">LEGACY</span>
+                  {providers.map((p) => (
                     <button
-                      key={value}
-                      className={`theme-choice ${value}`}
-                      aria-pressed={theme === value}
-                      onClick={() => setTheme(value)}
+                      type="button"
+                      key={p.id}
+                      className={`v2-rail-item ${
+                        view === "providers" && input.id === p.id
+                          ? "is-active"
+                          : ""
+                      }`}
+                      onClick={() => {
+                        setView("providers");
+                        edit(p);
+                      }}
                     >
-                      <span className="theme-preview" aria-hidden="true">
-                        <i />
-                        <i />
-                        <i />
-                      </span>
-                      <span>
-                        <Icon size={14} />
-                        {label}
-                      </span>
+                      <Server size={14} />
+                      <span>{p.name}</span>
                     </button>
                   ))}
-                </div>
-              </section>
-            )}
-            {view === "plugins" && <PluginManager />}
-            {view === "providers" && (
-              <form
-                className="provider-form"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  void save();
-                }}
-              >
-                <div className="form-heading">
-                  <h3>{input.id ? "连接配置" : "添加服务商"}</h3>
-                  <span>OpenAI 兼容接口</span>
-                </div>
-                <label>
-                  服务商名称
-                  <input
-                    value={input.name}
-                    onChange={(e) => update({ name: e.target.value })}
-                    placeholder="例如：我的 API 服务"
-                    required
-                    maxLength={80}
-                  />
-                </label>
-                <label>
-                  API Base URL
-                  <input
-                    type="url"
-                    value={input.baseUrl}
-                    onChange={(e) => update({ baseUrl: e.target.value })}
-                    placeholder="https://api.example.com/v1"
-                    autoCapitalize="off"
-                    spellCheck={false}
-                    required
-                  />
-                </label>
-                <p className="field-hint">
-                  请求地址：
-                  {input.baseUrl.trim()
-                    ? input.baseUrl
-                        .trim()
-                        .replace(/\/+$/, "")
-                        .replace(/\/chat\/completions$/, "") +
-                      "/chat/completions"
-                    : "填写后自动生成"}
-                </p>
-                <label>
-                  API Key{" "}
-                  <span className="optional">
-                    {input.id ? "留空保留已保存的密钥" : "本机服务可留空"}
-                  </span>
-                  <input
-                    type="password"
-                    value={input.apiKey ?? ""}
-                    onChange={(e) =>
-                      update({ apiKey: e.target.value || undefined })
-                    }
-                    placeholder={
-                      input.id &&
-                      providers.find((p) => p.id === input.id)?.hasKey
-                        ? "已安全保存 · 填写可替换"
-                        : "输入 API Key"
-                    }
-                    autoComplete="new-password"
-                    spellCheck={false}
-                  />
-                </label>
-                <div className="models-heading">
-                  <label>模型</label>
                   <button
                     type="button"
-                    className="text-button"
-                    onClick={() =>
-                      update({
-                        models: [...input.models, { modelId: "", name: "" }],
-                      })
-                    }
+                    className={`v2-rail-item ${
+                      view === "providers" && !input.id ? "is-active" : ""
+                    }`}
+                    onClick={() => {
+                      setView("providers");
+                      edit();
+                    }}
                   >
                     <Plus size={14} />
-                    添加模型
+                    <span>兼容服务商</span>
                   </button>
                 </div>
-                <div className="model-inputs">
-                  {input.models.map((m, i) => (
-                    <div className="model-input-row" key={i}>
+              )}
+            </aside>
+
+            <div className="v2-settings-stage">
+              {view === "appearance" && (
+                <section className="v2-settings-pane">
+                  <div className="v2-pane-header">
+                    <span className="mono-label v2-pane-tag">APPEARANCE</span>
+                    <h3 className="prompt-serif v2-pane-title">
+                      {t(locale, "settings.appearanceTitle")}
+                    </h3>
+                    <p className="v2-pane-sub">
+                      {t(locale, "settings.appearanceSub")}
+                    </p>
+                  </div>
+
+                  <div className="v2-theme-grid">
+                    {THEME_CARDS.map(({ value, icon: Icon, modeClass }) => {
+                      const active = theme === value;
+                      const title =
+                        value === "light"
+                          ? t(locale, "settings.themeLight")
+                          : value === "dark"
+                            ? t(locale, "settings.themeDark")
+                            : t(locale, "settings.themeSystem");
+                      const sub =
+                        value === "light"
+                          ? t(locale, "settings.themeLightSub")
+                          : value === "dark"
+                            ? t(locale, "settings.themeDarkSub")
+                            : t(locale, "settings.themeSystemSub");
+                      return (
+                        <button
+                          key={value}
+                          type="button"
+                          className={`v2-theme-card ${modeClass} ${active ? "is-active" : ""}`}
+                          aria-pressed={active}
+                          onClick={(e) =>
+                            transitionTheme(value, (next) => setTheme(next), e.currentTarget)
+                          }
+                        >
+                          <div className="v2-theme-canvas" aria-hidden="true">
+                            <span className="v2-theme-aura" />
+                            <span className="v2-theme-mini-orb" />
+                            <span className="v2-theme-line w-lg" />
+                            <span className="v2-theme-line w-sm" />
+                            <span className="v2-theme-pill" />
+                          </div>
+                          <div className="v2-theme-meta">
+                            <div className="v2-theme-meta-top">
+                              <Icon size={14} />
+                              <strong>{title}</strong>
+                              {active && (
+                                <span className="v2-theme-check">
+                                  <Check size={11} />
+                                </span>
+                              )}
+                            </div>
+                            <small>{sub}</small>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Global Language & Editorial Typography Switcher */}
+                  <div className="v2-locale-section">
+                    <div className="v2-locale-head">
+                      <span className="mono-label v2-pane-tag">LANGUAGE &amp; TYPE</span>
+                      <h4 className="v2-wardrobe-title">
+                        {t(locale, "settings.languageLabel")}
+                      </h4>
+                      <p className="v2-wardrobe-sub">
+                        {t(locale, "settings.languageSub")}
+                      </p>
+                    </div>
+                    <div className="v2-locale-grid">
+                      {LOCALE_OPTIONS.map((opt) => {
+                        const active = locale === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            className={`v2-locale-card locale-${opt.id} ${active ? "is-active" : ""}`}
+                            aria-pressed={active}
+                            onClick={() => setLocale(opt.id)}
+                          >
+                            <span
+                              className="v2-locale-glyph"
+                              lang={opt.id}
+                              aria-hidden="true"
+                            >
+                              {opt.sampleGlyph}
+                            </span>
+                            <div className="v2-locale-meta">
+                              <div className="v2-locale-top">
+                                <strong lang={opt.id}>{opt.nativeLabel}</strong>
+                                {active && (
+                                  <span className="v2-theme-check">
+                                    <Check size={11} />
+                                  </span>
+                                )}
+                              </div>
+                              <small>{opt.subLabel}</small>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="v2-form-card">
+                    <label className="v2-field">
+                      <span>
+                        {t(locale, "settings.displayName")}{" "}
+                        <em className="v2-field-opt">
+                          {t(locale, "settings.displayNameOpt")}
+                        </em>
+                      </span>
                       <input
-                        aria-label={`模型 ${i + 1} ID`}
-                        value={m.modelId}
-                        placeholder="模型 ID"
+                        value={displayName}
+                        onChange={(e) => setDisplayName(e.target.value)}
+                        placeholder={t(locale, "settings.displayNamePlaceholder")}
+                        maxLength={40}
+                      />
+                    </label>
+                  </div>
+
+                  {/* Orb Wardrobe (光球装扮) */}
+                  <div className="v2-wardrobe-section">
+                    <div className="v2-wardrobe-head">
+                      <div>
+                        <span className="mono-label v2-pane-tag">ORB WARDROBE</span>
+                        <h4 className="v2-wardrobe-title">
+                          {t(locale, "settings.wardrobeTitle")}
+                        </h4>
+                        <p className="v2-wardrobe-sub">
+                          {orbMode === "auto"
+                            ? t(locale, "settings.wardrobeSubAuto", {
+                                reason: getLocalizedAutoReason(locale, false),
+                              })
+                            : t(locale, "settings.wardrobeSubManual")}
+                        </p>
+                      </div>
+                      <label className="v2-wardrobe-toggle">
+                        <input
+                          type="checkbox"
+                          checked={doubleClickCycle}
+                          onChange={(e) => setDoubleClickCycle(e.target.checked)}
+                        />
+                        <span className="v2-switch-track" aria-hidden="true">
+                          <span className="v2-switch-thumb" />
+                        </span>
+                        <span>{t(locale, "settings.doubleClickToggle")}</span>
+                      </label>
+                    </div>
+
+                    {/* Contextual Auto Mode Banner */}
+                    <button
+                      type="button"
+                      className={`v2-wardrobe-auto ${orbMode === "auto" ? "is-active" : ""}`}
+                      aria-pressed={orbMode === "auto"}
+                      onClick={() => setOrbMode("auto")}
+                    >
+                      <div className="v2-wardrobe-auto-orb">
+                        <LivingOrb
+                          size="preview"
+                          followCursor={false}
+                          accessoryOverride={resolveOrbAccessory("auto", false)}
+                        />
+                      </div>
+                      <div className="v2-wardrobe-auto-copy">
+                        <div className="v2-wardrobe-auto-top">
+                          <Sparkles size={13} />
+                          <strong>{t(locale, "settings.autoTitle")}</strong>
+                          <span className="v2-wardrobe-auto-pill">
+                            {getLocalizedAutoReason(locale, false)}
+                          </span>
+                        </div>
+                        <small>{t(locale, "settings.autoDesc")}</small>
+                      </div>
+                      {orbMode === "auto" && (
+                        <span className="v2-theme-check">
+                          <Check size={11} />
+                        </span>
+                      )}
+                    </button>
+
+                    {/* 10 Handcrafted Accessories Grid */}
+                    <div className="v2-wardrobe-grid">
+                      {ORB_ACCESSORIES.map((item) => {
+                        const active = orbMode === item.id;
+                        const copy = getOrbAccessoryCopy(locale, item.id);
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            className={`v2-wardrobe-card ${active ? "is-active" : ""}`}
+                            aria-pressed={active}
+                            title={copy.tagline}
+                            onClick={() => setOrbMode(item.id)}
+                          >
+                            {active && (
+                              <span className="v2-wardrobe-check">
+                                <Check size={10} />
+                              </span>
+                            )}
+                            <div className="v2-wardrobe-preview">
+                              <LivingOrb
+                                size="preview"
+                                followCursor={false}
+                                accessoryOverride={item.id}
+                              />
+                            </div>
+                            <strong className="v2-wardrobe-name">{copy.label}</strong>
+                            <small className="v2-wardrobe-hint">{copy.tagline}</small>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </section>
+              )}
+
+              {view === "agent" && <AgentModelSettings />}
+              {view === "memory" && <BaiShouSettings />}
+              {view === "plugins" && <PluginManager />}
+              {view === "import" && <ImportClaudeSettings />}
+
+              {view === "providers" && (
+                <form
+                  className="v2-settings-pane v2-legacy-form"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void save();
+                  }}
+                >
+                  <div className="v2-pane-header">
+                    <span className="mono-label v2-pane-tag">LEGACY PROVIDER</span>
+                    <h3 className="prompt-serif v2-pane-title">
+                      {input.id ? "连接配置" : "旧版兼容服务商"}
+                    </h3>
+                    <p className="v2-pane-sub">
+                      保留用于兼容历史 OpenAI 服务商与预算配置；日常聊天请在「模型与网关」中管理。
+                    </p>
+                  </div>
+                  <div className="v2-form-card">
+                    <label className="v2-field">
+                      <span>服务商名称</span>
+                      <input
+                        value={input.name}
+                        onChange={(e) => update({ name: e.target.value })}
+                        placeholder="例如：我的 API 服务"
                         required
-                        onChange={(e) =>
-                          update({
-                            models: input.models.map((v, j) =>
-                              j === i ? { ...v, modelId: e.target.value } : v,
-                            ),
-                          })
-                        }
+                        maxLength={80}
                       />
+                    </label>
+                    <label className="v2-field">
+                      <span>API Base URL</span>
                       <input
-                        aria-label={`模型 ${i + 1} 显示名称`}
-                        value={m.name}
-                        placeholder="显示名称（可选）"
-                        onChange={(e) =>
-                          update({
-                            models: input.models.map((v, j) =>
-                              j === i ? { ...v, name: e.target.value } : v,
-                            ),
-                          })
-                        }
+                        type="url"
+                        value={input.baseUrl}
+                        onChange={(e) => update({ baseUrl: e.target.value })}
+                        placeholder="https://api.example.com/v1"
+                        autoCapitalize="off"
+                        spellCheck={false}
+                        required
                       />
+                    </label>
+                    <label className="v2-field">
+                      <span>
+                        API Key{" "}
+                        <em className="v2-field-opt">
+                          {input.id ? "留空保留已保存密钥" : "本机服务可留空"}
+                        </em>
+                      </span>
+                      <input
+                        type="password"
+                        value={input.apiKey ?? ""}
+                        onChange={(e) =>
+                          update({ apiKey: e.target.value || undefined })
+                        }
+                        placeholder={
+                          input.id &&
+                          providers.find((p) => p.id === input.id)?.hasKey
+                            ? "已安全保存 · 填写可替换"
+                            : "输入 API Key"
+                        }
+                        autoComplete="new-password"
+                        spellCheck={false}
+                      />
+                    </label>
+                    <div className="models-heading">
+                      <label>模型列表</label>
                       <button
                         type="button"
-                        className="icon-button"
-                        aria-label={`移除模型 ${i + 1}`}
-                        disabled={input.models.length === 1}
+                        className="text-button"
                         onClick={() =>
                           update({
-                            models: input.models.filter((_, j) => j !== i),
+                            models: [...input.models, { modelId: "", name: "" }],
                           })
                         }
                       >
-                        <X size={15} />
+                        <Plus size={14} />
+                        添加模型
                       </button>
                     </div>
-                  ))}
-                </div>
-                <p className="privacy-note">
-                  密钥由 Windows
-                  加密保存，仅在发送请求时使用。网络默认跟随系统代理，本机服务直连。
-                </p>
-                {input.models
-                  .filter((m) => m.id)
-                  .map((m) => (
-                    <ModelBudget
-                      key={m.id}
-                      model={m.id!}
-                      name={m.name || m.modelId}
-                    />
-                  ))}
-                <BudgetDefaultsPanel />
-                {error && (
-                  <p className="form-error" role="alert">
-                    {error}
-                  </p>
-                )}
-                <footer className="form-footer">
-                  {input.id && (
-                    <button
-                      type="button"
-                      className="text-button danger"
-                      disabled={saving}
-                      onClick={async () => {
-                        if (!confirmDelete) {
-                          setConfirmDelete(true);
-                          return;
-                        }
-                        try {
-                          await bridge.deleteProvider(input.id!);
-                          await refresh();
-                          edit();
-                        } catch (e) {
-                          setError(String(e));
-                        }
-                      }}
-                    >
-                      <Trash2 size={14} />
-                      {confirmDelete
-                        ? "确认删除（保留聊天记录）"
-                        : "删除服务商"}
-                    </button>
-                  )}
-                  <button className="primary-button" disabled={saving}>
-                    {saved ? (
-                      <>
-                        <Check size={15} />
-                        已保存
-                      </>
-                    ) : saving ? (
-                      "保存中…"
-                    ) : (
-                      "保存配置"
+                    <div className="model-inputs">
+                      {input.models.map((m, i) => (
+                        <div className="model-input-row" key={i}>
+                          <input
+                            aria-label={`模型 ${i + 1} ID`}
+                            value={m.modelId}
+                            placeholder="模型 ID"
+                            required
+                            onChange={(e) =>
+                              update({
+                                models: input.models.map((v, j) =>
+                                  j === i ? { ...v, modelId: e.target.value } : v,
+                                ),
+                              })
+                            }
+                          />
+                          <input
+                            aria-label={`模型 ${i + 1} 显示名称`}
+                            value={m.name}
+                            placeholder="显示名称（可选）"
+                            onChange={(e) =>
+                              update({
+                                models: input.models.map((v, j) =>
+                                  j === i ? { ...v, name: e.target.value } : v,
+                                ),
+                              })
+                            }
+                          />
+                          <button
+                            type="button"
+                            className="v2-icon-btn"
+                            aria-label={`移除模型 ${i + 1}`}
+                            disabled={input.models.length === 1}
+                            onClick={() =>
+                              update({
+                                models: input.models.filter((_, j) => j !== i),
+                              })
+                            }
+                          >
+                            <X size={14} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                    {input.models
+                      .filter((m) => m.id)
+                      .map((m) => (
+                        <ModelBudget
+                          key={m.id}
+                          model={m.id!}
+                          name={m.name || m.modelId}
+                        />
+                      ))}
+                    <BudgetDefaultsPanel />
+                    {error && (
+                      <p className="form-error" role="alert">
+                        {error}
+                      </p>
                     )}
-                  </button>
-                </footer>
-              </form>
-            )}
-            {view === "memory" && <BaiShouSettings />}
-            {view === "agent" && <AgentModelSettings />}
-            {view === "import" && <ImportClaudeSettings />}
+                    <footer className="v2-form-footer">
+                      {input.id ? (
+                        <button
+                          type="button"
+                          className="v2-btn-danger"
+                          disabled={saving}
+                          onClick={async () => {
+                            if (!confirmDelete) {
+                              setConfirmDelete(true);
+                              return;
+                            }
+                            try {
+                              await bridge.deleteProvider(input.id!);
+                              await refresh();
+                              edit();
+                            } catch (e) {
+                              setError(String(e));
+                            }
+                          }}
+                        >
+                          <Trash2 size={13.5} />
+                          <span>
+                            {confirmDelete ? "确认删除" : "删除服务商"}
+                          </span>
+                        </button>
+                      ) : (
+                        <span />
+                      )}
+                      <button
+                        type="submit"
+                        className="v2-pill-cta"
+                        disabled={saving}
+                      >
+                        {saved ? (
+                          <>
+                            <Check size={14} /> 已保存
+                          </>
+                        ) : saving ? (
+                          "保存中…"
+                        ) : (
+                          "保存配置"
+                        )}
+                      </button>
+                    </footer>
+                  </div>
+                </form>
+              )}
+            </div>
           </div>
         </Dialog.Content>
       </Dialog.Portal>

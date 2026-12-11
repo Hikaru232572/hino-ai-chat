@@ -1,6 +1,12 @@
-import { useEffect, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
+import {
+  useEffect,
+  useState,
+  type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 import {
   ArrowLeft,
+  ChevronsRight,
   ExternalLink,
   FileCode2,
   FileSpreadsheet,
@@ -8,14 +14,15 @@ import {
   FolderOpen,
   Globe,
   Image as ImageIcon,
-  Layers,
-  ListChecks,
+  Sparkles,
   Video,
-  X,
 } from "lucide-react";
 import { bridge, desktop } from "../../bridge";
+import { t } from "../../i18n/messages";
+import { useLocale } from "../../state/locale";
 import { useWorkbench, type WorkbenchTab } from "../../state/workbench";
 import type { Artifact, Message } from "../../types";
+import LivingOrb from "../common/LivingOrb";
 import ActivityTab from "./ActivityTab";
 import ArtifactViewer from "./ArtifactViewer";
 import FilesTab from "./FilesTab";
@@ -30,17 +37,17 @@ function formatBytes(bytes: number): string {
 function ArtifactKindIcon({ kind }: { kind: string }) {
   switch (kind) {
     case "image":
-      return <ImageIcon size={15} />;
+      return <ImageIcon size={14} />;
     case "video":
-      return <Video size={15} />;
+      return <Video size={14} />;
     case "html":
-      return <Globe size={15} />;
+      return <Globe size={14} />;
     case "code":
-      return <FileCode2 size={15} />;
+      return <FileCode2 size={14} />;
     case "table":
-      return <FileSpreadsheet size={15} />;
+      return <FileSpreadsheet size={14} />;
     default:
-      return <FileText size={15} />;
+      return <FileText size={14} />;
   }
 }
 
@@ -73,34 +80,69 @@ export function useConversationArtifacts(conversationId: string | null) {
 export interface WorkbenchPanelProps {
   conversationId: string | null;
   botId: string;
+  isRunning: boolean;
   messages: Message[];
   artifacts: Artifact[];
   containerRef: React.RefObject<HTMLDivElement | null>;
+  open?: boolean;
+  orbVisible?: boolean;
 }
 
 export default function WorkbenchPanel({
   conversationId,
   botId,
+  isRunning,
   messages,
   artifacts,
   containerRef,
+  open: openProp,
+  orbVisible: orbVisibleProp,
 }: WorkbenchPanelProps) {
-  const open = useWorkbench((s) => s.open);
+  const locale = useLocale((s) => s.locale);
+  const storeOpen = useWorkbench((s) => s.open);
   const tab = useWorkbench((s) => s.tab);
   const widthPct = useWorkbench((s) => s.widthPct);
+  const storeOrbVisible = useWorkbench((s) => s.orbVisible);
+  const open = openProp ?? storeOpen;
+  const orbVisible = orbVisibleProp ?? storeOrbVisible;
   const target = useWorkbench((s) => s.target);
   const setOpen = useWorkbench((s) => s.setOpen);
+  const toggleOrb = useWorkbench((s) => s.toggleOrb);
   const setTab = useWorkbench((s) => s.setTab);
   const setWidthPct = useWorkbench((s) => s.setWidthPct);
   const openArtifact = useWorkbench((s) => s.openArtifact);
   const clearTarget = useWorkbench((s) => s.clearTarget);
+  const [dragging, setDragging] = useState(false);
+  const [contentMounted, setContentMounted] = useState(open);
+  const wantOrb = open && orbVisible;
+  const [orbPhase, setOrbPhase] = useState<"hidden" | "entering" | "leaving">(
+    wantOrb ? "entering" : "hidden",
+  );
 
-  if (!open) return null;
+  useEffect(() => {
+    if (open) {
+      setContentMounted(true);
+      return;
+    }
+    const timer = window.setTimeout(() => setContentMounted(false), 380);
+    return () => window.clearTimeout(timer);
+  }, [open]);
+
+  useEffect(() => {
+    if (wantOrb) {
+      setOrbPhase("entering");
+      return;
+    }
+    setOrbPhase((cur) => (cur === "hidden" ? "hidden" : "leaving"));
+    const timer = window.setTimeout(() => setOrbPhase("hidden"), 480);
+    return () => window.clearTimeout(timer);
+  }, [wantOrb]);
 
   const startResize = (event: ReactPointerEvent<HTMLDivElement>) => {
     event.preventDefault();
     const container = containerRef.current;
     if (!container) return;
+    setDragging(true);
     const onMove = (e: PointerEvent) => {
       const rect = container.getBoundingClientRect();
       if (rect.width <= 0) return;
@@ -108,6 +150,7 @@ export default function WorkbenchPanel({
       setWidthPct(pct);
     };
     const onUp = () => {
+      setDragging(false);
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
     };
@@ -120,139 +163,204 @@ export default function WorkbenchPanel({
     setTab(next);
   };
 
+  const activeArtifactId =
+    target?.kind === "artifact" ? target.artifact.id : null;
+
   return (
     <>
       <div
-        className="workbench-resizer"
+        className={`v2-resizer ${dragging ? "is-dragging" : ""} ${!open ? "is-hidden" : ""}`}
         role="separator"
         aria-orientation="vertical"
         aria-label="拖动调整工作台宽度"
+        aria-hidden={!open}
+        title="左右拖动调整工作台宽度"
         onPointerDown={startResize}
       />
       <aside
-        className="workbench-panel"
+        className={`v2-workbench ${open ? "is-open" : "is-collapsed"} ${dragging ? "is-dragging" : ""}`}
         aria-label="右侧工作台"
+        aria-hidden={!open}
+        inert={!open}
         style={{ "--wb-width": `${widthPct}%` } as CSSProperties}
       >
-        <header className="wb-header">
-          <div className="wb-tabs" role="tablist" aria-label="工作台视图">
+        <div className="v2-wb-inner">
+          <header className="v2-wb-header">
+          <div className="v2-wb-tabs" role="tablist" aria-label="工作台视图">
             <button
               type="button"
               role="tab"
               aria-selected={tab === "artifacts"}
-              className={`wb-tab ${tab === "artifacts" ? "active" : ""}`}
+              className={`v2-wb-tab ${tab === "artifacts" ? "is-active" : ""}`}
               onClick={() => selectTab("artifacts")}
             >
-              <Layers size={14} />
-              <span>产物</span>
+              <span>PREVIEW</span>
               {artifacts.length > 0 && (
-                <em className="wb-tab-count">{artifacts.length}</em>
+                <em className="v2-wb-count tabular-nums">{artifacts.length}</em>
               )}
             </button>
             <button
               type="button"
               role="tab"
               aria-selected={tab === "files"}
-              className={`wb-tab ${tab === "files" ? "active" : ""}`}
+              className={`v2-wb-tab ${tab === "files" ? "is-active" : ""}`}
               onClick={() => selectTab("files")}
             >
-              <FolderOpen size={14} />
-              <span>文件</span>
+              <span>FILES</span>
             </button>
             <button
               type="button"
               role="tab"
               aria-selected={tab === "activity"}
-              className={`wb-tab ${tab === "activity" ? "active" : ""}`}
+              className={`v2-wb-tab ${tab === "activity" ? "is-active" : ""}`}
               onClick={() => selectTab("activity")}
             >
-              <ListChecks size={14} />
-              <span>过程</span>
+              <span>LOG</span>
             </button>
           </div>
-          <button
-            type="button"
-            className="icon-button"
-            aria-label="关闭工作台"
-            title="关闭工作台"
-            onClick={() => setOpen(false)}
-          >
-            <X size={16} />
-          </button>
+
+          <div className="v2-wb-header-actions">
+            <button
+              type="button"
+              className={`v2-icon-btn ${orbVisible ? "is-accent" : ""}`}
+              aria-label={orbVisible ? t(locale, "wb.hideOrb") : t(locale, "wb.showOrb")}
+              title={orbVisible ? t(locale, "wb.hideOrb") : t(locale, "wb.showOrb")}
+              onClick={toggleOrb}
+            >
+              <Sparkles size={14} />
+            </button>
+            <button
+              type="button"
+              className="v2-icon-btn"
+              aria-label={t(locale, "wb.collapse")}
+              title={`${t(locale, "wb.collapse")} (Ctrl+\\)`}
+              onClick={() => setOpen(false)}
+            >
+              <ChevronsRight size={15} />
+            </button>
+          </div>
         </header>
 
-        <div className="wb-body">
-          {target ? (
-            <div className="wb-detail-wrap">
-              <button
-                type="button"
-                className="text-button wb-back-btn"
-                onClick={clearTarget}
-              >
-                <ArrowLeft size={14} /> 返回列表
-              </button>
-              <ArtifactViewer target={target} />
-            </div>
-          ) : tab === "artifacts" ? (
-            artifacts.length === 0 ? (
-              <div className="wb-empty-state">
-                <p>当前对话还没有生成产物。</p>
-                <small>
-                  Agent 创作的图片、视频、文档、网页或代码文件都会自动收进这里，点击即可在软件内直接预览。
-                </small>
-              </div>
-            ) : (
-              <ul className="wb-list wb-artifact-list">
-                {artifacts.map((artifact) => (
-                  <li key={artifact.id} className="wb-list-row">
-                    <button
-                      type="button"
-                      className="wb-list-main"
-                      onClick={() => openArtifact(artifact)}
-                    >
-                      <ArtifactKindIcon kind={artifact.kind} />
-                      <span className="wb-artifact-meta">
-                        <span className="wb-list-name" title={artifact.title}>
-                          {artifact.title}
-                        </span>
-                        <small>
-                          {artifact.kind.toUpperCase()}
-                          {artifact.version > 1 ? ` · v${artifact.version}` : ""}
-                          {artifact.byteSize ? ` · ${formatBytes(artifact.byteSize)}` : ""}
-                        </small>
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      className="icon-button"
-                      title="在文件夹中显示"
-                      onClick={() =>
-                        void bridge.revealArtifactInFolder(artifact.id)
-                      }
-                    >
-                      <FolderOpen size={13} />
-                    </button>
-                    <button
-                      type="button"
-                      className="icon-button"
-                      title="系统程序打开"
-                      onClick={() => void bridge.openArtifact(artifact.id)}
-                    >
-                      <ExternalLink size={13} />
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )
-          ) : tab === "files" ? (
-            <FilesTab
-              conversationId={conversationId}
-              botId={botId}
-              messages={messages}
-            />
-          ) : (
-            <ActivityTab messages={messages} />
-          )}
+          <div className="v2-wb-stage">
+            {contentMounted && (
+              <>
+                <div
+                  className={`v2-wb-card ${tab === "activity" && !target ? "is-term" : ""}`}
+                >
+                  {tab === "artifacts" && artifacts.length > 0 && (
+                    <div className="v2-wb-switcher" aria-label="本对话产物切换">
+                      {artifacts.map((artifact) => {
+                        const selected = artifact.id === activeArtifactId;
+                        return (
+                          <button
+                            key={artifact.id}
+                            type="button"
+                            className={`v2-wb-chip ${selected ? "is-active" : ""}`}
+                            title={artifact.title}
+                            onClick={() => openArtifact(artifact)}
+                          >
+                            <ArtifactKindIcon kind={artifact.kind} />
+                            <span>{artifact.title}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <div className="v2-wb-body">
+                    {target ? (
+                      <div className="wb-detail-wrap">
+                        <button
+                          type="button"
+                          className="text-button wb-back-btn"
+                          onClick={clearTarget}
+                        >
+                          <ArrowLeft size={14} /> 返回列表
+                        </button>
+                        <ArtifactViewer target={target} />
+                      </div>
+                    ) : tab === "artifacts" ? (
+                      artifacts.length === 0 ? (
+                        <div className="v2-wb-empty">
+                          <p>{t(locale, "wb.emptyArtifactsTitle")}</p>
+                          <small>{t(locale, "wb.emptyArtifactsSub")}</small>
+                        </div>
+                      ) : (
+                        <ul className="wb-list wb-artifact-list">
+                          {artifacts.map((artifact) => (
+                            <li key={artifact.id} className="wb-list-row">
+                              <button
+                                type="button"
+                                className="wb-list-main"
+                                onClick={() => openArtifact(artifact)}
+                              >
+                                <ArtifactKindIcon kind={artifact.kind} />
+                                <span className="wb-artifact-meta">
+                                  <span
+                                    className="wb-list-name"
+                                    title={artifact.title}
+                                  >
+                                    {artifact.title}
+                                  </span>
+                                  <small>
+                                    {artifact.kind.toUpperCase()}
+                                    {artifact.version > 1
+                                      ? ` · v${artifact.version}`
+                                      : ""}
+                                    {artifact.byteSize
+                                      ? ` · ${formatBytes(artifact.byteSize)}`
+                                      : ""}
+                                  </small>
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                className="v2-icon-btn"
+                                title={t(locale, "wb.revealFolder")}
+                                onClick={() =>
+                                  void bridge.revealArtifactInFolder(artifact.id)
+                                }
+                              >
+                                <FolderOpen size={13} />
+                              </button>
+                              <button
+                                type="button"
+                                className="v2-icon-btn"
+                                title={t(locale, "wb.openExternal")}
+                                onClick={() =>
+                                  void bridge.openArtifact(artifact.id)
+                                }
+                              >
+                                <ExternalLink size={13} />
+                              </button>
+                            </li>
+                          ))}
+                        </ul>
+                      )
+                    ) : tab === "files" ? (
+                      <FilesTab
+                        conversationId={conversationId}
+                        botId={botId}
+                        messages={messages}
+                      />
+                    ) : (
+                      <ActivityTab messages={messages} />
+                    )}
+                  </div>
+                </div>
+
+                {/* Safe Bottom-Right Docked Companion Orb (peeks & hops in, tucks back out) */}
+                {orbPhase !== "hidden" && (
+                  <div
+                    className={`v2-wb-orb-dock ${orbPhase === "leaving" ? "is-leaving" : "is-entering"}`}
+                    aria-hidden="true"
+                  >
+                    <LivingOrb size="dock" active={isRunning} />
+                  </div>
+                )}
+              </>
+            )}
+          </div>
         </div>
       </aside>
     </>

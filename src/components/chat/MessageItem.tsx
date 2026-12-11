@@ -12,7 +12,6 @@ import {
   HistoryAttachmentActions,
   type PreviewSelection,
 } from "../Attachments";
-import BotAvatar from "../BotAvatar";
 import { MediaJobCards } from "../MediaJobCards";
 import { NativeMessageParts } from "../NativeMessageParts";
 import AgentTimeline from "./AgentTimeline";
@@ -22,6 +21,7 @@ const MarkdownMessage = lazy(() => import("../MarkdownMessage"));
 
 export interface MessageItemProps {
   message: Message;
+  isOpeningPrompt?: boolean;
   currentBot: Bot | undefined;
   currentBotId: string;
   addAttachmentsEnabled: boolean;
@@ -42,6 +42,7 @@ export interface MessageItemProps {
 
 export default function MessageItem({
   message: m,
+  isOpeningPrompt = false,
   currentBot,
   currentBotId,
   addAttachmentsEnabled,
@@ -56,21 +57,43 @@ export default function MessageItem({
   onCopy,
   onRetryTurn,
 }: MessageItemProps) {
+  const isShortEditorialHeading =
+    m.role === "user" &&
+    isOpeningPrompt &&
+    m.content.trim().length > 0 &&
+    m.content.trim().length <= 52 &&
+    !m.content.includes("\n");
+
+  const botName = currentBot?.name ?? "Hino";
+
   return (
-    <article className={`message ${m.role}`}>
+    <article className={`v2-message v2-message-${m.role}`}>
       {m.role === "assistant" && (
-        <div className="assistant-heading">
-          {currentBot && <BotAvatar bot={currentBot} />}
-          <span>{currentBot?.name ?? "Hino"}</span>
-          <span className="message-model">{m.modelLabel}</span>
+        <div className="v2-assistant-meta">
+          <span className="v2-meta-slashes" aria-hidden="true">
+            //
+          </span>
+          <span className="v2-meta-bot">{botName}</span>
+          {m.modelLabel && (
+            <>
+              <span className="v2-meta-sep">·</span>
+              <span className="v2-meta-model">{m.modelLabel}</span>
+            </>
+          )}
         </div>
       )}
+
       {m.role === "user" ? (
-        <div className="user-message-content">
-          {m.content && <div className="user-bubble">{m.content}</div>}
+        <div className="v2-user-block">
+          {m.content &&
+            (isShortEditorialHeading ? (
+              <h2 className="v2-user-headline prompt-serif">{m.content}</h2>
+            ) : (
+              <div className="v2-user-card">{m.content}</div>
+            ))}
           {!!m.attachments?.length && (
             <ul
-              className="attachment-list history-attachments"
+              className="attachment-list history-attachments v2-msg-attachments"
               aria-label="消息附件"
             >
               {m.attachments.map((attachment) => {
@@ -101,30 +124,34 @@ export default function MessageItem({
           )}
         </div>
       ) : (
-        <div className="assistant-body">
+        <div className="v2-assistant-body">
           {!!m.blocks?.length && (
             <AgentTimeline
               blocks={m.blocks}
               streaming={m.status === "streaming"}
             />
           )}
+
           {m.parts?.length || m.nativeMetadata ? (
             <NativeMessageParts message={m} />
           ) : m.content ? (
-            <Suspense fallback={<div className="markdown">{m.content}</div>}>
-              <MarkdownMessage
-                text={m.content}
-                streaming={m.status === "streaming"}
-              />
-            </Suspense>
+            <div className="v2-editorial-prose">
+              <Suspense fallback={<div className="markdown">{m.content}</div>}>
+                <MarkdownMessage
+                  text={m.content}
+                  streaming={m.status === "streaming"}
+                />
+              </Suspense>
+            </div>
           ) : m.status === "streaming" && !m.blocks?.length ? (
-            <div className="thinking">
-              <span />
-              <span />
-              <span />
-              <span className="thinking-label">正在思考</span>
+            <div className="v2-thinking-row">
+              <span className="v2-thinking-dot" />
+              <span className="v2-thinking-dot" />
+              <span className="v2-thinking-dot" />
+              <span className="v2-thinking-text">正在思考…</span>
             </div>
           ) : null}
+
           {(() => {
             const artifactBlocks = (m.blocks ?? []).filter(
               (b) => b.kind === "artifact_ref",
@@ -144,7 +171,10 @@ export default function MessageItem({
             return (
               <>
                 {artifactBlocks.length > 0 && (
-                  <div className="inline-artifacts-list" aria-label="本轮生成产物">
+                  <div
+                    className="v2-inline-artifacts"
+                    aria-label="本轮生成产物"
+                  >
                     {artifactBlocks.map((block) => (
                       <InlineArtifactCard
                         key={block.id}
@@ -164,23 +194,32 @@ export default function MessageItem({
           })()}
         </div>
       )}
+
       {m.role === "assistant" && (
-        <div className="message-actions">
+        <div className="v2-message-actions">
           {m.content && (
             <button
-              className="icon-button"
+              type="button"
+              className="v2-action-chip"
               aria-label="复制回复"
               title="复制回复"
               onClick={() => onCopy(m)}
             >
-              {copied ? <Check size={14} /> : <Copy size={14} />}
+              {copied ? <Check size={13} /> : <Copy size={13} />}
+              <span>{copied ? "已复制" : "复制"}</span>
             </button>
           )}
-          {m.status === "stopped" && <span>已停止生成</span>}
-          {m.status === "truncated" && <span>已达到模型输出长度上限</span>}
-          {m.status === "interrupted" && <span>上次生成已中断</span>}
+          {m.status === "stopped" && (
+            <span className="v2-status-note">已停止生成</span>
+          )}
+          {m.status === "truncated" && (
+            <span className="v2-status-note">已达到模型输出长度上限</span>
+          )}
+          {m.status === "interrupted" && (
+            <span className="v2-status-note">上次生成已中断</span>
+          )}
           {m.error && (
-            <span className="message-error">
+            <span className="v2-message-error">
               <AlertCircle size={13} />
               {m.error}
             </span>
@@ -188,11 +227,12 @@ export default function MessageItem({
           {canRetryTurn && (
             <button
               type="button"
-              className="text-button attachment-turn-retry"
+              className="v2-action-chip v2-retry-chip"
               disabled={modeSwitchBusy}
               onClick={onRetryTurn}
             >
-              <RefreshCw size={14} /> 重试生成
+              <RefreshCw size={13} />
+              <span>重试生成</span>
             </button>
           )}
         </div>

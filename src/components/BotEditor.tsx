@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
-import { X, Trash2, ImagePlus } from "lucide-react";
-import { bridge } from "../bridge";
+import { ImagePlus, Trash2, X } from "lucide-react";
 import { pngDataUrl, prepareAvatar } from "../avatar";
+import { bridge } from "../bridge";
 import { useChat } from "../state/chat";
 import type { AvatarChange, Bot } from "../types";
 import BotAvatar from "./BotAvatar";
@@ -32,6 +32,7 @@ export default function BotEditor({
   const file = useRef<HTMLInputElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
   const imageVersion = useRef(0);
+
   useEffect(() => {
     imageVersion.current++;
     if (open) {
@@ -46,6 +47,7 @@ export default function BotEditor({
       setProcessing(false);
     }
   }, [open, bot?.id]);
+
   const choose = async (selected?: File) => {
     if (!selected) return;
     const version = ++imageVersion.current;
@@ -65,12 +67,14 @@ export default function BotEditor({
       if (file.current) file.current.value = "";
     }
   };
+
   const close = () => {
     if (!busy) {
       imageVersion.current++;
       onClose();
     }
   };
+
   const save = async () => {
     setBusy(true);
     setError("");
@@ -88,6 +92,7 @@ export default function BotEditor({
       setBusy(false);
     }
   };
+
   return (
     <>
       <Dialog.Root
@@ -97,33 +102,40 @@ export default function BotEditor({
         }}
       >
         <Dialog.Portal>
-          <Dialog.Overlay className="dialog-overlay" />
-          <Dialog.Content className="bot-editor">
-            <header className="settings-header">
-              <div>
-                <Dialog.Title>{bot ? "编辑人物" : "创建人物"}</Dialog.Title>
-                <Dialog.Description>
-                  人物设定用于下一轮请求，已有消息正文保持原样。
+          <Dialog.Overlay className="v2-dialog-overlay" />
+          <Dialog.Content className="v2-modal-card v2-bot-modal">
+            <div className="v2-settings-glow" aria-hidden="true" />
+            <header className="v2-settings-header">
+              <div className="v2-settings-heading">
+                <span className="mono-label v2-settings-eyebrow">
+                  PERSONA // BOT
+                </span>
+                <Dialog.Title className="v2-settings-title">
+                  {bot ? "编辑人物设定" : "创建专属子专员"}
+                </Dialog.Title>
+                <Dialog.Description className="v2-settings-desc">
+                  人格设定自下一轮对话生效，历史消息保持原样。
                 </Dialog.Description>
               </div>
               <button
                 type="button"
-                className="icon-button"
+                className="v2-modal-close"
                 aria-label="关闭人物编辑"
                 onClick={close}
                 disabled={busy}
               >
-                <X size={19} />
+                <X size={16} />
               </button>
             </header>
+
             <form
-              className="bot-form"
+              className="v2-modal-body"
               onSubmit={(e) => {
                 e.preventDefault();
                 void save();
               }}
             >
-              <div className="avatar-field">
+              <div className="v2-bot-avatar-card">
                 {preview ? (
                   <span className="bot-avatar large">
                     <img src={preview} alt="新头像预览" />
@@ -150,29 +162,33 @@ export default function BotEditor({
                     large
                   />
                 )}
-                <div>
-                  <button
-                    type="button"
-                    className="secondary-button"
-                    onClick={() => file.current?.click()}
-                    disabled={busy || processing}
-                  >
-                    <ImagePlus size={15} />
-                    {processing ? "处理图片…" : "选择本地头像"}
-                  </button>
-                  <p>PNG / JPEG / WebP，最大 5MiB，仅保存在本机。</p>
-                  <button
-                    type="button"
-                    className="text-button"
-                    disabled={busy || processing}
-                    onClick={() => {
-                      imageVersion.current++;
-                      setAvatar({ kind: "remove" });
-                      setPreview(null);
-                    }}
-                  >
-                    使用默认头像
-                  </button>
+                <div className="v2-bot-avatar-controls">
+                  <div className="v2-bot-avatar-btns">
+                    <button
+                      type="button"
+                      className="v2-btn-ghost"
+                      onClick={() => file.current?.click()}
+                      disabled={busy || processing}
+                    >
+                      <ImagePlus size={13.5} />
+                      <span>{processing ? "处理中…" : "上传头像"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="v2-btn-ghost"
+                      disabled={busy || processing}
+                      onClick={() => {
+                        imageVersion.current++;
+                        setAvatar({ kind: "remove" });
+                        setPreview(null);
+                      }}
+                    >
+                      默认头像
+                    </button>
+                  </div>
+                  <small className="v2-field-hint">
+                    PNG / JPEG / WebP，最大 5MiB，仅保存在本机。
+                  </small>
                 </div>
                 <input
                   ref={file}
@@ -182,72 +198,84 @@ export default function BotEditor({
                   onChange={(e) => void choose(e.target.files?.[0])}
                 />
               </div>
-              <label>
-                人物名称
+
+              <label className="v2-field">
+                <span>人物名称</span>
                 <input
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   required
                   maxLength={80}
                   disabled={busy}
-                  placeholder="例如：小翩"
+                  placeholder="例如：代码审查员 / 写作搭档"
                 />
               </label>
-              <label>
-                完整人格提示词
+
+              <label className="v2-field">
+                <span>人格与工作说明</span>
                 <textarea
                   value={persona}
                   onChange={(e) => setPersona(e.target.value)}
-                  rows={9}
+                  rows={7}
                   disabled={busy}
-                  placeholder="自由填写人物的身份、说话方式和设定…"
+                  placeholder="自由描述 TA 的专长、语气、边界与协作方式…"
                 />
               </label>
+
               {error && (
                 <p role="alert" className="form-error">
                   {error}
                 </p>
               )}
-              <footer className="form-footer">
-                {bot && (
+
+              <footer className="v2-form-footer">
+                <div>
+                  {bot && (
+                    <button
+                      type="button"
+                      className="v2-btn-danger"
+                      disabled={busy || processing}
+                      onClick={async () => {
+                        setError("");
+                        try {
+                          const count = await bridge.botConversationCount(
+                            bot.id,
+                          );
+                          setConfirmation({ id: bot.id, name: bot.name, count });
+                          setDeleteError("");
+                        } catch (e) {
+                          setError(String(e));
+                        }
+                      }}
+                    >
+                      <Trash2 size={13.5} />
+                      <span>删除人物</span>
+                    </button>
+                  )}
+                </div>
+                <div className="v2-form-footer-left">
                   <button
                     type="button"
-                    className="text-button danger"
-                    disabled={busy || processing}
-                    onClick={async () => {
-                      setError("");
-                      try {
-                        const count = await bridge.botConversationCount(bot.id);
-                        setConfirmation({ id: bot.id, name: bot.name, count });
-                        setDeleteError("");
-                      } catch (e) {
-                        setError(String(e));
-                      }
-                    }}
+                    className="v2-btn-ghost"
+                    disabled={busy}
+                    onClick={close}
                   >
-                    <Trash2 size={14} />
-                    删除人物
+                    取消
                   </button>
-                )}
-                <button
-                  type="button"
-                  className="secondary-button"
-                  disabled={busy}
-                  onClick={close}
-                >
-                  取消
-                </button>
-                <button
-                  className="primary-button"
-                  disabled={busy || processing || !name.trim()}
-                >
-                  {busy ? "保存中…" : "保存人物"}
-                </button>
+                  <button
+                    type="submit"
+                    className="v2-pill-cta"
+                    disabled={busy || processing || !name.trim()}
+                  >
+                    {busy ? "保存中…" : "保存人物"}
+                  </button>
+                </div>
               </footer>
             </form>
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>
+
       <Dialog.Root
         open={!!confirmation}
         onOpenChange={(v) => {
@@ -255,63 +283,70 @@ export default function BotEditor({
         }}
       >
         <Dialog.Portal>
-          <Dialog.Overlay className="confirm-overlay" />
+          <Dialog.Overlay className="v2-dialog-overlay" />
           <Dialog.Content
-            className="confirm-dialog"
+            className="v2-modal-card v2-confirm-modal"
             role="alertdialog"
             onOpenAutoFocus={(e) => {
               e.preventDefault();
               cancel.current?.focus();
             }}
           >
-            <Dialog.Title>删除人物「{confirmation?.name}」？</Dialog.Title>
-            <Dialog.Description>
+            <Dialog.Title className="v2-settings-title">
+              删除人物「{confirmation?.name}」？
+            </Dialog.Title>
+            <Dialog.Description className="v2-pane-sub">
               人物资料、头像及其全部 {confirmation?.count}{" "}
-              段对话将从本机删除，无法在应用内撤销。其他人物和 Hino 不受影响。
+              段对话将从本机删除，无法在应用内撤销。其他人物与 Hino 不受影响。
             </Dialog.Description>
             {deleteError && (
               <p className="form-error" role="alert">
                 {deleteError}
               </p>
             )}
-            <div>
-              <button
-                ref={cancel}
-                className="secondary-button"
-                disabled={busy}
-                onClick={() => setConfirmation(null)}
-              >
-                取消
-              </button>
-              <button
-                className="danger-button"
-                disabled={busy}
-                onClick={async () => {
-                  if (!confirmation) return;
-                  setBusy(true);
-                  try {
-                    await useChat
-                      .getState()
-                      .removeBot(confirmation.id, confirmation.count);
-                    setConfirmation(null);
-                    onClose();
-                  } catch (e) {
-                    setDeleteError(String(e));
+            <div className="v2-form-footer">
+              <span />
+              <div className="v2-form-footer-left">
+                <button
+                  ref={cancel}
+                  type="button"
+                  className="v2-btn-ghost"
+                  disabled={busy}
+                  onClick={() => setConfirmation(null)}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="v2-pill-cta v2-pill-danger"
+                  disabled={busy}
+                  onClick={async () => {
+                    if (!confirmation) return;
+                    setBusy(true);
                     try {
-                      const count = await bridge.botConversationCount(
-                        confirmation.id,
-                      );
-                      setConfirmation({ ...confirmation, count });
-                    } catch {
-                      /* keep failure visible */
+                      await useChat
+                        .getState()
+                        .removeBot(confirmation.id, confirmation.count);
+                      setConfirmation(null);
+                      onClose();
+                    } catch (e) {
+                      setDeleteError(String(e));
+                      try {
+                        const count = await bridge.botConversationCount(
+                          confirmation.id,
+                        );
+                        setConfirmation({ ...confirmation, count });
+                      } catch {
+                        /* keep failure visible */
+                      }
+                    } finally {
+                      setBusy(false);
                     }
-                  } finally {
-                    setBusy(false);
-                  }
-                }}
-              >
-                {busy ? "正在删除…" : "确认删除人物"}
-              </button>
+                  }}
+                >
+                  {busy ? "正在删除…" : "确认删除"}
+                </button>
+              </div>
             </div>
           </Dialog.Content>
         </Dialog.Portal>
