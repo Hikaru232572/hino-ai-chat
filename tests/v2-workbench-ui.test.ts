@@ -79,7 +79,7 @@ describe("V2 Editorial Workbench UI components", () => {
     const html = renderToStaticMarkup(
       createElement(PlanBar, { messages: [msg], running: true }),
     );
-    expect(html).toContain("PLAN");
+    expect(html).toContain(t(useLocale.getInitialState().locale, "plan.title"));
     expect(html).toContain("生成方案（1/2）");
   });
 

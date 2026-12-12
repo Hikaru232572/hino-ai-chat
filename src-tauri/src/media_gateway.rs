@@ -1,6 +1,10 @@
-//! Redirect-free Magpie media transport. The host supplies a frozen route and
+//! Redirect-free media transport. The host supplies a frozen route and
 //! guards every poll of the HTTP future against changes in local authorization.
-use crate::model_operations::OPERATION_BODY_LIMIT;
+use crate::{
+    agent_models::{apply_upstream_auth, upstream_error_message, RuntimeModel},
+    model_operations::OPERATION_BODY_LIMIT,
+};
+use tokio_util::sync::CancellationToken;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use reqwest::{header, multipart::{Form, Part}, Response, StatusCode};
 use serde_json::{json, Value};
@@ -14,8 +18,13 @@ const IMAGE_RESPONSE_LIMIT: u64 = OPERATION_BODY_LIMIT / 3 * 4 + METADATA_LIMIT;
 
 pub(crate) struct MediaEndpoint {
     base: Url,
-    key: String,
+    auth: MediaAuth,
     client: reqwest::Client,
+}
+
+enum MediaAuth {
+    Magpie(String),
+    Direct(RuntimeModel),
 }
 
 pub(crate) struct MediaInput {
@@ -134,7 +143,27 @@ impl MediaEndpoint {
             .timeout(MEDIA_TIMEOUT)
             .build()
             .map_err(|_| "无法初始化媒体连接。".to_string())?;
-        Ok(Self { base, key, client })
+        Ok(Self { base, auth: MediaAuth::Magpie(key), client })
+    }
+
+    pub(crate) async fn direct(model: RuntimeModel, cancel: &CancellationToken) -> Result<Self, String> {
+        let base = direct_base(&model.base_url)?;
+        let client = crate::proxy::client_for_url(base.as_str(), cancel).await?;
+        Ok(Self { base, auth: MediaAuth::Direct(model), client })
+    }
+
+    fn image_route(&self, operation: &str) -> Url {
+        match self.auth {
+            MediaAuth::Direct(_) => image_url(self.base.clone(), operation),
+            MediaAuth::Magpie(_) => self.route(&["v1", "images", operation]),
+        }
+    }
+
+    fn authenticate(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match &self.auth {
+            MediaAuth::Magpie(key) => request.header("x-api-key", key),
+            MediaAuth::Direct(model) => apply_upstream_auth(request, model),
+        }
     }
 
     fn route(&self, segments: &[&str]) -> Url {
@@ -155,7 +184,13 @@ impl MediaEndpoint {
             .expect("HTTP(S) URL has a path")
             .push("");
         let target = base.join(reference).map_err(|_| "媒体下载地址无效。")?;
-        if target.origin() != self.base.origin()
+        let same_origin = target.origin() == self.base.origin();
+        let allowed = match self.auth {
+            MediaAuth::Magpie(_) => same_origin,
+            MediaAuth::Direct(_) => target.scheme() == "https"
+                || target.scheme() == "http" && same_origin && crate::api::loopback(&target),
+        };
+        if !allowed
             || !target.username().is_empty()
             || target.password().is_some()
             || target.fragment().is_some()
@@ -173,7 +208,7 @@ impl MediaEndpoint {
     ) -> Result<ImageResponse, SubmissionError> {
         let request = match input {
             Some(image) => multipart(
-                self.client.post(self.route(&["v1", "images", "edits"])),
+                self.client.post(self.image_route("edits")),
                 &[
                     ("model", model),
                     ("prompt", prompt),
@@ -185,7 +220,7 @@ impl MediaEndpoint {
             )?,
             None => self
                 .client
-                .post(self.route(&["v1", "images", "generations"]))
+                .post(self.image_route("generations"))
                 .json(&json!({"model": model, "prompt": prompt, "n": 1, "response_format": "b64_json"})),
         };
         let body = self.submit(request, IMAGE_RESPONSE_LIMIT).await?;
@@ -242,13 +277,23 @@ impl MediaEndpoint {
         request: reqwest::RequestBuilder,
         limit: u64,
     ) -> Result<Value, SubmissionError> {
-        let response = request
-            .header("x-api-key", &self.key)
+        let response = self.authenticate(request)
+            .timeout(MEDIA_TIMEOUT)
             .send()
             .await
             .map_err(|error| SubmissionError::unknown(network_error(error)))?;
-        if !response.status().is_success() {
-            return Err(SubmissionError::from_status(response.status()));
+        let status = response.status();
+        if !status.is_success() {
+            let mut failure = SubmissionError::from_status(status);
+            if let MediaAuth::Direct(model) = &self.auth {
+                if status.is_redirection() {
+                    return Err(failure);
+                }
+                let detail = response_detail(response, &model.api_key).await
+                    .map_err(SubmissionError::unknown)?;
+                failure.message = format!("{} HTTP {status} · {detail}", failure.message);
+            }
+            return Err(failure);
         }
         let bytes = bounded_body(response, limit)
             .await
@@ -258,10 +303,7 @@ impl MediaEndpoint {
     }
 
     pub(crate) async fn poll_video(&self, task_id: &str) -> Result<VideoProgress, String> {
-        let response = self
-            .client
-            .get(self.route(&["v1", "videos", task_id]))
-            .header("x-api-key", &self.key)
+        let response = self.authenticate(self.client.get(self.route(&["v1", "videos", task_id])))
             .timeout(VIDEO_POLL_TIMEOUT)
             .send()
             .await
@@ -293,17 +335,27 @@ impl MediaEndpoint {
         }
     }
 
-    pub(crate) async fn download(&self, url: Url, video: bool) -> Result<MediaOutput, String> {
+    pub(crate) async fn download(
+        &self, url: Url, video: bool, cancel: &CancellationToken,
+    ) -> Result<MediaOutput, String> {
         let url = self.result_url(url.as_str())?;
-        let response = self
-            .client
-            .get(url)
-            .header("x-api-key", &self.key)
-            .send()
-            .await
-            .map_err(network_error)?;
-        if !response.status().is_success() {
-            return Err(http_error(response.status()));
+        let request = match self.auth {
+            MediaAuth::Magpie(_) => self.authenticate(self.client.get(url)),
+            MediaAuth::Direct(_) => {
+                // Supplier download URLs can name a CDN. No model credential is sent.
+                crate::proxy::client_for_url(url.as_str(), cancel).await?.get(url)
+            }
+        };
+        let response = request.timeout(MEDIA_TIMEOUT).send().await.map_err(network_error)?;
+        let status = response.status();
+        if !status.is_success() {
+            if let MediaAuth::Direct(model) = &self.auth {
+                if !status.is_redirection() {
+                    let detail = response_detail(response, &model.api_key).await?;
+                    return Err(format!("HTTP {status} · {detail}"));
+                }
+            }
+            return Err(http_error(status));
         }
         let content_type = response
             .headers()
@@ -312,6 +364,37 @@ impl MediaEndpoint {
         let bytes = bounded_body(response, OPERATION_BODY_LIMIT).await?;
         MediaOutput::validated(bytes, video, content_type.as_deref())
     }
+}
+
+fn direct_base(address: &str) -> Result<Url, String> {
+    let base = crate::api::normalize_base(address)?;
+    let base = if let Some(prefix) = base.strip_suffix("/v1/messages") {
+        format!("{prefix}/v1")
+    } else {
+        base
+    };
+    Url::parse(&base).map_err(|_| "直连媒体地址无效。".into())
+}
+
+fn image_url(mut base: Url, operation: &str) -> Url {
+    let has_version = base.path().trim_end_matches('/').ends_with("/v1");
+    let mut path = base.path_segments_mut().expect("HTTP(S) URL has a path");
+    path.pop_if_empty();
+    if !has_version {
+        path.push("v1");
+    }
+    path.extend(["images", operation]);
+    drop(path);
+    base
+}
+
+pub(crate) fn direct_image_recipient(base: &str, operation: &str) -> Result<String, String> {
+    let segment = match operation {
+        crate::media_jobs::IMAGE_GENERATION => "generations",
+        crate::media_jobs::IMAGE_EDIT => "edits",
+        _ => return Err("直连模型仅支持图像生成和编辑。".into()),
+    };
+    Ok(image_url(direct_base(base)?, segment).to_string())
 }
 
 /// Use fixed part names and filenames without putting user text in part headers.
@@ -334,6 +417,12 @@ fn multipart(
         form.text((*field).to_string(), (*value).to_string())
     });
     Ok(request.multipart(form.part(file_part.to_string(), part)))
+}
+
+async fn response_detail(response: Response, key: &str) -> Result<String, String> {
+    let bytes = bounded_body(response, METADATA_LIMIT).await?;
+    let json = serde_json::from_slice::<Value>(&bytes).ok();
+    Ok(upstream_error_message(json.as_ref(), &bytes, key))
 }
 
 async fn bounded_body(mut response: Response, limit: u64) -> Result<Vec<u8>, String> {

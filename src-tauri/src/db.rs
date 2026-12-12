@@ -464,10 +464,26 @@ impl Db {
     }
 
     pub fn set_conversation_agent_model(&self, conversation_id: &str, agent_model_id: &str) -> Result<(), String> {
+        let tx = self.conn.unchecked_transaction().map_err(err)?;
+        self.set_conversation_agent_model_in(&tx, conversation_id, agent_model_id)?;
+        tx.commit().map_err(err)
+    }
+
+    pub(crate) fn set_conversation_agent_model_in(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        conversation_id: &str,
+        agent_model_id: &str,
+    ) -> Result<(), String> {
         self.validate_agent_target(agent_model_id)?;
-        if self.conn.execute("UPDATE conversations SET agent_model_id=? WHERE id=?",
+        let changed = self.conversation_agent_model_id(conversation_id)?.as_deref() != Some(agent_model_id);
+        if tx.execute("UPDATE conversations SET agent_model_id=? WHERE id=?",
             params![agent_model_id,conversation_id]).map_err(err)? == 0 {
             return Err("对话不存在。".into());
+        }
+        if changed {
+            tx.execute("UPDATE agent_contexts SET pending_cleanup=1 WHERE conversation_id=?", [conversation_id]).map_err(err)?;
+            tx.execute("DELETE FROM agent_sessions WHERE conversation_id=?", [conversation_id]).map_err(err)?;
         }
         Ok(())
     }

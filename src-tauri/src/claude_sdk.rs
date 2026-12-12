@@ -577,13 +577,16 @@ pub async fn dispatch(
         state.with_db(|db| db.register_sdk_context(prepared, &session, &root_text))?;
         session
     };
-    let (input, system_prompt) = crate::claude::turn_input(state, prepared, resume.is_some())?;
+    state.with_db(|db| db.bind_sdk_attachment_sources(prepared, &own_session))?;
+    let media = state.media_guidance(&prepared.conversation).await?;
+    let (input, system_prompt) =
+        crate::claude::turn_input(state, prepared, resume.is_some(), media.as_deref())?;
     if let Some(prompt) = submitted_prompt {
         let _ = prompt.set(input.clone());
     }
     let settings = json!({"autoMemoryEnabled": false, "fallbackModel":[]});
     let attachment_tools = state.with_db(|db| crate::attachment_agent::available(db, prepared))?;
-    let mut bridge = crate::memory_mcp::Bridge::start(attachment_tools, true).await?;
+    let mut bridge = crate::memory_mcp::Bridge::start(attachment_tools, media.is_some()).await?;
     let mut attachments = crate::attachment_agent::AttachmentTurn::new();
     let mut secrets = turn_secrets(&model.api_key, &bridge.config)?;
     secrets.push(local.1.to_string());
@@ -595,7 +598,7 @@ pub async fn dispatch(
         "configDir": root_text,
         "resume": resume,
         "sessionId": resume.is_none().then_some(&own_session),
-        "persistSession": prepared.allows_agent_resume() && !attachment_tools,
+        "persistSession": prepared.can_persist_and_resume(attachment_tools),
         "model": model.model,
         "effort": model.magpie.as_ref().and_then(|binding| binding.effort.as_deref()),
         "env": turn_config_env(&root_text, model, &prepared.conversation, local)?.into_iter()
@@ -872,13 +875,11 @@ pub async fn dispatch(
         }
     }
     .await;
-    if let Some(t) = tracker.as_mut() {
-        if let Ok(flushed) = state.with_db(|db| t.flush_pending(db)) {
-            for block in &flushed {
-                let _ = on_event(DispatchEvent::BlockUpsert(block));
-            }
-        }
-    }
+    let plan_status = if cancel.is_cancelled() { "stopped" }
+        else if outcome.is_err() { "error" } else { "done" };
+    let flushed = tracker.as_mut().map(|tracker| {
+        state.with_db(|db| tracker.flush_pending(db, plan_status))
+    }).transpose();
     // Give the bridge a short cancellation window to abort SDK and resolve cards.
     // This deadline applies only to cleanup, never to a running turn.
     let cancelled = cancel.is_cancelled();
@@ -910,6 +911,13 @@ pub async fn dispatch(
             state.with_db(|db| db.mark_sdk_context_pending(session))?;
         }
     }
+    if let Some(blocks) = flushed? {
+        if !cancelled {
+            for block in &blocks {
+                on_event(DispatchEvent::BlockUpsert(block))?;
+            }
+        }
+    }
     if cancelled {
         if let Some(error) = stop_error { return Err(redact(&error, &secrets)); }
         return Ok("stopped".into());
@@ -939,7 +947,7 @@ pub async fn dispatch(
         return Err("内嵌 Agent 返回的会话标识不匹配。".into());
     }
     state.with_db(|db| {
-        if attachment_tools || crate::memory::remote::contains_credential(&output.text) {
+        if crate::memory::remote::contains_credential(&output.text) {
             db.mark_sdk_context_pending(&session)
         } else {
             db.save_agent_session(prepared, &session, &fingerprint)

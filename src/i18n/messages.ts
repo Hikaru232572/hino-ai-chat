@@ -4,6 +4,9 @@ import type { OrbAccessoryId } from "../state/orbAppearance";
 export type MessageKey = keyof typeof ZH_MESSAGES;
 
 const ZH_MESSAGES = {
+  "plan.title": "计划",
+  "plan.progress": "已完成 {done}/{total} 步",
+  "plan.activeProgress": "{action}（{done}/{total}）",
   // Topbar
   "topbar.expandSidebar": "展开侧栏",
   "topbar.collapseSidebar": "收起侧栏",
@@ -133,6 +136,9 @@ const ZH_MESSAGES = {
 } as const;
 
 const JA_MESSAGES: Record<MessageKey, string> = {
+  "plan.title": "計画",
+  "plan.progress": "{done}/{total} ステップ完了",
+  "plan.activeProgress": "{action}（{done}/{total}）",
   // Topbar
   "topbar.expandSidebar": "サイドバーを開く",
   "topbar.collapseSidebar": "サイドバーを閉じる",
@@ -262,6 +268,9 @@ const JA_MESSAGES: Record<MessageKey, string> = {
 };
 
 const EN_MESSAGES: Record<MessageKey, string> = {
+  "plan.title": "Plan",
+  "plan.progress": "{done}/{total} steps complete",
+  "plan.activeProgress": "{action} ({done}/{total})",
   // Topbar
   "topbar.expandSidebar": "Expand sidebar",
   "topbar.collapseSidebar": "Collapse sidebar",

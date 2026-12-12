@@ -449,7 +449,7 @@ mod tests {
         let followup = fresh_prepared(&db, &prepared.conversation);
         let (recipient, _) = db.commit_context(&followup, "测试").unwrap();
         let state = crate::chat::AppState::new(Ok(db));
-        let (input, _) = crate::claude::turn_input(&state, &followup, false).unwrap();
+        let (input, _) = crate::claude::turn_input(&state, &followup, false, None).unwrap();
         assert!(input.contains(&task.id));
         assert!(!input.contains(&task.task));
 

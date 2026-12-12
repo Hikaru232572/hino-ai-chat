@@ -153,8 +153,12 @@ export default function MessageItem({
           ) : null}
 
           {(() => {
+            const unavailableMedia = new Set(
+              mediaJobs.filter((job) => job.status === "revoked").map((job) => job.id),
+            );
             const artifactBlocks = (m.blocks ?? []).filter(
-              (b) => b.kind === "artifact_ref",
+              (b) => b.kind === "artifact_ref" &&
+                !(typeof b.payload.mediaJobId === "string" && unavailableMedia.has(b.payload.mediaJobId)),
             );
             const coveredMediaIds = new Set(
               artifactBlocks
@@ -166,7 +170,7 @@ export default function MessageItem({
                 .filter(Boolean),
             );
             const remainingMediaJobs = mediaJobs.filter(
-              (job) => !coveredMediaIds.has(job.id),
+              (job) => job.status !== "committed" || !coveredMediaIds.has(job.id),
             );
             return (
               <>

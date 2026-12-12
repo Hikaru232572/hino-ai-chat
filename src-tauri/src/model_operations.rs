@@ -1,6 +1,9 @@
 //! Frozen host-owned plans and explicit approval for independent media operations.
 use crate::{
+    agent_models::RuntimeModel,
     chat::AppState,
+    magpie::ConnectionState,
+    magpie_state::{MagpieConfig, MagpieStatus},
     db::Db,
     media_jobs::{IMAGE_EDIT, IMAGE_GENERATION, VIDEO_GENERATE},
     model_capabilities::{self, OperationRoute},
@@ -9,6 +12,9 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
+
+const NO_IMAGE_ROUTE: &str = "当前对话模型未开启图像生成能力，且未连接可用的 Magpie 媒体通道。请在「模型与网关 → 高级选项」为支持标准生图接口的模型勾选「图像生成」，或配置 Magpie 媒体通道。";
+const NO_VIDEO_ROUTE: &str = "未连接可用的 Magpie 视频通道。请在「模型与网关」连接支持视频生成的 Magpie 模型。";
 
 pub const PLAN_TTL: Duration = Duration::from_secs(30 * 60);
 pub const OPERATION_BODY_LIMIT: u64 = 64 * 1024 * 1024;
@@ -113,6 +119,52 @@ pub(crate) struct MediaBinding {
     pub(crate) connection_revision: i64,
     pub(crate) kind: String,
     pub(crate) assets: Vec<FrozenAsset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    direct: Option<DirectBinding>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct DirectBinding {
+    entry_id: String,
+    account: String,
+    auth_mode: String,
+}
+
+pub(crate) enum MediaAccount {
+    Magpie(MagpieConfig),
+    Direct(RuntimeModel),
+}
+
+impl MediaAccount {
+    pub(crate) async fn endpoint(
+        self,
+        recipient: &str,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<crate::media_gateway::MediaEndpoint, String> {
+        use crate::media_gateway::MediaEndpoint;
+        match self {
+            Self::Magpie(config) => MediaEndpoint::new(recipient, config.agent_key(recipient)?),
+            Self::Direct(model) => MediaEndpoint::direct(model, cancel).await,
+        }
+    }
+}
+
+fn supports_media(model: &crate::magpie::MagpieModel, revision: i64, operation: &str) -> bool {
+    model_capabilities::resolve_magpie(model, revision, None).operations.iter().any(|op| {
+        op.operation_id == operation && op.available && op.route == OperationRoute::Media
+    })
+}
+
+fn image_operation(operation: &str) -> bool {
+    matches!(operation, IMAGE_GENERATION | IMAGE_EDIT)
+}
+
+fn direct_model(db: &Db, conversation: &str) -> Result<Option<RuntimeModel>, String> {
+    let Some(entry) = db.conversation_agent_model_id(conversation)? else { return Ok(None) };
+    let model = db.resolve_runtime_model(&entry)?;
+    Ok((model.provider != "magpie" && !model.base_url.is_empty()
+        && !crate::native::is_native_url(&model.base_url)
+        && model.profile.capabilities.image_gen).then_some(model))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -129,7 +181,21 @@ impl MediaBinding {
         conversation_id: &str,
         operation_id: &str,
         model: &str,
-    ) -> Result<crate::magpie_state::MagpieConfig, String> {
+    ) -> Result<MediaAccount, String> {
+        if let Some(direct) = &self.direct {
+            let selected = direct_model(db, conversation_id)?
+                .ok_or("当前对话模型已不支持此直连媒体操作。")?;
+            if !image_operation(operation_id)
+                || selected.entry_id != direct.entry_id || selected.model != model
+                || crate::media_gateway::direct_image_recipient(&selected.base_url, operation_id)? != self.recipient
+                || selected.profile.auth_mode != direct.auth_mode
+                || db.agent_operation_binding(&direct.entry_id)? != direct.account
+            {
+                return Err("直连媒体模型或接收方已经变化，请重新发起并确认。".into());
+            }
+            self.authorize_assets(db, conversation_id)?;
+            return Ok(MediaAccount::Direct(selected));
+        }
         let config = db.magpie_config()?;
         if config.revision != self.connection_revision {
             return Err("Magpie 连接设置已变化，请重新发起操作。".into());
@@ -140,14 +206,11 @@ impl MediaBinding {
         if metadata.kind.as_deref() != Some(&self.kind) {
             return Err("目录模型的类别发生变化。".into());
         }
-        let snapshot = model_capabilities::resolve_magpie(&metadata, config.revision, None);
-        if !snapshot.operations.iter().any(|op| {
-            op.operation_id == operation_id && op.available && op.route == OperationRoute::Media
-        }) {
+        if !supports_media(&metadata, config.revision, operation_id) {
             return Err("该媒体目录模型未声明此操作。".into());
         }
         self.authorize_assets(db, conversation_id)?;
-        Ok(config)
+        Ok(MediaAccount::Magpie(config))
     }
 
     pub(crate) fn authorize_assets(
@@ -208,6 +271,75 @@ fn read_frozen_file(item: &crate::attachments::ScopedAttachment) -> Result<Vec<u
 }
 
 impl AppState {
+    async fn media_magpie_status(&self) -> Result<MagpieStatus, String> {
+        let status = self.magpie_status()?;
+        if status.state == ConnectionState::Unchecked && status.url.is_some() {
+            self.refresh_magpie().await
+        } else {
+            Ok(status)
+        }
+    }
+
+    pub(crate) async fn media_guidance(&self, conversation: &str) -> Result<Option<String>, String> {
+        let direct = self.with_db(|db| direct_model(db, conversation))?.is_some();
+        let status = if direct { self.magpie_status()? } else { self.media_magpie_status().await? };
+        let mut routes = Vec::new();
+        for (operation, label) in [(IMAGE_GENERATION, "生图"), (IMAGE_EDIT, "改图"), (VIDEO_GENERATE, "生视频")] {
+            if direct && image_operation(operation) {
+                routes.push(format!("{label}走当前对话模型"));
+            } else if status.state == ConnectionState::Connected
+                && status.models.iter().any(|model| supports_media(model, status.connection_revision, operation))
+            {
+                routes.push(format!("{label}走 Magpie"));
+            }
+        }
+        Ok((!routes.is_empty()).then(|| routes.join("，")))
+    }
+
+    pub async fn select_media_operation_model(
+        &self,
+        conversation: &str,
+        operation: &str,
+        requested: Option<&str>,
+    ) -> Result<String, String> {
+        if !matches!(operation, IMAGE_GENERATION | IMAGE_EDIT | VIDEO_GENERATE) {
+            return Err("不支持的媒体操作。".into());
+        }
+        if requested.is_none() || requested.is_some_and(|value| value.starts_with("direct::")) {
+            if image_operation(operation) {
+                if let Some(model) = self.with_db(|db| direct_model(db, conversation))? {
+                    let reference = format!("direct::{}", model.entry_id);
+                    if requested.is_none_or(|value| value == reference) {
+                        return Ok(reference);
+                    }
+                }
+            }
+            if requested.is_some() {
+                return Err("指定的直连模型必须是当前对话模型，并已声明所需图像能力。".into());
+            }
+        }
+        if requested.is_some_and(|value| !value.starts_with("magpie::")) {
+            return Err("媒体模型引用必须使用 direct:: 或 magpie::。".into());
+        }
+        let status = self.media_magpie_status().await?;
+        if status.state == ConnectionState::Connected {
+            for model in &status.models {
+                if let Some(kind) = &model.kind {
+                    let reference = format!("magpie::{kind}::{}", model.id);
+                    if requested.is_none_or(|value| value == reference)
+                        && supports_media(model, status.connection_revision, operation)
+                    {
+                        return Ok(reference);
+                    }
+                }
+            }
+            if requested.is_some() {
+                return Err("指定的 Magpie 模型不在目录中或不支持此操作。".into());
+            }
+        }
+        Err(if operation == VIDEO_GENERATE { NO_VIDEO_ROUTE } else { NO_IMAGE_ROUTE }.into())
+    }
+
     pub fn plan_operation(
         &self,
         model_ref: &str,
@@ -216,11 +348,19 @@ impl AppState {
         prompt: &str,
         asset_ids: Vec<String>,
     ) -> Result<OperationPlan, String> {
-        let (kind, model) = model_ref
-            .strip_prefix("magpie::")
-            .and_then(|value| value.split_once("::"))
-            .filter(|(_, model)| !model.is_empty())
-            .ok_or("请选择媒体目录中的专用模型。")?;
+        let target = model_ref.strip_prefix("direct::");
+        let magpie = match target {
+            Some(_) => None,
+            None => {
+                let route = model_ref.strip_prefix("magpie::")
+                    .and_then(|value| value.split_once("::"))
+                    .filter(|(_, model)| !model.is_empty())
+                    .ok_or("请选择支持此操作的直连模型或 Magpie 媒体模型。")?;
+                let status = self.magpie_status()?;
+                let recipient = status.url.ok_or("Magpie 未返回网关地址，请先刷新目录。")?;
+                Some((route, recipient))
+            }
+        };
         let valid_count = match operation_id {
             IMAGE_GENERATION => asset_ids.is_empty(),
             IMAGE_EDIT => asset_ids.len() == 1,
@@ -233,17 +373,30 @@ impl AppState {
         if prompt.trim().is_empty() || prompt.chars().count() > 2000 || prompt.contains('\0') {
             return Err("媒体提示词需为 1–2000 个字符。".into());
         }
-        let status = self.magpie_status()?;
-        let recipient = status.url.ok_or("Magpie 未返回网关地址，请先刷新目录。")?;
-        let kind = kind.to_string();
-        let binding = self.with_db(|db| {
-            let mut binding = MediaBinding {
-                recipient,
-                connection_revision: db.magpie_config()?.revision,
-                kind: kind.clone(),
-                assets: Vec::new(),
+        let (binding, model) = self.with_db(|db| {
+            let (mut binding, model) = if let Some(entry) = target {
+                let model = direct_model(db, conversation_id)?
+                    .filter(|model| model.entry_id == entry && image_operation(operation_id))
+                    .ok_or("指定的直连模型必须是当前对话模型，并已声明所需图像能力。")?;
+                (MediaBinding {
+                    recipient: crate::media_gateway::direct_image_recipient(&model.base_url, operation_id)?,
+                    connection_revision: 0,
+                    kind: "image".into(),
+                    assets: Vec::new(),
+                    direct: Some(DirectBinding {
+                        entry_id: model.entry_id,
+                        account: db.agent_operation_binding(entry)?,
+                        auth_mode: model.profile.auth_mode,
+                    }),
+                }, model.model)
+            } else {
+                let ((kind, model), recipient) = magpie.ok_or("缺少 Magpie 媒体模型。")?;
+                (MediaBinding {
+                    recipient, connection_revision: db.magpie_config()?.revision,
+                    kind: kind.into(), assets: Vec::new(), direct: None,
+                }, model.to_owned())
             };
-            binding.authorize(db, conversation_id, operation_id, model)?;
+            binding.authorize(db, conversation_id, operation_id, &model)?;
             for asset_id in asset_ids {
                 let item = db.attachment_for_ai(conversation_id, &asset_id)?;
                 let metadata = AssetRef::from(&item.metadata);
@@ -257,14 +410,14 @@ impl AppState {
                     digest: format!("{:x}", Sha256::digest(read_frozen_file(&item)?)),
                 });
             }
-            Ok(binding)
+            Ok((binding, model))
         })?;
         let now = chrono::Utc::now().timestamp_millis();
         let plan = OperationPlan {
             plan_id: id(),
             operation_id: operation_id.to_string(),
-            model_id: model.to_string(),
-            kind: Some(kind),
+            model_id: model,
+            kind: Some(binding.kind.clone()),
             route: OperationRoute::Media,
             recipient: binding.recipient.clone(),
             prompt: prompt.to_string(),

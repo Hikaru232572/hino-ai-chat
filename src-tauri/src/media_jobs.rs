@@ -3,7 +3,7 @@
 use crate::{
     chat::AppState,
     db::Db,
-    media_gateway::{ImageResponse, MediaEndpoint, MediaOutput, VideoProgress},
+    media_gateway::{ImageResponse, MediaOutput, VideoProgress},
     model_operations::{MediaBinding, OperationApproval},
     models::{id, now},
 };
@@ -208,10 +208,8 @@ impl AppState {
             if external_cancel.is_cancelled() {
                 return Err("媒体提交已取消。".into());
             }
-            let config = binding.authorize(db, conversation, &plan.operation_id, &plan.model_id)?;
+            let account = binding.authorize(db, conversation, &plan.operation_id, &plan.model_id)?;
             let input = binding.load_input(db, conversation)?;
-            let endpoint =
-                MediaEndpoint::new(&binding.recipient, config.agent_key(&binding.recipient)?)?;
             let stamp = now();
             let job = MediaJob {
                 id: job_id,
@@ -239,10 +237,14 @@ impl AppState {
                 .map_err(|_| "无法记录媒体任务请求摘要。")?;
             let (job, claimed) =
                 db.claim_media_job(&job, binding, &crate::memory::content_digest(&payload))?;
-            Ok((job, claimed.then_some((endpoint, input))))
+            Ok((job, claimed.then_some((account, input))))
         })?;
-        let (job, Some((endpoint, input))) = claimed else {
+        let (job, Some((account, input))) = claimed else {
             return Ok(claimed.0);
+        };
+        let endpoint = match account.endpoint(&binding.recipient, external_cancel).await {
+            Ok(endpoint) => endpoint,
+            Err(error) => return self.transition_media(&job, MediaJobStatus::Failed, None, Some(&error)),
         };
         let cancel = (&io.cancel, external_cancel);
         if job.operation_id == VIDEO_GENERATE {
@@ -275,7 +277,7 @@ impl AppState {
             Ok(Ok(ImageResponse::Inline(output))) => output,
             Ok(Ok(ImageResponse::Url(url))) => {
                 match self
-                    .media_io(&job, binding, cancel, endpoint.download(url, false))
+                    .media_io(&job, binding, cancel, endpoint.download(url, false, external_cancel))
                     .await
                 {
                     Ok(Ok(output)) => output,
@@ -428,61 +430,50 @@ impl AppState {
                 db.transition_media_job(job, MediaJobStatus::Revoked, None, None, Some(&error))?;
                 return db.media_job(&job.id);
             }
+            let tx = db.conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            if !db.transition_media_job(job, MediaJobStatus::Committed, None, Some(&filename), None)? {
+                return Err("媒体任务状态已变化，无法提交产物。".into());
+            }
+            let (kind, mime_type, _) = crate::artifacts::classify_file(&path);
+            let action = match job.operation_id.as_str() {
+                VIDEO_GENERATE => "生成视频",
+                IMAGE_EDIT => "编辑图片",
+                _ => "生成图片",
+            };
+            let artifact = db.register_artifact(
+                &job.conversation_id, &job.bot_id, None, job.message_id.as_deref(),
+                kind, &format!("{action} · {filename}"), mime_type,
+                output.bytes.len() as u64, &filename, "media",
+            )?;
+            if let Some(message_id) = job.message_id.as_deref() {
+                let stamp = now();
+                db.upsert_message_block(&crate::models::MessageBlock {
+                    id: id(),
+                    message_id: message_id.to_owned(),
+                    run_id: None,
+                    seq: db.next_block_seq(message_id)?,
+                    kind: "artifact_ref".into(),
+                    status: "done".into(),
+                    payload: serde_json::json!({
+                        "artifactId": artifact.id,
+                        "kind": artifact.kind,
+                        "title": artifact.title,
+                        "mimeType": artifact.mime_type,
+                        "byteSize": artifact.byte_size,
+                        "storagePath": artifact.storage_path,
+                        "sourceKind": artifact.source_kind,
+                        "version": artifact.version,
+                        "mediaJobId": job.id,
+                    }),
+                    created_at: stamp.clone(),
+                    updated_at: stamp,
+                })?;
+            }
             temp.persist(&path).map_err(|_| "无法完成媒体产物保存。")?;
-            let committed = db.transition_media_job(
-                job,
-                MediaJobStatus::Committed,
-                None,
-                Some(&filename),
-                None,
-            );
-            if !matches!(committed, Ok(true)) {
-                let _ = std::fs::remove_file(&path);
-                committed?;
-            } else {
-                let (kind, mime_type, _) = crate::artifacts::classify_file(&path);
-                let title = match job.operation_id.as_str() {
-                    VIDEO_GENERATE => format!("生成视频 · {}", filename),
-                    IMAGE_EDIT => format!("编辑图片 · {}", filename),
-                    _ => format!("生成图片 · {}", filename),
-                };
-                if let Ok(artifact) = db.register_artifact(
-                    &job.conversation_id,
-                    &job.bot_id,
-                    None,
-                    job.message_id.as_deref(),
-                    kind,
-                    &title,
-                    mime_type,
-                    output.bytes.len() as u64,
-                    &filename,
-                    "media",
-                ) {
-                    if let Some(message_id) = job.message_id.as_deref() {
-                        if let Ok(seq) = db.next_block_seq(message_id) {
-                            let stamp = now();
-                            let block = crate::models::MessageBlock {
-                                id: id(),
-                                message_id: message_id.to_owned(),
-                                run_id: None,
-                                seq,
-                                kind: "artifact_ref".into(),
-                                status: "done".into(),
-                                payload: serde_json::json!({
-                                    "artifactId": artifact.id,
-                                    "kind": artifact.kind,
-                                    "title": artifact.title,
-                                    "mimeType": artifact.mime_type,
-                                    "byteSize": artifact.byte_size,
-                                    "mediaJobId": job.id,
-                                }),
-                                created_at: stamp.clone(),
-                                updated_at: stamp,
-                            };
-                            let _ = db.upsert_message_block(&block);
-                        }
-                    }
-                }
+            if let Err(error) = tx.commit() {
+                std::fs::remove_file(&path)
+                    .map_err(|cleanup| format!("提交媒体产物失败：{error}；清理文件失败：{cleanup}"))?;
+                return Err(error.to_string());
             }
             db.media_job(&job.id)
         })
@@ -511,7 +502,7 @@ impl AppState {
         })
     }
 
-    fn authorize_media_output(db: &Db, stored: &StoredMediaJob) -> Result<(), String> {
+    pub(crate) fn authorize_media_output(db: &Db, stored: &StoredMediaJob) -> Result<(), String> {
         db.conversation_bot(&stored.job.conversation_id)?;
         if let Some(binding) = &stored.binding {
             binding.authorize_assets(db, &stored.job.conversation_id)?;
@@ -579,13 +570,11 @@ impl AppState {
                 Some("视频任务缺少原接收方授权或远端任务 ID。"),
             );
         };
-        let endpoint = self.with_media_db(|db| {
-            let config =
-                binding.authorize(db, &job.conversation_id, &job.operation_id, &job.model_ref)?;
-            MediaEndpoint::new(&binding.recipient, config.agent_key(&binding.recipient)?)
+        let account = self.with_media_db(|db| {
+            binding.authorize(db, &job.conversation_id, &job.operation_id, &job.model_ref)
         });
-        let endpoint = match endpoint {
-            Ok(endpoint) => endpoint,
+        let endpoint = match account {
+            Ok(account) => account.endpoint(&binding.recipient, external_cancel).await?,
             Err(error) => {
                 return self.transition_media(&job, MediaJobStatus::Revoked, None, Some(&error))
             }
@@ -625,7 +614,7 @@ impl AppState {
                     return Ok(job);
                 }
                 match self
-                    .media_io(&job, binding, cancel, endpoint.download(url, true))
+                    .media_io(&job, binding, cancel, endpoint.download(url, true, external_cancel))
                     .await
                 {
                     Ok(Ok(output)) => self.publish_media_output(&job, binding, cancel, output),

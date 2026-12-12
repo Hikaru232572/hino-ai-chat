@@ -13,6 +13,7 @@ import {
 import BotEditor from "./components/BotEditor";
 import Composer from "./components/chat/Composer";
 import MessageList from "./components/chat/MessageList";
+import PlanBar from "./components/chat/PlanBar";
 import WorkspaceDialog from "./components/chat/WorkspaceDialog";
 import ConversationSearch from "./components/ConversationSearch";
 import CommandPalette from "./components/layout/CommandPalette";
@@ -447,6 +448,7 @@ export default function App() {
             </div>
           )}
 
+          <PlanBar key={s.current} messages={messages} running={!!currentActive} />
           <MessageList
             scrollerRef={scroller}
             messages={messages}

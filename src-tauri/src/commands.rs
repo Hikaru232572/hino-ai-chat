@@ -507,20 +507,6 @@ fn media_routes(state: &AppState) -> Result<Vec<MediaRouteOption>, String> {
     Ok(routes)
 }
 
-impl AppState {
-    pub(crate) fn select_media_operation_model(
-        &self,
-        operation: &str,
-        requested_model: Option<&str>,
-    ) -> Result<String, String> {
-        media_routes(self)?.into_iter()
-            .find(|route| route.operation_id == operation
-                && requested_model.is_none_or(|model| model == route.model_ref))
-            .map(|route| route.model_ref)
-            .ok_or("当前目录没有符合要求的专用媒体模型，请先刷新。".into())
-    }
-}
-
 pub(crate) async fn confirm_operation(app: &AppHandle, title: &str, summary: String) -> Result<(), String> {
     let (send, receive) = tokio::sync::oneshot::channel();
     let mut dialog = app.dialog().message(summary).title(title).buttons(MessageDialogButtons::OkCancel);

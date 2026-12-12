@@ -13,7 +13,7 @@ import {
 import { useWorkbench } from "../../state/workbench";
 import type { MessageBlock } from "../../types";
 
-const TIMELINE_KINDS = new Set(["thinking", "tool_call", "approval", "plan"]);
+const TIMELINE_KINDS = new Set(["thinking", "tool_call", "approval"]);
 
 function shortToolName(name: string): string {
   if (name.startsWith("mcp__hino_memory__")) {

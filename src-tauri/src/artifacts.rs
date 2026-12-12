@@ -42,6 +42,24 @@ pub struct WorkspaceListing {
     pub truncated: bool,
 }
 
+fn message_block_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageBlock> {
+                let raw: String = r.get(6)?;
+                let payload = serde_json::from_str(&raw).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(error))
+                })?;
+                Ok(MessageBlock {
+                    id: r.get(0)?,
+                    message_id: r.get(1)?,
+                    run_id: r.get(2)?,
+                    seq: r.get(3)?,
+                    kind: r.get(4)?,
+                    status: r.get(5)?,
+                    payload,
+                    created_at: r.get(7)?,
+                    updated_at: r.get(8)?,
+                })
+}
+
 pub fn classify_file(path: &Path) -> (&'static str, &'static str, Option<&'static str>) {
     let ext = path
         .extension()
@@ -274,6 +292,20 @@ impl Db {
         Ok(())
     }
 
+    pub(crate) fn upsert_plan_block(&self, block: &MessageBlock) -> Result<(), String> {
+        let tx = self.conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        self.upsert_message_block(block)?;
+        if let Some(run_id) = &block.run_id {
+            let payload = serde_json::to_string(&block.payload).map_err(|e| e.to_string())?;
+            if tx.execute("UPDATE agent_runs SET plan_json=? WHERE id=? AND assistant_message_id=?",
+                params![payload, run_id, block.message_id]).map_err(|e| e.to_string())? != 1
+            {
+                return Err("计划所属的 Agent 运行记录不存在。".into());
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+
     pub fn populate_message_blocks(&self, messages: &mut [Message]) -> Result<(), String> {
         if messages.is_empty() {
             return Ok(());
@@ -288,21 +320,7 @@ impl Db {
         let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
         let ids: Vec<&str> = messages.iter().map(|m| m.id.as_str()).collect();
         let rows = stmt
-            .query_map(rusqlite::params_from_iter(ids.iter().copied()), |r| {
-                let raw: String = r.get(6)?;
-                let payload = serde_json::from_str(&raw).unwrap_or(Value::Null);
-                Ok(MessageBlock {
-                    id: r.get(0)?,
-                    message_id: r.get(1)?,
-                    run_id: r.get(2)?,
-                    seq: r.get(3)?,
-                    kind: r.get(4)?,
-                    status: r.get(5)?,
-                    payload,
-                    created_at: r.get(7)?,
-                    updated_at: r.get(8)?,
-                })
-            })
+            .query_map(rusqlite::params_from_iter(ids.iter().copied()), message_block_from_row)
             .map_err(|e| e.to_string())?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|e| e.to_string())?;
@@ -461,6 +479,25 @@ impl Db {
             .ok_or_else(|| "产物不存在或已删除。".into())
     }
 
+    pub(crate) fn media_artifact_events(
+        &self, job: &crate::media_jobs::MediaJob,
+    ) -> Result<(Artifact, MessageBlock), String> {
+        let output = job.output_path.as_deref().ok_or("已完成的媒体任务缺少产物路径。")?;
+        let message = job.message_id.as_deref().ok_or("媒体任务未绑定本轮消息。")?;
+        let block = self.conn.query_row(
+            "SELECT id,message_id,run_id,seq,kind,status,payload_json,created_at,updated_at
+             FROM message_blocks WHERE message_id=? AND kind='artifact_ref'
+             AND json_extract(payload_json,'$.mediaJobId')=?",
+            params![message, job.id], message_block_from_row,
+        ).map_err(|e| format!("无法读取媒体产物块：{e}"))?;
+        let artifact_id = block.payload["artifactId"].as_str().ok_or("媒体产物块缺少产物标识。")?;
+        let artifact = self.get_artifact(artifact_id)?;
+        if artifact.storage_path != output {
+            return Err("媒体产物与任务路径不匹配。".into());
+        }
+        Ok((artifact, block))
+    }
+
     pub fn resolve_artifact_path(&self, artifact: &Artifact) -> Result<PathBuf, String> {
         match artifact.source_kind.as_str() {
             "managed" => {
@@ -469,6 +506,12 @@ impl Db {
                 ensure_within(&root, &root.join(rel))
             }
             "media" => {
+                let job_id: String = self.conn.query_row(
+                    "SELECT id FROM media_jobs WHERE conversation_id=? AND output_path=? AND status='committed'",
+                    params![artifact.conversation_id, artifact.storage_path], |row| row.get(0),
+                ).map_err(|error| format!("找不到产物对应的已完成媒体任务：{error}"))?;
+                let stored = self.stored_media_job(&job_id)?;
+                crate::chat::AppState::authorize_media_output(self, &stored)?;
                 let root = self.media_output_dir()?;
                 let rel = valid_rel_path(&artifact.storage_path)?;
                 ensure_within(&root, &root.join(rel))

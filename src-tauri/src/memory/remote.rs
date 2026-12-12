@@ -148,10 +148,11 @@ impl Db {
         bot: &str,
         model: &str,
         conversation: Option<&str>,
+        has_current_attachments: bool,
     ) -> Result<RemoteChatPolicy, String> {
         let (id, route, _) = self.chat_memory_route(model, conversation)?;
         let attachment_history = if model == crate::claude::MODEL {
-            conversation.map(|conv| self.conversation_has_attachment_sources(conv)).transpose()?.unwrap_or(false)
+            has_current_attachments || conversation.map(|conv| self.conversation_has_attachment_sources(conv)).transpose()?.unwrap_or(false)
         } else {
             false
         };

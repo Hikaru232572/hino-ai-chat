@@ -324,3 +324,180 @@ fn sdk_block_tracker_persists_redacted_blocks_and_workspace_artifacts() {
     assert_eq!(msg.blocks[1].kind, "approval");
     assert_eq!(msg.blocks[4].kind, "artifact_ref");
 }
+
+fn plan_fixture() -> (Db, SdkBlockTracker, String) {
+    let db = Db::memory().unwrap();
+    let conversation = db.new_conversation(None).unwrap().id;
+    let (assistant, _, _, _) = db.start_turn(&conversation, "claude-code", "Plan fixture").unwrap();
+    let run = "plan-fixture";
+    db.create_agent_run(run, &conversation, "hino", &assistant, "claude", "Fixture").unwrap();
+    let tracker = SdkBlockTracker::new(&db, assistant, Some(run.into()), conversation.clone(), "hino".into(), std::env::temp_dir()).unwrap();
+    (db, tracker, conversation)
+}
+
+fn plan_use(name: &str, id: &str, input: serde_json::Value) -> serde_json::Value {
+    json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":id,"name":name,"input":input}]}})
+}
+
+fn plan_result(id: &str, value: serde_json::Value) -> serde_json::Value {
+    json!({"type":"user","tool_use_result":value,"message":{"content":[{"type":"tool_result","tool_use_id":id,"content":"done"}]}})
+}
+
+#[test]
+fn todo_write_updates_one_redacted_plan_block_and_the_run() {
+    let (db, mut tracker, conversation) = plan_fixture();
+    let secrets = ["fixture-secret".to_string()];
+    let first = tracker.handle_sdk_event(&db, &plan_use("TodoWrite", "first", json!({"todos":[
+        {"content":"Step A","status":"in_progress","activeForm":"Working on A"},
+        {"content":"Step B","status":"pending"},
+        {"content":"Step C","status":"pending"}
+    ]})), &secrets).unwrap().0;
+    assert_eq!(first.len(), 1);
+    let second = tracker.handle_sdk_event(&db, &plan_use("TodoWrite", "second", json!({"todos":[
+        {"content":"Step A","status":"completed"},
+        {"content":"Step B","status":"completed"},
+        {"content":"Step C fixture-secret","status":"in_progress","activeForm":"Working on fixture-secret"}
+    ]})), &secrets).unwrap().0;
+    assert_eq!(second.len(), 1);
+    assert_eq!(first[0].id, second[0].id);
+    let plan = &second[0];
+    assert_eq!(plan.payload["todos"][2]["activeForm"], "Working on <redacted>");
+    assert!(!plan.payload.to_string().contains("fixture-secret"));
+    assert_eq!(db.list_agent_runs(&conversation).unwrap()[0].plan_json.as_ref(), Some(&plan.payload));
+    let row = db.messages(&conversation, None).unwrap().pop().unwrap();
+    assert_eq!(row.blocks.len(), 1);
+    assert_eq!(row.blocks[0].payload, plan.payload);
+    let finished = tracker.handle_sdk_event(&db, &json!({"type":"result","subtype":"success"}), &[]).unwrap().0;
+    assert_eq!(finished[0].status, "done");
+    assert_eq!(finished[0].id, plan.id);
+}
+
+#[test]
+fn task_updates_follow_the_assigned_id_through_deletion() {
+    let (db, mut tracker, _) = plan_fixture();
+    let call = plan_use("TaskCreate", "create", json!({"subject":"Run tests","activeForm":"Running tests"}));
+    let initial = tracker.handle_sdk_event(&db, &call, &[]).unwrap().0;
+    assert_eq!(initial[0].payload["todos"][0]["status"], "pending");
+    let assigned = tracker.handle_sdk_event(&db, &plan_result("create", json!({"task":{"id":"42"}})), &[]).unwrap().0;
+    assert_eq!(assigned[0].payload["todos"][0]["id"], "42");
+    for status in ["in_progress", "completed", "deleted"] {
+        let call = plan_use("TaskUpdate", status, json!({"taskId":"42","status":status,"subject":"Run suite"}));
+        assert!(tracker.handle_sdk_event(&db, &call, &[]).unwrap().0.is_empty());
+        let updates = tracker.handle_sdk_event(&db, &plan_result(status, json!({})), &[]).unwrap().0;
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].id, initial[0].id);
+        if status == "deleted" {
+            assert_eq!(updates[0].payload["todos"], json!([]));
+        } else {
+            assert_eq!(updates[0].payload["todos"][0]["content"], "Run suite");
+            assert_eq!(updates[0].payload["todos"][0]["status"], status);
+        }
+    }
+}
+
+#[test]
+fn exit_plan_mode_markdown_upgrades_to_structured_steps() {
+    let (db, mut tracker, _) = plan_fixture();
+    let first = tracker.handle_sdk_event(&db, &plan_use("ExitPlanMode", "exit",
+        json!({"plan":"- Test fixture-secret\n- Build"})), &["fixture-secret".into()]).unwrap().0;
+    assert_eq!(first[0].kind, "plan");
+    assert_eq!(first[0].payload, json!({"source":"exit_plan_mode","plan":"- Test <redacted>\n- Build"}));
+    let second = tracker.handle_sdk_event(&db, &plan_use("TodoWrite", "todos",
+        json!({"todos":[{"content":"Build","status":"pending"}]})), &[]).unwrap().0;
+    assert_eq!(second[0].id, first[0].id);
+    assert_eq!(second[0].payload["todos"][0]["content"], "Build");
+}
+
+
+#[test]
+fn malformed_plan_calls_are_visible_without_replacing_the_plan() {
+    let (db, mut tracker, conversation) = plan_fixture();
+    let original = tracker
+        .handle_sdk_event(
+            &db,
+            &plan_use("TodoWrite", "original", json!({
+                "todos":[{"id":"7","content":"Keep this step","status":"in_progress"}]
+            })),
+            &[],
+        )
+        .unwrap().0.remove(0);
+
+    for (call_id, name, input) in [
+        ("bad-todo", "TodoWrite", json!({"todos":[
+            {"content":"Do not publish this step","status":"completed"},
+            {"content":"Invalid status","status":"waiting"}
+        ]})),
+        ("missing-todos", "TodoWrite", json!({})),
+        ("bad-create", "TaskCreate", json!({"activeForm":"Missing subject"})),
+        ("missing-id", "TaskUpdate", json!({"status":"completed"})),
+        ("bad-update", "TaskUpdate", json!({"taskId":"7","status":"waiting"})),
+    ] {
+        let (blocks, _) = tracker
+            .handle_sdk_event(&db, &plan_use(name, call_id, input.clone()), &[])
+            .unwrap();
+        assert_eq!(blocks.len(), 1);
+        let call = &blocks[0];
+        assert_eq!(call.kind, "tool_call");
+        assert_eq!(call.status, "running");
+        assert_eq!(call.payload["toolName"], name);
+        assert_eq!(call.payload["input"], input);
+
+        let (result, _) = tracker.handle_sdk_event(&db, &json!({
+            "type":"user",
+            "message":{"content":[{
+                "type":"tool_result","tool_use_id":call_id,"is_error":true,
+                "content":"SDK rejected malformed arguments"
+            }]}
+        }), &[]).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].id, call.id);
+        assert_eq!(result[0].status, "error");
+        assert_eq!(result[0].payload["isError"], true);
+        assert_eq!(result[0].payload["output"], "SDK rejected malformed arguments");
+    }
+
+    let assistant = db.messages(&conversation, None).unwrap().pop().unwrap();
+    assert_eq!(assistant.blocks.len(), 6);
+    let plans: Vec<_> = assistant.blocks.iter().filter(|block| block.kind == "plan").collect();
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0].id, original.id);
+    assert_eq!(plans[0].payload, original.payload);
+    assert_eq!(db.list_agent_runs(&conversation).unwrap()[0].plan_json.as_ref(), Some(&original.payload));
+    assert!(assistant.blocks.iter().filter(|block| block.kind == "tool_call").all(|block| block.status == "error"));
+}
+
+#[test]
+fn concurrent_task_create_results_without_external_ids_keep_call_ids() {
+    let (db, mut tracker, conversation) = plan_fixture();
+    for (id, subject) in [("create-a", "First task"), ("create-b", "Second task")] {
+        tracker.handle_sdk_event(
+            &db,
+            &plan_use("TaskCreate", id, json!({"subject":subject})),
+            &[],
+        ).unwrap();
+    }
+    let (blocks, _) = tracker.handle_sdk_event(&db, &json!({
+        "type":"user",
+        "tool_use_result":{"task":{"id":"not-associated-with-an-individual-result"}},
+        "message":{"content":[
+            {"type":"tool_result","tool_use_id":"create-a","content":"Created"},
+            {"type":"tool_result","tool_use_id":"create-b","content":[{"type":"text","text":"Task saved"}]}
+        ]}
+    }), &[]).unwrap();
+    assert!(blocks.is_empty());
+
+    let assistant = db.messages(&conversation, None).unwrap().pop().unwrap();
+    assert_eq!(assistant.blocks.len(), 1);
+    let plan = &assistant.blocks[0];
+    assert_eq!(plan.kind, "plan");
+    assert_eq!(plan.payload["todos"][0]["id"], "create-a");
+    assert_eq!(plan.payload["todos"][1]["id"], "create-b");
+    assert_eq!(plan.payload["todos"][0]["content"], "First task");
+    assert_eq!(plan.payload["todos"][1]["content"], "Second task");
+    assert_eq!(db.list_agent_runs(&conversation).unwrap()[0].plan_json.as_ref(), Some(&plan.payload));
+
+    let (blocks, _) = tracker.handle_sdk_event(&db, &json!({"type":"result","subtype":"success"}), &[]).unwrap();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].id, plan.id);
+    assert_eq!(blocks[0].status, "done");
+}

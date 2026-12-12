@@ -343,7 +343,7 @@ impl Db {
         submission: AttachmentSubmission,
     ) -> Result<PreparedContext, ContextError> {
         let bot = self.conversation_bot(conv).map_err(|_| ContextError::Stale)?;
-        let policy = self.remote_chat_policy(&bot, model, Some(conv)).map_err(|_| ContextError::Invalid)?;
+        let policy = self.remote_chat_policy(&bot, model, Some(conv), !submission.ids.is_empty()).map_err(|_| ContextError::Invalid)?;
         let mut input = self.context_input_with_history(conv, model, text, policy.grant.is_some())?;
         fn protected(source: &Material) -> bool {
             use crate::memory::remote::contains_credential;
@@ -455,11 +455,20 @@ impl Db {
         for ids in raw_turns {
             let messages: Vec<_> = ids.iter().filter_map(|id| legal.remove(id)).collect();
             if messages.len() != 2 || messages[0].role != "user" || messages[1].role != "assistant"
-                || messages.iter().any(|message| {
-                    (!allow_attachment_history && self.message_has_attachment_sources(&message.id).unwrap_or(true))
-                        || !self.attachment_sources_valid(conv, &message.id).unwrap_or(false)
-                })
             {
+                filtered += 1;
+                continue;
+            }
+            let mut allowed = true;
+            for message in &messages {
+                if (!allow_attachment_history && self.message_has_attachment_sources(&message.id).map_err(|_| ContextError::Invalid)?)
+                    || !self.attachment_sources_valid(conv, &message.id).map_err(|_| ContextError::Invalid)?
+                {
+                    allowed = false;
+                    break;
+                }
+            }
+            if !allowed {
                 filtered += 1;
                 continue;
             }
@@ -495,7 +504,7 @@ impl Db {
     pub fn validate_context(&self, p: &PreparedContext) -> Result<(), ContextError> {
         let store = self.memory_store();
         if let Some(policy) = &p.remote {
-            let current = self.remote_chat_policy(p.scope.id(), &p.model, Some(&p.conversation)).map_err(|_| ContextError::Stale)?;
+            let current = self.remote_chat_policy(p.scope.id(), &p.model, Some(&p.conversation), !p.attachment_ids().is_empty()).map_err(|_| ContextError::Stale)?;
             if current.route_digest != policy.route_digest
                 || (policy.grant.is_some() && policy.grant != current.grant)
             {

@@ -24,7 +24,7 @@ pub(crate) fn is_attachment_tool(name: &str) -> bool {
     matches!(name, LIST | READ)
 }
 
-fn permitted(prepared: &PreparedContext, id: &str) -> bool {
+pub(crate) fn permitted(prepared: &PreparedContext, id: &str) -> bool {
     prepared.allows_remote_history()
         || prepared
             .attachment_ids()
@@ -393,6 +393,136 @@ mod tests {
         assert!(!prepared.allows_remote_history(), "un-granted receiver must not get history");
         assert!(permitted(&prepared, &current));
         assert!(!permitted(&prepared, &crate::models::id()));
+    }
+
+    #[tokio::test]
+    async fn attachment_continuations_require_live_history_consent() {
+        use crate::{
+            attachments::{AttachmentSubmission, StagedAttachment},
+            db::Db,
+            models::{id, AgentModelInput},
+        };
+        const MODEL: &str = crate::claude::MODEL;
+        const FINGERPRINT: &str = "attachment-test-config";
+        for revoke in ["source", "delete", "grant", "model", "never_granted"] {
+            let root = tempfile::tempdir().unwrap();
+            let db = Db::open(&root.path().join("chat.sqlite")).unwrap();
+            let model = AgentModelInput {
+                id: None, name: "Fixture".into(), provider: "custom".into(),
+                base_url: "http://127.0.0.1:9".into(), model_id: "mock".into(),
+                api_key: None, profile: Default::default(),
+            };
+            db.save_agent_model(model.clone()).unwrap();
+            let conversation = db.new_conversation(None).unwrap().id;
+            let granted = revoke != "never_granted";
+            if granted {
+                let preview = db.memory_chat_authorization("hino", MODEL).unwrap();
+                db.set_memory_chat_authorization("hino", MODEL, Some(&preview.confirmation)).unwrap();
+            }
+            let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap();
+            let state = AppState::new(Ok(db));
+            let session = id();
+            let mut first_asset = String::new();
+            let mut first_source = String::new();
+            let mut old_path: Option<PathBuf> = None;
+            for step in 0..if granted { 3 } else { 1 } {
+                let request_id = id();
+                let cancel = CancellationToken::new();
+                state.begin_submission(&request_id, &conversation, cancel.clone()).unwrap();
+                let (prepared, assistant, user, new_asset) = state.with_db(|db| {
+                    let mut new_asset = None;
+                    let mut submission = AttachmentSubmission::default();
+                    if step != 1 {
+                        let name = format!("fixture-{step}.png");
+                        let staged = StagedAttachment::from_bytes(&db.attachment_storage()?, &name, &png)?;
+                        let asset = db.publish_attachment("hino", "draft", staged)?;
+                        submission.ids.push(asset.id.clone());
+                        submission.draft_id = Some("draft".into());
+                        new_asset = Some(asset);
+                    }
+                    let prepared = db.prepare_remote_submission(&conversation, MODEL, "Check file", None, submission)
+                        .map_err(|e| e.to_string())?;
+                    let (assistant, _, user) = db.commit_submission(&prepared, "Fixture")?;
+                    assert_eq!(available(db, &prepared)?, granted || step == 0);
+                    assert_eq!(prepared.can_persist_and_resume(true), granted);
+                    let resume = db.take_sdk_session(&prepared, FINGERPRINT)?;
+                    if step == 0 {
+                        assert!(resume.is_none());
+                        db.register_sdk_context(&prepared, &session, "test-root")?;
+                    } else {
+                        assert_eq!(resume.as_deref(), Some(session.as_str()));
+                    }
+                    db.bind_sdk_attachment_sources(&prepared, &session)?;
+                    Ok((std::sync::Arc::new(prepared), assistant, user, new_asset))
+                }).unwrap();
+                state.register_context(&request_id, prepared.clone()).unwrap();
+                if step == 0 {
+                    first_asset = new_asset.as_ref().unwrap().id.clone();
+                    first_source = user;
+                }
+                if step == 2 {
+                    let (prompt, system) = crate::claude::turn_input(&state, &prepared, true, None).unwrap();
+                    let asset = new_asset.as_ref().unwrap();
+                    assert!(prompt.contains(&asset.id) && prompt.contains(&asset.name));
+                    assert!(system.contains("临时路径只在本轮有效"));
+                }
+                let mut turn = AttachmentTurn::new();
+                let read_assets = if step == 2 {
+                    vec![&first_asset, &new_asset.as_ref().unwrap().id]
+                } else {
+                    vec![&first_asset]
+                };
+                for asset in read_assets.into_iter().filter(|_| revoke != "source") {
+                    let call = Call {
+                        name: READ.into(), args: json!({"attachment_id":asset}),
+                        reply: tokio::sync::oneshot::channel().0,
+                    };
+                    let reply = turn.call(&state, &prepared, &session, &call, &cancel).await.unwrap();
+                    let path = PathBuf::from(reply["filePath"].as_str().unwrap());
+                    assert_eq!(std::fs::read(&path).unwrap(), png);
+                    if let Some(previous) = &old_path {
+                        assert!(!previous.exists());
+                        assert_ne!(&path, previous);
+                    }
+                    if step == 0 {
+                        old_path = Some(path);
+                    }
+                }
+                drop(turn);
+                state.with_db(|db| {
+                    db.save_agent_session(&prepared, &session, FINGERPRINT)?;
+                    db.finish(&assistant, "Read", "complete", None)
+                }).unwrap();
+                state.release(&request_id);
+            }
+
+            // Inspect the retirement marker before the idle cleanup consumes it.
+            let lock = state.db.lock().unwrap();
+            let db = lock.as_ref().unwrap();
+            match revoke {
+                "source" => {
+                    assert_eq!(db.conn.execute("UPDATE message_ai_state SET ai_allowed=0 WHERE message_id=?", [&first_source]).unwrap(), 1);
+                    let pending: bool = db.conn.query_row("SELECT pending_cleanup FROM agent_contexts WHERE session_id=?",
+                        [&session], |row| row.get(0)).unwrap();
+                    assert!(pending, "source revocation must invalidate unread attachment metadata immediately");
+                }
+                "delete" => {
+                    db.conn.execute("DELETE FROM messages WHERE id=?", [&first_source]).unwrap();
+                }
+                "grant" => { db.set_memory_chat_authorization("hino", MODEL, None).unwrap(); }
+                "model" => {
+                    let other = db.save_agent_model(AgentModelInput { model_id: "other".into(), ..model }).unwrap();
+                    db.set_conversation_agent_model(&conversation, &other.id).unwrap();
+                }
+                "never_granted" => {}
+                _ => unreachable!(),
+            }
+            let next = db.prepare_remote_chat(&conversation, MODEL, "Next", None).unwrap();
+            assert!(db.take_sdk_session(&next, FINGERPRINT).unwrap().is_none(), "{revoke}");
+            let pending: bool = db.conn.query_row("SELECT pending_cleanup FROM agent_contexts WHERE session_id=?",
+                [&session], |row| row.get(0)).unwrap();
+            assert!(pending, "{revoke}");
+        }
     }
 
     #[test]

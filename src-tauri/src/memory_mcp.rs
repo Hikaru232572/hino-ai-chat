@@ -70,18 +70,16 @@ impl Bridge {
                 eprintln!("记忆 MCP 服务失败：{error}");
             }
         });
-        let mut config = json!({
+        let config = json!({
             "mcpServers": {
                 "hino_memory": {
                     "type": "http",
+                    "alwaysLoad": true,
                     "url": format!("http://127.0.0.1:{port}/mcp"),
                     "headers": {"Authorization": format!("Bearer {token}")}
                 }
             }
         });
-        if attachment_tools || media_tools {
-            config["mcpServers"]["hino_memory"]["alwaysLoad"] = json!(true);
-        }
         Ok(Self {
             config,
             requests,
@@ -157,7 +155,7 @@ async fn handle(
                 "inputSchema":{"type":"object","properties":{"id":{"type":"string","minLength":1}},"required":["id"],"additionalProperties":false},
                 "annotations":{"readOnlyHint":false,"destructiveHint":true}
             },{
-                "name":"submit_media_task","description":"按用户明确要求生成或编辑图片、生成视频。可省略 model_ref 让宿主选择有声明的媒体模型；显式指定时仅接受 Magpie 目录的专用模型引用。宿主会展示发送计划并请求逐次确认。",
+                "name":"submit_media_task","description":"按用户明确要求生成或编辑图片、生成视频。可省略 model_ref 让宿主选择有声明的媒体模型；显式指定时接受当前对话的 direct:: 模型或 Magpie 目录的 magpie:: 模型引用。宿主会展示发送计划并请求逐次确认。",
                 "inputSchema":{"type":"object","properties":{
                     "operation":{"type":"string","enum":["image.generate","image.edit","video.generate"]},
                     "asset_ids":{"type":"array","items":{"type":"string"}},

@@ -213,6 +213,156 @@ async fn chat_media_requires_one_host_confirmation_before_submitting() {
     }
 }
 
+fn direct_image_model(db: &Db, url: &str, image_gen: bool) -> String {
+    let mut profile = hino_chat_core::models::AgentModelProfile::default();
+    profile.auth_mode = "bearer".into();
+    profile.capabilities.image_gen = image_gen;
+    db.save_agent_model(AgentModelInput {
+        profile, id: None, name: "Fixture".into(), provider: "custom".into(),
+        base_url: format!("{url}/v1"), model_id: "preview-chat".into(), api_key: Some("test-direct-key".into()),
+    }).unwrap().id
+}
+
+fn assert_direct_auth(headers: &HeaderMap) {
+    assert_eq!(headers["authorization"], "Bearer test-direct-key");
+    assert!(!headers.contains_key("x-api-key"));
+}
+
+#[tokio::test]
+async fn direct_generation_requires_approval_and_publishes_live_artifact() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let sent = calls.clone();
+    let router = Router::new()
+        .route("/v1/messages", post(chat_model))
+        .route("/v1/messages/count_tokens", post(|| async { Json(json!({"input_tokens":20})) }))
+        .route("/v1/images/generations", post(move |headers: HeaderMap, Json(body): Json<Value>| async move {
+            assert_direct_auth(&headers);
+            assert_eq!(body["model"], "preview-chat");
+            assert_eq!(body["prompt"], "合成蓝色圆形");
+            sent.fetch_add(1, Ordering::SeqCst);
+            Json(json!({"data":[{"b64_json":STANDARD.encode(PNG)}]}))
+        }));
+    let url = serve_router(router).await;
+    let temp = tempfile::tempdir().unwrap();
+    let db = Db::open(&temp.path().join("chat.sqlite")).unwrap();
+    let entry = direct_image_model(&db, &url, true);
+    let state = AppState::new(Ok(db));
+    let conversation = new_conversation(&state);
+    assert_eq!(
+        state.select_media_operation_model(&conversation, "image.generate", None).await.unwrap(),
+        format!("direct::{entry}")
+    );
+
+    let mut approved = false;
+    let mut artifact = None;
+    let mut block = None;
+    tokio::time::timeout(std::time::Duration::from_secs(35), send_events(
+        &state, &conversation, "claude-code", "画一个蓝色圆形", None,
+        &mut |event| {
+            if let Some(permission) = event.permission {
+                assert!(!approved);
+                assert_eq!(calls.load(Ordering::SeqCst), 0);
+                let action = serde_json::to_value(&permission).unwrap();
+                let plan = &action["action"]["plan"];
+                assert_eq!(plan["recipient"], format!("{url}/v1/images/generations"));
+                assert_eq!(plan["modelId"], "preview-chat");
+                assert_eq!(plan["prompt"], "合成蓝色圆形");
+                assert_eq!(plan["approvedAssets"], json!([]));
+                state.resolve_tool_permission(&event.request_id, &permission.id, true, None, None)?;
+                approved = true;
+            }
+            if event.artifact.is_some() { artifact = event.artifact; }
+            if let Some(value) = event.block {
+                if value.kind == "artifact_ref" { block = Some(value); }
+            }
+            if event.kind == "finished" { assert!(artifact.is_some() && block.is_some()); }
+            Ok(())
+        },
+        |_, _| async { reqwest::Client::builder().no_proxy().build().map_err(|e| e.to_string()) },
+    )).await.unwrap().unwrap();
+    assert!(approved);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let job = state.list_media_jobs(&conversation).unwrap().remove(0);
+    assert_eq!(job.status, MediaJobStatus::Committed);
+    assert_eq!(std::fs::read(state.media_output_path(&conversation, &job.id).unwrap()).unwrap(), PNG);
+    let artifact = artifact.unwrap();
+    let block = block.unwrap();
+    assert_eq!(block.payload["mediaJobId"], job.id);
+    assert_eq!(block.payload["artifactId"], artifact.id);
+    state.with_db(|db| {
+        assert_eq!(db.list_artifacts(&conversation)?.len(), 1);
+        let messages = db.messages(&conversation, None)?;
+        assert_eq!(messages.iter().flat_map(|m| &m.blocks).filter(|b| b.id == block.id).count(), 1);
+        Ok(())
+    }).unwrap();
+}
+
+async fn serve_router(router: Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    format!("http://{address}")
+}
+
+#[tokio::test]
+async fn direct_image_edit_checks_account_identity_and_previews_only_authorized_output() {
+    let router = Router::new()
+        .route("/v1/images/edits", post(|headers: HeaderMap, bytes: Bytes| async move {
+            assert_direct_auth(&headers);
+            assert!(headers[header::CONTENT_TYPE].to_str().unwrap().starts_with("multipart/form-data; boundary="));
+            assert!(bytes.windows(PNG.len()).any(|part| part == PNG));
+            assert!(bytes.windows(b"change background".len()).any(|part| part == b"change background"));
+            Json(json!({"data":[{"url":"/image.png"}]}))
+        }))
+        .route("/image.png", get(|headers: HeaderMap| async move {
+            assert!(!headers.contains_key("authorization") && !headers.contains_key("x-api-key"));
+            ([(header::CONTENT_TYPE, "image/png")], PNG)
+        }));
+    let url = serve_router(router).await;
+    let temp = tempfile::tempdir().unwrap();
+    let db = Db::open(&temp.path().join("chat.sqlite")).unwrap();
+    let entry = direct_image_model(&db, &url, true);
+    let conversation = db.new_conversation(None).unwrap().id;
+    let (asset, source) = seed_edit_asset(&db, temp.path(), &conversation);
+    let state = AppState::new(Ok(db));
+    let model = format!("direct::{entry}");
+    let plan = state.plan_operation(&model, &conversation, "image.edit", "change background", vec![asset.clone()]).unwrap();
+    let approval = state.confirm_media_plan(&plan.plan_id, &conversation).unwrap();
+    assert_eq!(plan.approved_assets[0].asset_id, asset);
+    let job = state.submit_media_job(MediaJobRequest { plan_id: plan.plan_id, approval }).await.unwrap();
+    assert_eq!(job.status, MediaJobStatus::Committed, "{:?}", job.error);
+    state.with_db(|db| {
+        let artifact = &db.list_artifacts(&conversation)?[0];
+        assert_eq!(std::fs::read(db.resolve_artifact_path(artifact)?).unwrap(), PNG);
+        db.conn().execute(
+            "INSERT INTO message_ai_state(message_id,bot_id,ai_allowed,evidence_allowed)
+             VALUES(?1,'hino',0,0) ON CONFLICT(message_id) DO UPDATE SET ai_allowed=0",
+            [&source],
+        ).unwrap();
+        assert!(db.resolve_artifact_path(artifact).is_err());
+        Ok(())
+    }).unwrap();
+
+    let pending = request(&state, &conversation, &model, "image.generate", "old account");
+    state.with_db(|db| {
+        let other = direct_image_model(db, &url, true);
+        db.set_conversation_agent_model(&conversation, &other)
+    }).unwrap();
+    assert!(state.submit_media_job(pending).await.unwrap_err().contains("变化"));
+}
+
+#[tokio::test]
+async fn unavailable_media_reports_capabilities_without_discovering_magpie() {
+    let db = Db::memory().unwrap();
+    let entry = direct_image_model(&db, "http://127.0.0.1:9", false);
+    let conversation = db.new_conversation(None).unwrap().id;
+    let state = AppState::new(Ok(db));
+    let error = state.select_media_operation_model(&conversation, "image.generate", None).await.unwrap_err();
+    assert!(error.contains("未开启图像生成能力") && error.contains("模型与网关"));
+    assert_eq!(state.magpie_status().unwrap().state, hino_chat_core::magpie::ConnectionState::Unchecked);
+    assert!(state.plan_operation(&format!("direct::{entry}"), &conversation, "image.generate", "fixture", vec![]).is_err());
+}
+
 async fn ready(state: &AppState, url: &str) {
     state
         .with_db(|db| {
@@ -530,30 +680,24 @@ async fn local_stop_during_poll_keeps_the_stop_and_prevents_download() {
     assert_eq!(gateway.downloads.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
-async fn image_edit_uploads_the_original_approved_image_bytes() {
-    let gateway = Arc::new(Gateway::default());
-    let temp = tempfile::tempdir().unwrap();
-    let db_path = temp.path().join("chat.sqlite");
-    let db = Db::open(&db_path).unwrap();
-    let conversation = db.new_conversation(None).unwrap().id;
+fn seed_edit_asset(db: &Db, root: &std::path::Path, conversation: &str) -> (String, String) {
     let assistant = db
-        .start_turn(&conversation, "claude-code", "准备图片。")
+        .start_turn(conversation, "claude-code", "准备图片。")
         .unwrap()
         .0;
     db.finish(&assistant, "已准备。", "complete", None).unwrap();
     let source = db
-        .messages(&conversation, None)
+        .messages(conversation, None)
         .unwrap()
         .into_iter()
         .find(|message| message.role == "user")
         .unwrap();
     let asset = hino_chat_core::models::id();
-    let storage = temp.path().join("attachments");
+    let storage = root.join("attachments");
     std::fs::create_dir_all(&storage).unwrap();
     let filename = format!("{asset}.png");
     std::fs::write(storage.join(&filename), PNG).unwrap();
-    let sql = rusqlite::Connection::open(&db_path).unwrap();
+    let sql = db.conn();
     sql.execute(
         "INSERT INTO attachments(id,bot_id,source_message_id,name,media_type,byte_size,storage_key,created_at)
          VALUES(?1,'hino',?2,'原图.png','image/png',?3,?4,0)",
@@ -564,6 +708,18 @@ async fn image_edit_uploads_the_original_approved_image_bytes() {
         rusqlite::params![&source.id, &asset],
     )
     .unwrap();
+    (asset, source.id)
+}
+
+#[tokio::test]
+async fn image_edit_uploads_the_original_approved_image_bytes() {
+    let gateway = Arc::new(Gateway::default());
+    let temp = tempfile::tempdir().unwrap();
+    let db_path = temp.path().join("chat.sqlite");
+    let db = Db::open(&db_path).unwrap();
+    let conversation = db.new_conversation(None).unwrap().id;
+    let (asset, source) = seed_edit_asset(&db, temp.path(), &conversation);
+    let sql = rusqlite::Connection::open(&db_path).unwrap();
     let state = AppState::new(Ok(db));
     ready(&state, &serve(gateway.clone()).await).await;
 
@@ -602,7 +758,7 @@ async fn image_edit_uploads_the_original_approved_image_bytes() {
     sql.execute(
         "INSERT INTO message_ai_state(message_id,bot_id,ai_allowed,evidence_allowed)
          VALUES(?1,'hino',0,0) ON CONFLICT(message_id) DO UPDATE SET ai_allowed=0",
-        [&source.id],
+        [&source],
     )
     .unwrap();
     assert!(state.media_output_path(&conversation, &job.id).is_err());

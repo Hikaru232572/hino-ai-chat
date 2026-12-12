@@ -881,6 +881,24 @@ impl Db {
         Ok(item)
     }
 
+    /// Bind the attachment lineage already approved at submission, including
+    /// descriptions in the SDK prompt that never trigger a file read.
+    pub(crate) fn bind_sdk_attachment_sources(
+        &self,
+        prepared: &crate::context::PreparedContext,
+        session: &str,
+    ) -> Result<(), String> {
+        self.validate_context(prepared).map_err(|e| e.to_string())?;
+        let message = prepared.submitted_assistant_id().ok_or("本轮消息尚未提交。")?;
+        self.conn.execute(
+            "INSERT INTO attachment_native_sources(session_id,conversation_id,attachment_id,source_message_id)
+             SELECT ?1, ?2, attachment_id, source_message_id FROM attachment_dependencies WHERE message_id=?3
+             ON CONFLICT(session_id,attachment_id) DO NOTHING",
+            params![session, prepared.conversation, message],
+        ).map_err(attachment_db_error)?;
+        Ok(())
+    }
+
     // Items have already been authorized under the same DB lock.
     pub(crate) fn register_attachment_batch_use(
         &self,

@@ -249,6 +249,10 @@ impl PreparedContext {
     pub(crate) fn allows_remote_history(&self) -> bool {
         self.remote.as_ref().is_none_or(|policy| policy.grant.is_some())
     }
+    pub(crate) fn can_persist_and_resume(&self, attachment_tools: bool) -> bool {
+        self.allows_agent_resume() && (!attachment_tools || self.allows_remote_history())
+    }
+
     pub(crate) fn allows_agent_resume(&self) -> bool {
         self.notice.filtered_turns == 0 && self.replayable
     }

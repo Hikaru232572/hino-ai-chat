@@ -309,7 +309,7 @@ impl Db {
         ).map_err(db_error)?;
         }
         if let Some(conv) = conversation {
-            self.set_conversation_agent_model(conv, &entry)?;
+            self.set_conversation_agent_model_in(&tx, conv, &entry)?;
         } else if !draft {
             tx.execute(
                 "INSERT INTO settings(key,value) VALUES('agent_model_id',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
