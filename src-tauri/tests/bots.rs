@@ -2,6 +2,7 @@ use hino_chat_core::{db::Db, models::*};
 
 fn input(name: &str) -> BotInput {
     BotInput {
+        memory_mode: None,
         id: None,
         name: name.into(),
         persona: "完整人格\n保留换行和空格  ".into(),
@@ -107,4 +108,23 @@ fn persona_is_frozen_per_request_and_context_never_crosses_conversations() {
     let (_, _, wire, _) = db.start_turn(&h.id, model, "默认").unwrap();
     assert_eq!(wire.len(), 1);
     assert_eq!(wire[0].role, "user");
+}
+
+#[test]
+fn session_kind_and_memory_mode_are_validated() {
+    let db = Db::memory().unwrap();
+    let mut invalid = input("Invalid");
+    invalid.memory_mode = Some("unknown".into());
+    assert!(db.save_bot(invalid).is_err());
+    let mut reserved = input("Reserved");
+    reserved.memory_mode = Some("baishou".into());
+    assert!(db.save_bot(reserved).is_err());
+
+    let child = db.save_bot(input("Child")).unwrap();
+    assert_eq!(child.memory_mode, "session_only");
+    assert_eq!(db.bot("hino").unwrap().memory_mode, "baishou");
+    assert!(db.new_bot_conversation_with_agent(&child.id, None, None, Some("hino_personal")).is_err());
+    assert!(db.new_bot_conversation_with_agent("hino", None, None, Some("unknown")).is_err());
+    assert_eq!(db.new_bot_conversation(&child.id, None).unwrap().session_kind, "agent_task");
+    assert_eq!(db.new_conversation(None).unwrap().session_kind, "hino_personal");
 }

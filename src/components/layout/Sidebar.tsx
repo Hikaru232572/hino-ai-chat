@@ -122,14 +122,12 @@ export default function Sidebar({
           tabIndex={0}
           className={`v2-hino-anchor ${hinoActive ? "is-selected" : ""}`}
           onClick={() => {
-            if (hinoActive) onNewChat();
-            else onSelectBot("hino");
+            onSelectBot("hino");
           }}
           onKeyDown={(e) => {
             if (e.key === "Enter" || e.key === " ") {
               e.preventDefault();
-              if (hinoActive) onNewChat();
-              else onSelectBot("hino");
+              onSelectBot("hino");
             }
           }}
         >

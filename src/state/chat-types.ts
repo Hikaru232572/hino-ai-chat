@@ -12,6 +12,7 @@ import type {
   Conversation,
   Message,
   Provider,
+  SessionKind,
   Theme,
   ToolPermission,
 } from "../types";
@@ -41,6 +42,7 @@ export interface PendingPermission {
 
 export interface ChatState {
   draftAgentModels: Record<string, string>;
+  draftSessionKind: SessionKind;
   ready: boolean;
   error: string | null;
   bots: Bot[];
@@ -91,7 +93,7 @@ export interface ChatState {
   init: () => Promise<void>;
   enterBot: (id: string) => Promise<void>;
   open: (id: string) => Promise<void>;
-  newChat: () => Promise<void>;
+  newChat: (kind?: SessionKind) => Promise<void>;
   setDraft: (text: string) => void;
   pickAttachments: () => Promise<void>;
   addAttachmentPaths: (paths: string[]) => Promise<void>;

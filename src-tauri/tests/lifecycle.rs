@@ -18,6 +18,7 @@ fn setup() -> (Arc<AppState>, String, String, String, String) {
         .unwrap();
     let a = db
         .save_bot(BotInput {
+            memory_mode: None,
             id: None,
             name: "A".into(),
             persona: "A".into(),
@@ -26,6 +27,7 @@ fn setup() -> (Arc<AppState>, String, String, String, String) {
         .unwrap();
     let b = db
         .save_bot(BotInput {
+            memory_mode: None,
             id: None,
             name: "B".into(),
             persona: "B".into(),

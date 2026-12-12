@@ -1,10 +1,13 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import { useChat } from "../../state/chat";
+import { useLocale } from "../../state/locale";
+import { t } from "../../i18n/messages";
 
 const MarkdownMessage = lazy(() => import("../MarkdownMessage"));
 
 export default function ToolPermissionCard() {
   const s = useChat();
+  const locale = useLocale((state) => state.locale);
   const pending =
     (s.current ? s.pendingPermissions[s.current] : undefined) ??
     s.pendingPermission;
@@ -278,6 +281,10 @@ export default function ToolPermissionCard() {
               </>
             );
           })()
+        )}
+
+        {action.kind === "native_tool" && action.shell_outside_undo_scope && (
+          <p className="v2-approval-note">{t(locale, "wb.undoSnapshot")}</p>
         )}
 
         {((action.kind === "native_tool" &&

@@ -544,10 +544,7 @@ pub async fn dispatch(
     submitted_prompt: Option<&std::sync::OnceLock<String>>,
     on_event: &mut (dyn FnMut(DispatchEvent<'_>) -> Result<(), String> + Send),
 ) -> Result<String, String> {
-    let mode = state
-        .active_run(&prepared.conversation)
-        .ok_or("请求已结束。")?
-        .permission_mode;
+    let active = state.active_run(&prepared.conversation).ok_or("请求已结束。")?;
     let workspace = state.with_db(|db| {
         if let Some(path) = db.conversation_workspace(&prepared.conversation)? {
             if !path.is_dir() {
@@ -562,8 +559,44 @@ pub async fn dispatch(
             Ok(path)
         }
     })?;
+    let storage = state.with_db(|db| db.workspace_undo_dir())?;
+    let mut undo = crate::workspace_undo::WorkspaceUndoSession::begin_run(
+        &workspace, &storage, &active.request_id,
+    ).await?;
+    state.with_db(|db| undo.register(db, &prepared.conversation))?;
+    if let Err(error) = undo.capture_baseline().await {
+        state.with_db(|db| undo.publish(db, Err(error.clone())))?;
+        return Err(error);
+    }
+    let workspace = undo.workspace_root().to_path_buf();
+    let result = dispatch_bridge(
+        state, prepared, model, local, cancel, submitted_prompt, on_event,
+        &workspace, active.permission_mode, &mut undo,
+    ).await;
+    let summary = undo.finalize_run().await;
+    let recorded = state.with_db(|db| undo.publish(db, summary));
+    match (result, recorded) {
+        (Ok(result), Ok(())) => Ok(result),
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+        (Err(turn), Err(undo)) => Err(format!("{turn}；工作区撤销记录失败：{undo}")),
+    }
+}
+
+async fn dispatch_bridge(
+    state: &AppState,
+    prepared: &PreparedContext,
+    model: &crate::agent_models::RuntimeModel,
+    local: (&str, &str),
+    cancel: &CancellationToken,
+    submitted_prompt: Option<&std::sync::OnceLock<String>>,
+    on_event: &mut (dyn FnMut(DispatchEvent<'_>) -> Result<(), String> + Send),
+    workspace: &Path,
+    mode: crate::tool_permission::AgentPermissionMode,
+    undo: &mut crate::workspace_undo::WorkspaceUndoSession,
+) -> Result<String, String> {
+    let capture_pre_write = undo.mode() == crate::workspace_undo::UndoMode::Snapshot;
     let root = state.with_db(|db| config_root(&db))?;
-    prepare_config_root(&root, &workspace)?;
+    prepare_config_root(&root, workspace)?;
     let root_text = root.to_string_lossy().into_owned();
     let fingerprint = turn_config_fingerprint(&root_text, model)?;
     if state.with_db(|db| db.agent_config_changed(prepared, &fingerprint))? {
@@ -613,10 +646,11 @@ pub async fn dispatch(
         "allowedTools": crate::claude::allowed_tools(),
         "permissionMode": permission_mode,
         "fullAccess": mode.full_access(),
+        "capturePreWriteSnapshots": capture_pre_write,
     });
     let bridge_path = bridge_path()?;
     let mut command = node_command(&bridge_path)?;
-    command.current_dir(&workspace);
+    command.current_dir(workspace).kill_on_drop(true);
     let mut child = command
         .spawn()
         .map_err(|e| format!("无法启动内嵌 Agent 桥（需要 Node.js）：{e}"))?;
@@ -678,7 +712,7 @@ pub async fn dispatch(
                 run_id.clone(),
                 prepared.conversation.clone(),
                 prepared.scope.id().to_string(),
-                workspace.clone(),
+                workspace.to_path_buf(),
             )
         })?)
     } else {
@@ -748,13 +782,25 @@ pub async fn dispatch(
                     ));
                 }
                 Some("stopped") => break Ok("stopped".to_string()),
+                Some("pre_write_snapshot") if capture_pre_write => {
+                    let request_id = value["requestId"].as_str().ok_or("写前快照请求缺少标识。")?;
+                    let path = value["filePath"].as_str().ok_or("写前快照请求缺少目标路径。")?;
+                    let mut reply = json!({"type":"snapshot_ack","requestId":request_id});
+                    if let Err(error) = undo.capture_pre_write(path) {
+                        reply["error"] = json!(redact(&error, &secrets));
+                    }
+                    let mut pipe = stdin.lock().await;
+                    RequestDispatcher::write_agent_input(
+                        state, prepared, cancel, &mut *pipe, format!("{reply}\n").as_bytes(),
+                    ).await?;
+                }
                 Some("permission_request") => {
                     // User approval is a local wait: the model clock pauses.
                     progress.tick(
                         std::time::Instant::now(),
                         crate::stream_progress::StreamTick::Pause("approval"),
                     );
-                    let request = permission_event(&value)?;
+                    let mut request = permission_event(&value)?;
                     let kind = request.action["kind"].as_str().unwrap_or("").to_string();
                     let perm_tool_name = request.action["tool_name"].as_str().map(str::to_owned);
                     let perm_title = match kind.as_str() {
@@ -765,6 +811,11 @@ pub async fn dispatch(
                             perm_tool_name.as_deref().unwrap_or("未命名工具")
                         ),
                     };
+                    if capture_pre_write && perm_tool_name.as_deref().is_some_and(
+                        |name| matches!(name, "Bash" | "PowerShell" | "bash" | "powershell")
+                    ) {
+                        request.action["shell_outside_undo_scope"] = json!(true);
+                    }
                     let decision = crate::tool_permission::request(
                         state,
                         &prepared.conversation,

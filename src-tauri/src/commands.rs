@@ -9,6 +9,27 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use tauri_plugin_opener::OpenerExt;
 
 #[tauri::command]
+pub fn list_workspace_undo_records(
+    state: State<'_, AppState>,
+    conversation_id: String,
+) -> Result<Vec<crate::workspace_undo::WorkspaceUndoRecord>, String> {
+    state.with_db(|db| db.list_workspace_undo_records(&conversation_id))
+}
+
+#[tauri::command]
+pub async fn revert_workspace_run(
+    app: AppHandle,
+    conversation_id: String,
+    run_id: String,
+) -> Result<crate::workspace_undo::RevertOutcome, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AppState>().with_model_selection(Some(&conversation_id), |db| {
+            db.revert_workspace_run(&conversation_id, &run_id)
+        })
+    }).await.map_err(|e| format!("工作区恢复任务失败：{e}"))?
+}
+
+#[tauri::command]
 pub fn budget_defaults(state: State<AppState>) -> Result<BudgetDefaults, String> {
     state.with_db(|db| db.budget_defaults())
 }
@@ -154,8 +175,9 @@ pub fn new_conversation(
     bot_id: String,
     model_entry_id: Option<String>,
     agent_model_id: Option<String>,
+    session_kind: Option<String>,
 ) -> Result<Conversation, String> {
-    state.new_conversation_with_agent(&bot_id, model_entry_id.as_deref(), agent_model_id.as_deref())
+    state.new_conversation_with_agent(&bot_id, model_entry_id.as_deref(), agent_model_id.as_deref(), session_kind.as_deref())
 }
 #[tauri::command]
 pub fn set_conversation_agent_model(state: State<AppState>, conversation_id: String, agent_model_id: String) -> Result<(), String> {

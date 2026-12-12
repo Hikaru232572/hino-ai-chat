@@ -92,7 +92,7 @@ impl BaiShouHost {
         &self,
         bot_id: &str,
         user_text: &str,
-        source_exists: impl Fn(&str, Option<&str>) -> bool + Send,
+        mut source_exists: impl FnMut(&str, Option<&str>) -> bool + Send,
     ) -> Option<String> {
         let started = Instant::now();
         let result = timeout_at(started + TIMEOUT, async {
@@ -117,7 +117,7 @@ impl BaiShouHost {
             let mut records = list_records(&rpc, &vault_id)
                 .await
                 .map_err(|_| "SOURCE_LOOKUP_FAILED")?;
-            records.retain(|record| record.is_eligible(&source_exists));
+            records.retain(|record| record.is_eligible(&mut source_exists));
             let bodies: Vec<_> = records.iter().map(|record| record.recall_text()).collect();
             let mut index = index.lock().await;
             let passages: Vec<_> = records

@@ -341,6 +341,11 @@ export default function App() {
         deletingBots={s.deletingBots}
         workspace={s.workspace}
         hasConversation={!!s.current}
+        sessionKind={
+          s.currentBotId !== "hino" ? "agent_task" : s.current
+            ? (s.conversations.find((conversation) => conversation.id === s.current)?.sessionKind ?? "hino_personal")
+            : s.draftSessionKind
+        }
         onToggleSidebar={() => setCollapsed((v) => !v)}
         onSelectBot={(id) => void s.enterBot(id)}
         onEditBot={(id) => setBotEditor(id)}

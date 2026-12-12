@@ -549,6 +549,7 @@ mod tests {
         let db = Db::memory().unwrap();
         let bot = db
             .save_bot(BotInput {
+                memory_mode: None,
                 id: None,
                 name: "提醒测试人物".into(),
                 persona: "测试人格".into(),
@@ -596,6 +597,7 @@ mod tests {
 
         let other = db
             .save_bot(BotInput {
+                memory_mode: None,
                 id: None,
                 name: "另一个人物".into(),
                 persona: "".into(),
@@ -661,6 +663,7 @@ mod tests {
             .create_reminder(&prepared, "人格前提醒", &future())
             .unwrap();
         db.save_bot(BotInput {
+            memory_mode: None,
             id: Some(bot.id.clone()),
             name: bot.name,
             persona: "新的人格".into(),

@@ -4,7 +4,7 @@ use rusqlite::{types::ValueRef, Connection, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-pub(crate) const CURRENT_SCHEMA: i64 = 33;
+pub(crate) const CURRENT_SCHEMA: i64 = 34;
 fn db_error(error: rusqlite::Error) -> String {
     #[cfg(debug_assertions)]
     {
@@ -424,6 +424,19 @@ fn migrate_to(c: &Connection, version: i64, path: Option<&Path>, target: i64) ->
                     c.agent_model_id,v.binding FROM agent_models m, conversations c, agent_model_verifications v LIMIT 0")
             .map_err(db_error)?;
     }
+    if version < 34 && target >= 34 {
+        // Upgrade tests also replay historical versions on extended databases.
+        let present: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('bots') WHERE name='memory_mode')",
+            [], |row| row.get(0),
+        ).map_err(db_error)?;
+        if !present {
+            tx.execute_batch(include_str!("../migrations/034_memory_isolation_and_workspace_undo.sql"))
+                .map_err(db_error)?;
+        }
+        tx.prepare("SELECT b.memory_mode,c.session_kind,u.summary_json FROM bots b, conversations c, workspace_undo_records u LIMIT 0")
+            .map_err(db_error)?;
+    }
     integrity(&tx)?;
     if version == 1 {
         let invalid: i64 = tx
@@ -454,6 +467,26 @@ mod tests {
         upgrade(&c, None).unwrap();
         let defaults: bool = c.query_row("SELECT endpoint_tier='anthropic_official' AND auth_mode='x-api-key' AND alias_haiku='' AND declared_vision=0 AND model_id='opus' FROM agent_models WHERE id='a'", [], |r| r.get(0)).unwrap();
         assert!(defaults);
+    }
+
+    #[test]
+    fn upgrade_033_preserves_data_and_separates_conversation_kinds() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(include_str!("../migrations/001_initial.sql")).unwrap();
+        migrate_to(&c, 1, None, 33).unwrap();
+        c.execute_batch(
+            "INSERT INTO bots(id,name,persona,created_at,updated_at) VALUES('child','Child','Persona','1','1');
+             INSERT INTO conversations(id,bot_id,title,updated_at) VALUES
+             ('personal','hino','Old personal','1'),('task','child','Old child','1');"
+        ).unwrap();
+        upgrade(&c, None).unwrap();
+        let rows: Vec<_> = c.prepare("SELECT b.memory_mode,c.session_kind,c.title FROM conversations c JOIN bots b ON b.id=c.bot_id ORDER BY c.id")
+            .unwrap().query_map([], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?)))
+            .unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        assert_eq!(rows, [
+            ("baishou".into(), "hino_personal".into(), "Old personal".into()),
+            ("session_only".into(), "agent_task".into(), "Old child".into()),
+        ]);
     }
 
     fn old() -> Connection {

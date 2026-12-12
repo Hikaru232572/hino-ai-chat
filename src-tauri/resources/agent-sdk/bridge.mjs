@@ -47,6 +47,8 @@ let apiKey = '';
 let secrets = [];
 let seq = 0;
 const pending = new Map();
+const snapshots = new Map();
+const toolSnapshots = new Map();
 const plans = new Map();
 let started = false;
 let aborted = false;
@@ -60,7 +62,47 @@ function requestPermission(payload) {
   return new Promise((resolve) => pending.set(requestId, resolve));
 }
 
+function snapshotBeforeEdit(toolName, input, toolUseID) {
+  const filePath = input.file_path ?? input.path ?? input.notebook_path;
+  if (typeof filePath !== 'string' || !filePath) {
+    return Promise.resolve({ allow: false, reason: '文件编辑缺少目标路径。' });
+  }
+  const key = toolUseID && JSON.stringify([toolUseID, filePath]);
+  if (key && toolSnapshots.has(key)) return toolSnapshots.get(key);
+  const requestId = String(++seq);
+  const result = new Promise((resolve) => snapshots.set(requestId, resolve));
+  if (key) toolSnapshots.set(key, result);
+  emit({ type: 'pre_write_snapshot', requestId, toolName, filePath });
+  return result;
+}
+
+async function allowTool(toolName, input, toolUseID) {
+  if (config.capturePreWriteSnapshots && HINO_EDIT.has(toolName)) {
+    const decision = await snapshotBeforeEdit(toolName, input, toolUseID);
+    if (!decision.allow) {
+      return { behavior: 'deny', message: decision.reason, interrupt: false };
+    }
+  }
+  return { behavior: 'allow', updatedInput: input };
+}
+
+// The SDK can approve native edits before calling canUseTool (acceptEdits or
+// a saved allow rule). The hook covers that path without granting permission.
+async function beforeNativeEdit(event, toolUseID) {
+  const decision = await snapshotBeforeEdit(event.tool_name, event.tool_input, toolUseID);
+  if (decision.allow) return {};
+  return {
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: decision.reason,
+    },
+  };
+}
+
 function resolvePending(decision) {
+  for (const resolve of snapshots.values()) resolve(decision);
+  snapshots.clear();
   for (const resolve of pending.values()) resolve(decision);
   pending.clear();
 }
@@ -133,11 +175,8 @@ async function canUseTool(toolName, input, options) {
       (toolName === 'mcp__hino_memory__search_hino_memory' && config.allowedTools?.includes(toolName))) {
     return { behavior: 'allow', updatedInput: input };
   }
-  if (config.permissionMode === 'acceptEdits' && HINO_EDIT.has(toolName)) {
-    return { behavior: 'allow', updatedInput: input };
-  }
-  if (config.fullAccess) {
-    return { behavior: 'allow', updatedInput: input };
+  if (config.fullAccess || (config.permissionMode === 'acceptEdits' && HINO_EDIT.has(toolName))) {
+    return allowTool(toolName, input, options?.toolUseID);
   }
   const decision = await requestPermission({
     kind: 'tool',
@@ -146,7 +185,7 @@ async function canUseTool(toolName, input, options) {
     input,
   });
   return decision.allow
-    ? { behavior: 'allow', updatedInput: input }
+    ? allowTool(toolName, input, options?.toolUseID)
     : {
         behavior: 'deny',
         message:
@@ -233,6 +272,11 @@ async function runTurn() {
       allowedTools: config.allowedTools,
       settings: config.settings,
       canUseTool,
+      ...(config.capturePreWriteSnapshots ? {
+        hooks: {
+          PreToolUse: [{ matcher: '^(Write|Edit|MultiEdit|NotebookEdit)$', hooks: [beforeNativeEdit] }],
+        },
+      } : {}),
       abortController,
       stderr: (line) => process.stderr.write(`${redact(line)}\n`),
     },
@@ -331,6 +375,14 @@ function handleLine(line) {
     value = JSON.parse(line);
   } catch {
     emit({ type: 'error', message: 'Agent 桥收到非 JSON 输入。' });
+    return;
+  }
+  if (value.type === 'snapshot_ack') {
+    const resolve = snapshots.get(value.requestId);
+    if (resolve) {
+      snapshots.delete(value.requestId);
+      resolve({ allow: value.error === undefined, reason: value.error });
+    }
     return;
   }
   if (value.type === 'decision') {

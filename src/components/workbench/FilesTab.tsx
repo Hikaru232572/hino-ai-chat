@@ -16,6 +16,7 @@ import { bridge, desktop } from "../../bridge";
 import { t } from "../../i18n/messages";
 import { useLocale } from "../../state/locale";
 import { useWorkbench } from "../../state/workbench";
+import { WorkspaceUndoSection } from "./WorkspaceUndoSection";
 import type {
   Attachment,
   Message,
@@ -51,12 +52,14 @@ export interface FilesTabProps {
   conversationId: string | null;
   botId: string;
   messages: Message[];
+  isRunning?: boolean;
 }
 
 export default function FilesTab({
   conversationId,
   botId,
   messages,
+  isRunning = false,
 }: FilesTabProps) {
   const locale = useLocale((s) => s.locale);
   const openWorkspaceFile = useWorkbench((s) => s.openWorkspaceFile);
@@ -160,6 +163,15 @@ export default function FilesTab({
           </ul>
         )}
       </section>
+
+      {desktop && conversationId && (
+        <WorkspaceUndoSection
+          key={conversationId}
+          conversationId={conversationId}
+          isRunning={isRunning}
+          refreshFiles={loadWorkspace}
+        />
+      )}
 
       <section className="wb-section">
         <div className="wb-section-head">

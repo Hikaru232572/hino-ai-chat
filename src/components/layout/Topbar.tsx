@@ -14,7 +14,7 @@ import {
 import { desktop } from "../../bridge";
 import { t } from "../../i18n/messages";
 import { useLocale } from "../../state/locale";
-import type { Bot } from "../../types";
+import type { Bot, SessionKind } from "../../types";
 import BotAvatar from "../BotAvatar";
 import HinoMark from "../common/HinoMark";
 import WindowControls from "../WindowControls";
@@ -28,6 +28,7 @@ export interface TopbarProps {
   deletingBots: string[];
   workspace: string | null;
   hasConversation: boolean;
+  sessionKind: SessionKind;
   onToggleSidebar: () => void;
   onSelectBot: (botId: string) => void;
   onEditBot: (botId: string) => void;
@@ -47,6 +48,7 @@ export default function Topbar({
   deletingBots,
   workspace,
   hasConversation,
+  sessionKind,
   onToggleSidebar,
   onSelectBot,
   onEditBot,
@@ -138,6 +140,9 @@ export default function Topbar({
             </Dropdown.Content>
           </Dropdown.Portal>
         </Dropdown.Root>
+        <span className="mono-label v2-session-kind">
+          {t(locale, sessionKind === "hino_personal" ? "session.personal" : "session.task")}
+        </span>
 
         <span className="v2-topbar-slash" aria-hidden="true">
           /

@@ -123,6 +123,8 @@ pub struct AgentModelInput {
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Bot {
+    #[serde(default)]
+    pub memory_mode: String,
     pub id: String,
     pub name: String,
     pub persona: String,
@@ -139,6 +141,8 @@ pub enum AvatarChange {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotInput {
+    #[serde(default)]
+    pub memory_mode: Option<String>,
     pub id: Option<String>,
     pub name: String,
     pub persona: String,
@@ -147,6 +151,8 @@ pub struct BotInput {
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Conversation {
+    #[serde(default)]
+    pub session_kind: String,
     #[serde(default)]
     pub agent_model_id: Option<String>,
     pub id: String,

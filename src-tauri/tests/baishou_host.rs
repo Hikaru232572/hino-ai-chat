@@ -18,6 +18,7 @@ use windows_sys::Win32::System::Threading::{
 
 fn bot_input(id: Option<String>, name: &str) -> BotInput {
     BotInput {
+        memory_mode: None,
         id,
         name: name.into(),
         persona: String::new(),

@@ -4199,3 +4199,57 @@
   color: var(--muted);
   font-family: var(--font-mono);
 }
+
+.v2-session-kind {
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wb-undo-record {
+  padding: 0.35rem 0;
+}
+
+.wb-undo-record summary {
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.wb-undo-record summary span + span {
+  margin-inline-start: 0.5em;
+}
+
+.wb-undo-mode,
+.wb-undo-status {
+  padding: 0.08em 0.32em;
+  border-radius: 4px;
+  background: var(--ink-04);
+}
+
+.wb-undo-status,
+.wb-undo-record small {
+  font-size: 0.75rem;
+  opacity: 0.8;
+}
+
+.wb-undo-paths,
+.wb-undo-conflicts {
+  list-style: none;
+  padding: 0;
+  overflow-wrap: anywhere;
+}
+
+.wb-undo-paths li {
+  display: grid;
+  grid-template-columns: 1em minmax(0, 1fr);
+  gap: 0.25rem;
+}
+
+.wb-undo-record small {
+  display: block;
+}
+
+.wb-undo-confirm button + button {
+  margin-inline-start: 0.65rem;
+}

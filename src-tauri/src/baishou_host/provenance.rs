@@ -31,7 +31,7 @@ impl Record {
             .unwrap_or(&self.content)
     }
 
-    pub(super) fn is_eligible(&self, source_exists: &impl Fn(&str, Option<&str>) -> bool) -> bool {
+    pub(super) fn is_eligible(&self, source_exists: &mut impl FnMut(&str, Option<&str>) -> bool) -> bool {
         let mut conversations = self.tags.iter().filter_map(|tag| tag.strip_prefix(CONVERSATION_PREFIX));
         let Some(conversation) = conversations.next() else {
             return !self.tags.iter().any(|tag| tag == AUTO || tag.starts_with(MESSAGE_PREFIX));

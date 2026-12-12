@@ -121,7 +121,7 @@ pub fn valid_rel_path(rel_path: &str) -> Result<PathBuf, String> {
     Ok(out)
 }
 
-fn ensure_within(root: &Path, candidate: &Path) -> Result<PathBuf, String> {
+pub(crate) fn ensure_within(root: &Path, candidate: &Path) -> Result<PathBuf, String> {
     let canonical_root = dunce::canonicalize(root).map_err(|_| "无法访问目标目录。")?;
     let canonical_target = dunce::canonicalize(candidate).map_err(|_| "目标文件不存在或无法读取。")?;
     if !canonical_target.starts_with(&canonical_root) {

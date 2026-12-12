@@ -310,7 +310,7 @@ describe("chat boundaries", () => {
       draftVersions: { "new:hino": 1 },
     });
     await useChat.getState().send();
-    expect(newMock).toHaveBeenCalledWith("hino", null);
+    expect(newMock).toHaveBeenCalledWith("hino", null, undefined, "hino_personal");
     expect(sendMock).toHaveBeenCalledTimes(1);
     expect(useChat.getState().current).toBe("three");
     vi.restoreAllMocks();

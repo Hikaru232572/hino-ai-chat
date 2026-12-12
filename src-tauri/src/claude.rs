@@ -1248,6 +1248,7 @@ mod tests {
         let db = Db::memory().unwrap();
         let other = db
             .save_bot(BotInput {
+                memory_mode: None,
                 id: None,
                 name: "另一个人物".into(),
                 persona: "".into(),
@@ -1365,6 +1366,7 @@ mod tests {
         let db = Db::memory().unwrap();
         let bot = db
             .save_bot(BotInput {
+                memory_mode: None,
                 id: None,
                 name: "测试人物".into(),
                 persona: "短句".into(),
@@ -1387,6 +1389,7 @@ mod tests {
         assert!(db.take_sdk_session(&p, "test-config").unwrap().is_none()); // interrupted turn is not reusable
         db.save_agent_session(&p, &session, "test-config").unwrap();
         db.save_bot(BotInput {
+            memory_mode: None,
             id: Some(bot.id.clone()),
             name: bot.name,
             persona: "新的人格".into(),

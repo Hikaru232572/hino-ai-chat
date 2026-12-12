@@ -34,6 +34,7 @@ impl Db {
         conn.execute("UPDATE messages SET status='interrupted',error='上次生成意外中断' WHERE status='streaming'",[]).map_err(err)?;
         let db = Self { conn, attachment_temp_root: Default::default() };
         if path.is_some() {
+            db.interrupt_workspace_undo_records()?;
             db.recover_attachment_files();
         }
         Ok(db)
@@ -47,10 +48,11 @@ impl Db {
             .map_err(err)
     }
     pub fn bots(&self) -> Result<Vec<Bot>, String> {
-        let mut st=self.conn.prepare("SELECT id,name,persona,avatar_png IS NOT NULL,updated_at FROM bots ORDER BY id='hino' DESC,created_at,rowid").map_err(err)?;
+        let mut st=self.conn.prepare("SELECT id,name,persona,avatar_png IS NOT NULL,updated_at,memory_mode FROM bots ORDER BY id='hino' DESC,created_at,rowid").map_err(err)?;
         let rows = st
             .query_map([], |r| {
                 Ok(Bot {
+                    memory_mode: r.get(5)?,
                     id: r.get(0)?,
                     name: r.get(1)?,
                     persona: r.get(2)?,
@@ -83,6 +85,9 @@ impl Db {
         }
         if input.persona.len() > 262144 {
             return Err("人格提示词超过 256KiB，请缩短后保存。".into());
+        }
+        if input.memory_mode.as_deref().is_some_and(|mode| mode != "session_only") {
+            return Err("子 Bot 的记忆模式仅支持 session_only。".into());
         }
         if input.id.as_deref() == Some("hino") {
             return Err("Hino 是内置默认空间，不能修改。".into());
@@ -151,10 +156,18 @@ impl Db {
             .optional()
             .map_err(err)
     }
+    pub fn conversation_allows_baishou(&self, conversation_id: &str) -> Result<bool, String> {
+        self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM conversations c JOIN bots b ON b.id=c.bot_id
+             WHERE c.id=? AND c.bot_id='hino' AND c.session_kind='hino_personal' AND b.memory_mode='baishou')",
+            [conversation_id], |row| row.get(0),
+        ).map_err(err)
+    }
+
     pub(crate) fn baishou_source_allowed(
         &self, bot_id: &str, conversation: &str, assistant: Option<&str>,
     ) -> Result<bool, String> {
-        if self.find_conversation_bot(conversation)?.as_deref() != Some(bot_id) {
+        if !self.conversation_allows_baishou(conversation)? || bot_id != "hino" {
             return Ok(false);
         }
         let Some(assistant) = assistant else { return Ok(true) };
@@ -402,12 +415,18 @@ impl Db {
         bot: &str,
         model: Option<&str>,
     ) -> Result<Conversation, String> {
-        self.new_bot_conversation_with_agent(bot, model, None)
+        self.new_bot_conversation_with_agent(bot, model, None, None)
     }
 
     pub fn new_bot_conversation_with_agent(
-        &self, bot: &str, model: Option<&str>, agent: Option<&str>,
+        &self, bot: &str, model: Option<&str>, agent: Option<&str>, session_kind: Option<&str>,
     ) -> Result<Conversation, String> {
+        let session_kind = match (bot, session_kind) {
+            ("hino", None | Some("hino_personal")) => "hino_personal",
+            (_, None | Some("agent_task")) => "agent_task",
+            (_, Some("hino_personal")) => return Err("只有 Hino 可以创建个人会话。".into()),
+            (_, Some(_)) => return Err("无效的会话类型。".into()),
+        };
         let agent_model_id = match agent {
             Some(id) => {
                 self.validate_agent_target(id)?;
@@ -416,6 +435,7 @@ impl Db {
             None => self.setting("agent_model_id")?,
         };
         let c = Conversation {
+            session_kind: session_kind.into(),
             agent_model_id,
             id: id(),
             bot_id: bot.into(),
@@ -425,17 +445,18 @@ impl Db {
         };
         self.conn
             .execute(
-                "INSERT INTO conversations(id,title,model_entry_id,updated_at,bot_id,agent_model_id) VALUES(?,?,?,?,?,?)",
-                params![c.id, c.title, c.model_entry_id, c.updated_at, c.bot_id, c.agent_model_id],
+                "INSERT INTO conversations(id,title,model_entry_id,updated_at,bot_id,agent_model_id,session_kind) VALUES(?,?,?,?,?,?,?)",
+                params![c.id, c.title, c.model_entry_id, c.updated_at, c.bot_id, c.agent_model_id, c.session_kind],
             )
             .map_err(err)?;
         Ok(c)
     }
     pub fn conversations(&self) -> Result<Vec<Conversation>, String> {
-        let mut st=self.conn.prepare("SELECT id,title,model_entry_id,updated_at,bot_id,agent_model_id FROM conversations ORDER BY updated_at DESC,rowid DESC").map_err(err)?;
+        let mut st=self.conn.prepare("SELECT id,title,model_entry_id,updated_at,bot_id,agent_model_id,session_kind FROM conversations ORDER BY updated_at DESC,rowid DESC").map_err(err)?;
         let rows = st
             .query_map([], |r| {
                 Ok(Conversation {
+                    session_kind: r.get(6)?,
                     id: r.get(0)?,
                     title: r.get(1)?,
                     model_entry_id: r.get(2)?,

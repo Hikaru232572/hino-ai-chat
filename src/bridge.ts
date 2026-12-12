@@ -23,6 +23,8 @@ import type {
   Artifact,
   FilePreview,
   WorkspaceListing,
+  WorkspaceUndoRecord,
+  WorkspaceRevertOutcome,
   MagpieStatus,
   ImportPreview,
   ImportSelection,
@@ -110,15 +112,16 @@ export const bridge = {
           before: before ?? null,
         })
       : Promise.resolve([]),
-  newConversation: (botId: string, modelEntryId: string | null, agentModelId?: string | null) =>
+  newConversation: (botId: string, modelEntryId: string | null, agentModelId?: string | null, sessionKind?: import("./types").SessionKind) =>
     desktop
-      ? invoke<Conversation>("new_conversation", { botId, modelEntryId, agentModelId })
+      ? invoke<Conversation>("new_conversation", { botId, modelEntryId, agentModelId, sessionKind })
       : Promise.resolve({
           id: crypto.randomUUID(),
           botId,
           title: "新对话",
           modelEntryId,
           agentModelId,
+          sessionKind: botId === "hino" ? (sessionKind ?? "hino_personal") : "agent_task",
           updatedAt: new Date().toISOString(),
         }),
   deleteConversation: (conversationId: string) =>
@@ -207,6 +210,10 @@ export const bridge = {
     invoke<void>("open_artifact", { artifactId }),
   revealArtifactInFolder: (artifactId: string) =>
     invoke<void>("reveal_artifact_in_folder", { artifactId }),
+  listWorkspaceUndoRecords: (conversationId: string) =>
+    invoke<WorkspaceUndoRecord[]>("list_workspace_undo_records", { conversationId }),
+  revertWorkspaceRun: (conversationId: string, runId: string) =>
+    invoke<WorkspaceRevertOutcome>("revert_workspace_run", { conversationId, runId }),
   listWorkspaceFiles: (conversationId: string, relPath?: string) =>
     desktop
       ? invoke<WorkspaceListing>("list_workspace_files", {

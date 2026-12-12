@@ -207,9 +207,16 @@ impl BaiShouHost {
                 let db = guard
                     .as_ref()
                     .map_err(|error| queue_error("SOURCE_LOOKUP_FAILED", error))?;
-                db.baishou_pending_text(&item.bot_id, &item.conversation_id, &item.message_id)
-                    .map_err(|error| queue_error("SOURCE_LOOKUP_FAILED", error))?
-                    .map(|(user, reply)| (user, reply, db.active_agent_model().ok()))
+                let text = db.baishou_pending_text(&item.bot_id, &item.conversation_id, &item.message_id)
+                    .map_err(|error| queue_error("SOURCE_LOOKUP_FAILED", error))?;
+                if let Some((user, reply)) = text {
+                    let model = db.conversation_agent_model_id(&item.conversation_id)
+                        .and_then(|id| id.map(|id| db.resolve_runtime_model(&id)).transpose())
+                        .map_err(|error| queue_error("SOURCE_LOOKUP_FAILED", error))?;
+                    Some((user, reply, model))
+                } else {
+                    None
+                }
             };
             // The model call runs outside the Bot gate so recall and revocation
             // can continue while the next turn's memories are being extracted.

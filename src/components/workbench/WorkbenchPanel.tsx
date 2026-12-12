@@ -342,6 +342,7 @@ export default function WorkbenchPanel({
                         conversationId={conversationId}
                         botId={botId}
                         messages={messages}
+                        isRunning={isRunning}
                       />
                     ) : (
                       <ActivityTab messages={messages} />

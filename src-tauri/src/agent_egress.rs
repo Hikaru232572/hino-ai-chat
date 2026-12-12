@@ -360,7 +360,7 @@ mod tests {
         let m2 = add("m2");
         let a = db.new_conversation(None).unwrap();
         let b = db
-            .new_bot_conversation_with_agent("hino", None, Some(&m2))
+            .new_bot_conversation_with_agent("hino", None, Some(&m2), None)
             .unwrap();
         assert!(a.model_entry_id.is_none() && b.model_entry_id.is_none());
         assert_eq!(db.conversation_agent_model(&b.id).unwrap().model, "m2");

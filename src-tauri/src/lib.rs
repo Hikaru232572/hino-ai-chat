@@ -1,5 +1,6 @@
 pub mod api;
 pub mod artifacts;
+pub mod workspace_undo;
 mod agent_egress;
 mod openai_bridge;
 mod attachment_agent;
@@ -268,6 +269,8 @@ pub fn run() {
             artifacts::open_artifact,
             artifacts::reveal_artifact_in_folder,
             artifacts::list_workspace_files,
+            commands::list_workspace_undo_records,
+            commands::revert_workspace_run,
             artifacts::read_workspace_file_preview,
             artifacts::open_workspace_file,
             interactive_operations::interactive_model_routes,

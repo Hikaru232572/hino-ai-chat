@@ -337,6 +337,7 @@ mod tests {
         let db = Db::memory().unwrap();
         let bot = db
             .save_bot(BotInput {
+                memory_mode: None,
                 id: None,
                 name: "委托测试人物".into(),
                 persona: "测试人格".into(),
@@ -554,6 +555,7 @@ mod tests {
 
         let other = db
             .save_bot(BotInput {
+                memory_mode: None,
                 id: None,
                 name: "另一个人物".into(),
                 persona: "".into(),
@@ -661,6 +663,7 @@ mod tests {
             .enqueue_codex_task(&prepared, "研究乙", "D:\\乙")
             .unwrap();
         db.save_bot(BotInput {
+            memory_mode: None,
             id: Some(bot.id.clone()),
             name: bot.name,
             persona: "新的人格".into(),

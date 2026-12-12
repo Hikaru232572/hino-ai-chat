@@ -208,6 +208,7 @@ async fn paused_memory_keeps_the_current_conversation_and_hides_recall_from_the_
     }).unwrap();
     db.activate_agent_model(&entry.id).unwrap();
     let bot = db.save_bot(BotInput {
+        memory_mode: None,
         id: None,
         name: "测试人物".into(),
         persona: "SYNTHETIC_PERSONA".into(),
@@ -347,6 +348,7 @@ async fn baishou_recall_only_changes_the_current_outbound_turn() {
     }).unwrap();
     db.activate_agent_model(&entry.id).unwrap();
     let bot = |name: &str| db.save_bot(BotInput {
+        memory_mode: None,
         id: None, name: name.into(), persona: "Synthetic test persona".into(), avatar: AvatarChange::Keep,
     }).unwrap();
     let a = bot("Synthetic A");
@@ -590,6 +592,7 @@ async fn baishou_writes_only_completed_turns_in_the_background() {
     db.activate_agent_model(&entry.id).unwrap();
     let bot = |name: &str| {
         db.save_bot(BotInput {
+            memory_mode: None,
             id: None,
             name: name.into(),
             persona: "Synthetic test persona".into(),
@@ -779,6 +782,7 @@ async fn baishou_writes_only_completed_turns_in_the_background() {
         .find(|row| row["tags"].as_array().unwrap().contains(&json!(keep_source))).unwrap();
     let kept_id = remaining["id"].clone();
     off.with_db(|db| db.save_bot(BotInput {
+        memory_mode: None,
         id: Some(a.id.clone()), name: "Renamed synthetic A".into(), persona: "".into(), avatar: AvatarChange::Keep,
     })).unwrap();
     rusqlite::Connection::open(&path).unwrap().execute(
@@ -1060,6 +1064,7 @@ async fn baishou_pending_writes_survive_process_death_and_graceful_exit() {
     db.activate_agent_model(&model.id).unwrap();
     let bot = db
         .save_bot(BotInput {
+            memory_mode: None,
             id: None,
             name: "Synthetic durable Bot".into(),
             persona: String::new(),
@@ -1180,5 +1185,167 @@ async fn baishou_pending_writes_survive_process_death_and_graceful_exit() {
         .iter()
         .any(|row| row["id"] == record_id));
     stop(&host, &config).await;
+    server.abort();
+}
+
+
+#[tokio::test]
+async fn only_hino_personal_chat_recalls_and_queues_baishou_memory() {
+    use hino_chat_core::{
+        baishou_host::{BaiShouHost, Config},
+        chat::send_events,
+        models::{AvatarChange, BotInput},
+    };
+    use tokio::sync::Notify;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let data = root.join("memory");
+    std::fs::create_dir(&data).unwrap();
+    let model = root.join("embed-model/Xenova/paraphrase-multilingual-MiniLM-L12-v2");
+    std::fs::create_dir_all(model.join("onnx")).unwrap();
+    for file in ["config.json", "tokenizer.json", "tokenizer_config.json", "onnx/model.onnx"] {
+        std::fs::write(model.join(file), b"fixture").unwrap();
+    }
+    let backend = root.join("backend.cjs");
+    std::fs::write(&backend, r#"
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const data = process.argv[process.argv.indexOf('--data-root') + 1];
+const records = [];
+const server = http.createServer(async (req, res) => {
+  if (req.headers.authorization !== 'Bearer ' + process.env.BMB_TOKEN) {
+    res.writeHead(401).end('{}'); return;
+  }
+  let body = '';
+  for await (const chunk of req) body += chunk;
+  const {method, params} = JSON.parse(body);
+  fs.appendFileSync(path.join(data, 'requests.log'), method + '\n');
+  let result;
+  switch (method) {
+    case 'ping': result = {ok: true}; break;
+    case 'config_set_model': result = {}; break;
+    case 'vault_create': result = {id: params.name, name: params.name}; break;
+    case 'memory_store':
+      result = {id: String(records.length + 1), content: params.content, tags: params.tags || []};
+      records.push(result);
+      break;
+    case 'memory_list': result = {records}; break;
+    case 'memory_search': result = {keyword: [], vector: []}; break;
+    default: res.writeHead(400).end(JSON.stringify({ok:false,error:method})); return;
+  }
+  res.setHeader('content-type', 'application/json');
+  res.end(JSON.stringify({ok:true,result}));
+});
+server.listen(0, '127.0.0.1', () => console.log('BACKEND_READY port=' + server.address().port));
+process.stdin.resume();
+process.stdin.on('end', () => server.close());
+"#).unwrap();
+    let embed = root.join("embed.cjs");
+    std::fs::write(&embed, r#"
+const http = require('node:http');
+const port = Number(process.argv[2]);
+const server = http.createServer(async (req, res) => {
+  if (req.headers.authorization !== 'Bearer ' + process.env.HINO_EMBED_TOKEN) {
+    res.writeHead(401).end('{}'); return;
+  }
+  let reply = {ok:true,model:process.env.EMBED_MODEL_ID};
+  if (req.url === '/v1/embeddings') {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const {input} = JSON.parse(body);
+    const items = Array.isArray(input) ? input : [input];
+    reply = {data: items.map((_, index) => ({index, embedding: [1, ...Array(383).fill(0)]}))};
+  }
+  res.setHeader('content-type', 'application/json');
+  res.end(JSON.stringify(reply));
+});
+server.listen(port, '127.0.0.1', () => console.log('[embed-server] listening on http://127.0.0.1:' + port + ' fixture'));
+"#).unwrap();
+    let host = Arc::new(BaiShouHost::new(Config {
+        node: std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/agent-sdk/node.exe"),
+        bundle: backend,
+        embed_server: embed,
+        rerank_model: None,
+        data_root: data.clone(),
+        embed_port: 0,
+        startup_timeout: Duration::from_secs(10),
+        runtime_support: None,
+    }).unwrap());
+    let fact = "PERSONAL_FACT: I prefer jasmine tea with no sugar.";
+    host.store("hino", fact, None).await.unwrap();
+    host.list("hino").await.unwrap();
+
+    let upstream = Arc::new(Upstream { expected_key: "hino-local-no-key".into(), ..Default::default() });
+    let seen = upstream.clone();
+    let extracting = Arc::new(Notify::new());
+    let extracted = extracting.clone();
+    let release = Arc::new(Notify::new());
+    let wait = release.clone();
+    let app = Router::new()
+        .route("/v1/messages", post(move |uri: OriginalUri, headers: HeaderMap, body: Json<Value>| {
+            let (seen, extracted, wait) = (seen.clone(), extracted.clone(), wait.clone());
+            async move {
+                if body["max_tokens"] == 450 && body["stream"].is_null() {
+                    extracted.notify_one();
+                    wait.notified().await;
+                    return Json(json!({"content":[{"type":"text","text":"[\"I brew jasmine tea every morning.\"]"}]})).into_response();
+                }
+                respond(State(seen), uri, headers, body).await
+            }
+        }))
+        .route("/v1/messages/count_tokens", post(|| async { Json(json!({"input_tokens":20})) }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let db = Db::open(&root.join("chat.sqlite")).unwrap();
+    db.save_agent_model(AgentModelInput {
+        profile: Default::default(), id: None, name: "Fixture".into(),
+        provider: "custom".into(), base_url, model_id: MODEL.into(), api_key: None,
+    }).unwrap();
+    let personal = db.new_conversation(None).unwrap();
+    let task = db.new_bot_conversation_with_agent("hino", None, None, Some("agent_task")).unwrap();
+    let child = db.save_bot(BotInput {
+        memory_mode: None, id: None, name: "Child".into(), persona: String::new(), avatar: AvatarChange::Keep,
+    }).unwrap();
+    let child_chat = db.new_bot_conversation(&child.id, None).unwrap();
+    for (conv, expected) in [(&personal, true), (&task, false), (&child_chat, false)] {
+        assert_eq!(db.conversation_allows_baishou(&conv.id).unwrap(), expected);
+    }
+    let state = AppState::new(Ok(db)).with_baishou_recall(host.clone()).with_baishou_write(host.clone());
+    let log = data.join("requests.log");
+    let queue = data.join("pending-writes.json");
+    let before = std::fs::read_to_string(&log).unwrap();
+    for (conv, expected) in [(&task, false), (&child_chat, false), (&personal, true)] {
+        upstream.seen.lock().unwrap().clear();
+        let mut finished = false;
+        tokio::time::timeout(Duration::from_secs(25), send_events(
+            &state, &conv.id, "claude-code", "What tea do I prefer?", None,
+            &mut |event| {
+                if event.kind == "failed" { panic!("{:?}", event.error); }
+                finished |= event.kind == "finished";
+                Ok(())
+            },
+            |_, _| async { Ok(reqwest::Client::builder().no_proxy().build().unwrap()) },
+        )).await.unwrap().unwrap();
+        assert!(finished);
+        let wire = upstream.seen.lock().unwrap().iter().any(|(_, body)| body.to_string().contains(fact));
+        assert_eq!(wire, expected);
+        if !expected {
+            assert_eq!(std::fs::read_to_string(&log).unwrap(), before);
+            assert!(!queue.exists());
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(8), extracting.notified()).await.unwrap();
+    let pending: Vec<Value> = serde_json::from_slice(&std::fs::read(&queue).unwrap()).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["conversation_id"], personal.id);
+    release.notify_one();
+    state.replay_baishou_writes().await;
+    let records = host.list("hino").await.unwrap();
+    assert!(records["records"].as_array().unwrap().iter().any(|record| record["content"] == "I brew jasmine tea every morning."));
+    host.shutdown().await.unwrap();
     server.abort();
 }

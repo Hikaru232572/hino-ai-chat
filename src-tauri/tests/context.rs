@@ -268,6 +268,7 @@ fn known_window_preserves_persona_current_and_two_legal_turns() {
     let (_dir, db, _c, m) = setup();
     let bot = db
         .save_bot(BotInput {
+            memory_mode: None,
             id: None,
             name: "A".into(),
             persona: "完整人格\n不得裁剪".into(),
@@ -813,6 +814,7 @@ fn identified_private_persona_is_blocked_without_editing_bot() {
     let (_dir, db, _c, m) = setup();
     let bot = db
         .save_bot(BotInput {
+            memory_mode: None,
             id: None,
             name: "A".into(),
             persona: "secret preference".into(),

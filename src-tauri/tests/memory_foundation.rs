@@ -69,11 +69,21 @@ fn migration_preserves_v2_rows_and_key_blobs_and_optional_profiles() {
     assert_eq!(
         c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        33
+        34
     );
     for (t, old) in tables.iter().zip(&before) {
         let mut current = rows(&c, t);
+        if *t == "bots" {
+            for row in &mut current {
+                let mode = if row[0] == Value::Text("hino".into()) { "baishou" } else { "session_only" };
+                assert_eq!(row.pop(), Some(Value::Text(mode.into())));
+            }
+        }
         if *t == "conversations" {
+            for row in &mut current {
+                let kind = if row[4] == Value::Text("hino".into()) { "hino_personal" } else { "agent_task" };
+                assert_eq!(row.pop(), Some(Value::Text(kind.into())));
+            }
             for row in &mut current {
                 assert_eq!(row.pop(), Some(Value::Null), "legacy chat should inherit default");
             }
@@ -144,7 +154,17 @@ fn migration_preserves_v2_rows_and_key_blobs_and_optional_profiles() {
     let restored = Connection::open(&restored).unwrap();
     for table in tables {
         let mut current = rows(&restored, table);
+        if table == "bots" {
+            for row in &mut current {
+                let mode = if row[0] == Value::Text("hino".into()) { "baishou" } else { "session_only" };
+                assert_eq!(row.pop(), Some(Value::Text(mode.into())));
+            }
+        }
         if table == "conversations" {
+            for row in &mut current {
+                let kind = if row[4] == Value::Text("hino".into()) { "hino_personal" } else { "agent_task" };
+                assert_eq!(row.pop(), Some(Value::Text(kind.into())));
+            }
             for row in &mut current {
                 assert_eq!(row.pop(), Some(Value::Null));
             }

@@ -182,8 +182,11 @@ impl RequestDispatcher {
                 result = &mut agent => result,
                 result = egress.run(state, prepared, model, &transport_cancel, reference.zip(submitted_prompt.as_ref()), resolve) => {
                     transport_cancel.cancel();
-                    let _ = agent.await;
-                    result
+                    match (result, agent.await) {
+                        (result, Ok(_)) => result,
+                        (Ok(_), Err(agent)) => Err(agent),
+                        (Err(egress), Err(agent)) => Err(format!("{egress}；{agent}")),
+                    }
                 }
             };
         }

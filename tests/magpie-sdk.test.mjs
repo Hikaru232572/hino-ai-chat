@@ -108,6 +108,7 @@ function toolResult(body, id = "toolu_fixture") {
 async function runProbe(mode) {
   const workspace = mkdtempSync(path.join(tmpdir(), "hino-magpie-sdk-"));
   const requests = [];
+  const writesBeforeAcknowledgement = [];
   const toolUse = typeof mode === "object" ? mode.toolUse : null;
   let child;
   const server = createServer(async (req, res) => {
@@ -192,8 +193,9 @@ async function runProbe(mode) {
         mcpServers: {},
         plugins: [],
         allowedTools: [],
-        permissionMode: "default",
+        permissionMode: mode.permissionMode ?? "default",
         fullAccess: mode.fullAccess ?? false,
+        capturePreWriteSnapshots: mode.capturePreWriteSnapshots ?? false,
       };
     }
     if (mode === "report") {
@@ -214,8 +216,17 @@ async function runProbe(mode) {
       stderr += chunk;
     });
     const output = createInterface({ input: child.stdout });
+    const writtenPath = path.join(workspace, "approval-fixture.txt");
     output.on("line", (line) => {
       const event = JSON.parse(line);
+      if (event.type === "pre_write_snapshot") {
+        setTimeout(() => {
+          writesBeforeAcknowledgement.push(existsSync(writtenPath));
+          child.stdin.write(JSON.stringify({
+            type: "snapshot_ack", requestId: event.requestId, error: mode.snapshotError,
+          }) + "\n");
+        }, 50);
+      }
       if (event.type === "permission_request" && toolUse) {
         child.stdin.write(JSON.stringify({
           type: "decision", requestId: event.requestId, ...mode.decision,
@@ -248,9 +259,8 @@ async function runProbe(mode) {
       .split(/\r?\n/)
       .filter(Boolean)
       .map((line) => JSON.parse(line));
-    const writtenPath = path.join(workspace, "approval-fixture.txt");
     const written = existsSync(writtenPath) ? readFileSync(writtenPath, "utf8") : null;
-    return { requests, events, stderr, written };
+    return { requests, events, stderr, written, writesBeforeAcknowledgement };
   } finally {
     child?.kill();
     server.closeAllConnections();
@@ -304,6 +314,33 @@ describe.skipIf(missing.length > 0)(
       }));
       expect(written).toBe(allow ? "synthetic content" : null);
       if (!allow) expect(JSON.stringify(requests)).toContain("SYNTHETIC_USER_DENIAL");
+    }, 40_000);
+    it.each([
+      ["Ask", "default", false],
+      ["Assist", "acceptEdits", false],
+      ["Auto", "default", true],
+    ])("waits for a write snapshot acknowledgement in %s", async (name, permissionMode, fullAccess) => {
+      const { events, stderr, written, writesBeforeAcknowledgement } = await runProbe({
+        toolUse: { name: "Write", input: { file_path: "approval-fixture.txt", content: "synthetic content" } },
+        decision: { allow: true },
+        permissionMode, fullAccess, capturePreWriteSnapshots: true,
+      });
+      expect(events.filter((event) => event.type === "pre_write_snapshot"), stderr).toEqual([
+        expect.objectContaining({ toolName: "Write", filePath: expect.stringMatching(/approval-fixture\.txt$/) }),
+      ]);
+      expect(events.some((event) => event.type === "permission_request")).toBe(name === "Ask");
+      expect(writesBeforeAcknowledgement).toEqual([false]);
+      expect(written).toBe("synthetic content");
+    }, 40_000);
+    it("denies an automatically approved edit when the snapshot fails", async () => {
+      const { requests, written, events, stderr } = await runProbe({
+        toolUse: { name: "Write", input: { file_path: "approval-fixture.txt", content: "synthetic content" } },
+        permissionMode: "acceptEdits", capturePreWriteSnapshots: true,
+        snapshotError: "SYNTHETIC_SNAPSHOT_ERROR",
+      });
+      expect(events, stderr).toContainEqual(expect.objectContaining({ type: "pre_write_snapshot" }));
+      expect(written).toBeNull();
+      expect(JSON.stringify(requests)).toContain("SYNTHETIC_SNAPSHOT_ERROR");
     }, 40_000);
     it("returns the selected Ask answer even in full access", async () => {
       const question = "Which route?";

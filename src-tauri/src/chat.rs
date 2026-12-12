@@ -152,15 +152,15 @@ impl AppState {
     }
 
     pub fn new_conversation(&self, bot: &str, model: Option<&str>) -> Result<Conversation, String> {
-        self.new_conversation_with_agent(bot, model, None)
+        self.new_conversation_with_agent(bot, model, None, None)
     }
 
-    pub fn new_conversation_with_agent(&self, bot: &str, model: Option<&str>, agent: Option<&str>) -> Result<Conversation, String> {
+    pub fn new_conversation_with_agent(&self, bot: &str, model: Option<&str>, agent: Option<&str>, session_kind: Option<&str>) -> Result<Conversation, String> {
         let gate = self.lifecycle.lock().map_err(|_| "请求状态不可用。")?;
         if gate.bots.contains(bot) {
             return Err("人物正在删除，请稍候。".into());
         }
-        self.with_db(|db| db.new_bot_conversation_with_agent(bot, model, agent))
+        self.with_db(|db| db.new_bot_conversation_with_agent(bot, model, agent, session_kind))
     }
 
     pub fn set_conversation_agent_model(&self, conv: &str, entry: &str) -> Result<(), String> {
@@ -319,7 +319,11 @@ impl AppState {
                 Target::Conversation(id) => db.find_conversation_bot(id),
             })?;
             let Some(bot) = bot else { return Ok(()) };
-            Some(bot)
+            match &target {
+                Target::Conversation(id) if !self.with_db(|db| db.conversation_allows_baishou(id))? => None,
+                // Child profiles may still have manually stored or legacy memories.
+                Target::Bot(_, _) | Target::Conversation(_) => Some(bot),
+            }
         } else {
             None
         };
@@ -811,7 +815,7 @@ where
     } else {
         "http"
     };
-    let _ = state.with_db(|db| {
+    state.with_db(|db| {
         db.create_agent_run(
             &request,
             conversation,
@@ -820,7 +824,7 @@ where
             engine_name,
             &label,
         )
-    });
+    })?;
     event.kind = "started".into();
     if tracks_commit {
         event.submitted = Some(true);
@@ -851,24 +855,33 @@ where
                 stop.cancel();
             })
         });
-    let reference = if let Some(host) = state.baishou_recall_host() {
-        tokio::select! {
+    let recall = async {
+        if !state.with_db(|db| db.conversation_allows_baishou(conversation))? {
+            return Ok(None);
+        }
+        let Some(host) = state.baishou_recall_host() else { return Ok(None) };
+        let mut source_error = None;
+        let block = tokio::select! {
             biased;
             _ = cancel.cancelled() => None,
             block = host.recall(prepared.scope.id(), text, |source, message| {
-                state.db.lock().ok().is_some_and(|guard| guard.as_ref().is_ok_and(|db| {
-                    db.baishou_source_allowed(prepared.scope.id(), source, message).unwrap_or(false)
-                }))
-            }) => block.filter(|_| state.baishou_recall_host().is_some()).map(|content| WireMessage {
-                role: "user".into(),
-                content,
-            }),
-        }
-    } else {
-        None
-    };
+                match state.db.lock().map_err(|e| e.to_string()).and_then(|guard| {
+                    guard.as_ref().map_err(Clone::clone)?.baishou_source_allowed(prepared.scope.id(), source, message)
+                }) {
+                    Ok(allowed) => allowed,
+                    Err(error) => { source_error = Some(error); false }
+                }
+            }) => block,
+        };
+        if let Some(error) = source_error { return Err(error); }
+        Ok(block.filter(|_| state.baishou_recall_host().is_some()).map(|content| WireMessage {
+            role: "user".into(), content,
+        }))
+    }.await;
     let mut echo_seq: u64 = 0;
-    let result = crate::dispatch::RequestDispatcher::dispatch(
+    let result = match recall {
+        Err(error) => Err(error),
+        Ok(reference) => crate::dispatch::RequestDispatcher::dispatch(
         state,
         &prepared,
         &endpoint,
@@ -933,7 +946,8 @@ where
             Ok(())
         },
     )
-    .await;
+    .await,
+    };
     if let Some(timer) = authorization_timer {
         timer.abort();
     }
@@ -968,7 +982,8 @@ where
             db.finish_private(&assistant, &content)?;
         } else {
             if status == "complete" && error.is_none()
-                && !db.message_has_attachment_sources(&assistant).unwrap_or(true)
+                && db.conversation_allows_baishou(conversation)?
+                && !db.message_has_attachment_sources(&assistant)?
             {
                 if let Some(host) = state.baishou_write_host() {
                     use crate::baishou_host::pending_writes::PendingWrite;

@@ -278,7 +278,10 @@ export interface ProviderInput {
   apiKey?: string;
   models: { id?: string; modelId: string; name: string }[];
 }
+export type SessionKind = "hino_personal" | "agent_task";
+
 export interface Conversation {
+  sessionKind?: SessionKind;
   agentModelId?: string | null;
   id: string;
   botId: string;
@@ -371,6 +374,44 @@ export interface WorkspaceFileEntry {
   mimeType: string;
   modifiedAt?: string | null;
 }
+export type WorkspaceUndoMode = "git" | "snapshot";
+export type WorkspaceUndoStatus = "recording" | "ready" | "reverted" | "conflict" | "unavailable";
+export interface WorkspaceUndoConflict {
+  relPath: string;
+  reason: string;
+}
+export interface WorkspaceUndoRecord {
+  id: string;
+  runId: string;
+  conversationId: string;
+  workspaceRoot: string;
+  mode: WorkspaceUndoMode;
+  gitHead: string | null;
+  status: WorkspaceUndoStatus;
+  summary: {
+    mode: WorkspaceUndoMode;
+    scopeNote: string;
+    files: {
+      relPath: string;
+      changeKind: "created" | "modified" | "deleted";
+      beforeHash: string | null;
+      afterHash: string | null;
+      preSnapshotFile: string | null;
+      revertable: boolean;
+      note: string | null;
+    }[];
+    omittedCount: number;
+    conflicts?: WorkspaceUndoConflict[];
+  };
+  revertedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+export interface WorkspaceRevertOutcome {
+  status: "reverted" | "conflict";
+  revertedFiles: string[];
+  conflicts: WorkspaceUndoConflict[];
+}
 export interface WorkspaceListing {
   rootLabel: string;
   relPath: string;
@@ -425,6 +466,7 @@ export interface Snapshot {
   lastConversationId: string | null;
 }
 export interface Bot {
+  memoryMode?: "baishou" | "session_only";
   id: string;
   name: string;
   persona: string;
@@ -453,6 +495,7 @@ export type ToolPermissionAction =
   | {
       kind: "native_tool";
       tool_name: string;
+      shell_outside_undo_scope?: boolean;
       input: Record<string, unknown>;
       tool_use_id?: string;
     }

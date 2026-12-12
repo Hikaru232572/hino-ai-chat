@@ -108,6 +108,7 @@ export const useChat = create<ChatState>((set, get) => {
     ...initialDrafts,
     selectedModel: CLAUDE_CODE_MODEL_ID,
     draftAgentModels: {},
+    draftSessionKind: "hino_personal",
     theme: "system",
     agentPermissionMode: "requestApproval",
     active: null,
@@ -162,14 +163,15 @@ export const useChat = create<ChatState>((set, get) => {
       )
         return;
       const rows = get().conversations.filter(
-        (c) => c.botId === id && !get().deletingConversations.includes(c.id),
+        (c) => c.botId === id && !get().deletingConversations.includes(c.id)
+          && (id !== "hino" || c.sessionKind !== "agent_task"),
       );
       const chosen =
         rows.find((c) => c.id === get().lastConversations[id]) ?? rows[0];
       if (chosen) await get().open(chosen.id);
       else {
         set({ currentBotId: id, codexTaskReminder: null });
-        await get().newChat();
+        await get().newChat(id === "hino" ? "hino_personal" : "agent_task");
       }
     },
     open: async (id) => {
@@ -235,10 +237,11 @@ export const useChat = create<ChatState>((set, get) => {
         if (get().navVersion === version) set({ error: String(e) });
       }
     },
-    newChat: async () => {
+    newChat: async (kind = "agent_task") => {
       const version = get().navVersion + 1;
       set({
         current: null,
+        draftSessionKind: get().currentBotId === "hino" ? kind : "agent_task",
         error: null,
         navVersion: version,
         selectedModel: CLAUDE_CODE_MODEL_ID,
@@ -579,9 +582,8 @@ export const useChat = create<ChatState>((set, get) => {
       try {
         if (!conv) {
           const draftModel = origin.draftAgentModels[source];
-          const c = draftModel
-            ? await bridge.newConversation(bot, null, draftModel)
-            : await bridge.newConversation(bot, null);
+          const kind = bot === "hino" ? origin.draftSessionKind : "agent_task";
+          const c = await bridge.newConversation(bot, null, draftModel, kind);
           conv = c.id;
           if (
             !get().bots.some((b) => b.id === bot) ||
