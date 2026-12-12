@@ -153,8 +153,13 @@ pub fn new_conversation(
     state: State<AppState>,
     bot_id: String,
     model_entry_id: Option<String>,
+    agent_model_id: Option<String>,
 ) -> Result<Conversation, String> {
-    state.new_conversation(&bot_id, model_entry_id.as_deref())
+    state.new_conversation_with_agent(&bot_id, model_entry_id.as_deref(), agent_model_id.as_deref())
+}
+#[tauri::command]
+pub fn set_conversation_agent_model(state: State<AppState>, conversation_id: String, agent_model_id: String) -> Result<(), String> {
+    state.set_conversation_agent_model(&conversation_id, &agent_model_id)
 }
 #[tauri::command]
 pub async fn delete_conversation(
@@ -242,6 +247,21 @@ pub async fn test_agent_model(
     state: State<'_, AppState>,
     model_id: String,
 ) -> Result<String, String> {
+    let report = verify_agent_model_matrix(state, model_id, None).await?;
+    if report.overall_status == "verified" {
+        Ok("基础对话、工具调用和结果回传均已验证。".into())
+    } else {
+        Err(report.checks.iter().take(3).filter(|c|c.status!="verified")
+            .map(|c|format!("{} · {} {}", c.key,c.status,c.message)).collect::<Vec<_>>().join("\n"))
+    }
+}
+
+#[tauri::command]
+pub async fn verify_agent_model_matrix(
+    state: State<'_, AppState>,
+    model_id: String,
+    probe_vision: Option<bool>,
+) -> Result<AgentModelVerificationReport, String> {
     let model = state.with_db(|db| db.agent_model_config(&model_id))?;
     if model.magpie.is_some() {
         return Err("请在 Magpie 设置中运行 Agent 能力测试。".into());
@@ -249,11 +269,9 @@ pub async fn test_agent_model(
     if crate::native::is_native_url(&model.base_url) {
         return Err("此连接仅用于原生操作。".into());
     }
-    let result = crate::agent_models::probe(&model).await;
-    if result.is_ok() {
-        state.with_db(|db| db.mark_agent_model_verified(&model_id))?;
-    }
-    result
+    let report = crate::agent_models::verify(&model, probe_vision.unwrap_or(false)).await;
+    state.with_db(|db| db.store_verification(&model, &report))?;
+    Ok(report)
 }
 #[tauri::command]
 pub fn get_magpie_status(state: State<'_, AppState>) -> Result<crate::magpie_state::MagpieStatus, String> {
@@ -276,11 +294,13 @@ pub async fn select_magpie_model(
     state: State<'_, AppState>,
     model_id: String,
     effort: Option<String>,
+    conversation_id: Option<String>,
+    draft: Option<bool>,
 ) -> Result<AgentModelEntry, String> {
     if state.magpie_status()?.state == crate::magpie::ConnectionState::Unchecked {
         state.refresh_magpie().await?;
     }
-    state.select_magpie_model(&model_id, effort.as_deref())
+    state.select_magpie_for(&model_id, effort.as_deref(), conversation_id.as_deref(), draft.unwrap_or(false))
 }
 #[tauri::command]
 pub async fn test_magpie_model(

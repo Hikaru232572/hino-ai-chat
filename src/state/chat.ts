@@ -107,6 +107,7 @@ export const useChat = create<ChatState>((set, get) => {
     messageVersions: {},
     ...initialDrafts,
     selectedModel: CLAUDE_CODE_MODEL_ID,
+    draftAgentModels: {},
     theme: "system",
     agentPermissionMode: "requestApproval",
     active: null,
@@ -577,7 +578,10 @@ export const useChat = create<ChatState>((set, get) => {
       };
       try {
         if (!conv) {
-          const c = await bridge.newConversation(bot, null);
+          const draftModel = origin.draftAgentModels[source];
+          const c = draftModel
+            ? await bridge.newConversation(bot, null, draftModel)
+            : await bridge.newConversation(bot, null);
           conv = c.id;
           if (
             !get().bots.some((b) => b.id === bot) ||
@@ -606,6 +610,7 @@ export const useChat = create<ChatState>((set, get) => {
             const nextRuns = omit(s.activeRuns, [runKey]);
             if (migratedRun) nextRuns[c.id] = migratedRun;
             return {
+              draftAgentModels: omit(s.draftAgentModels, [source]),
               conversations: [
                 c,
                 ...s.conversations.filter((v) => v.id !== c.id),

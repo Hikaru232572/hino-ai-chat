@@ -12,7 +12,7 @@ import {
 } from "lucide-react";
 import { desktop } from "../../bridge";
 import type { DraftAttachment } from "../../state/attachments";
-import { useChat } from "../../state/chat";
+import { draftKey, useChat } from "../../state/chat";
 import { t } from "../../i18n/messages";
 import { useLocale } from "../../state/locale";
 import { shouldSend } from "../../state/reducer";
@@ -45,6 +45,22 @@ const PERMISSION_MODES: {
   { value: "fullAccess", label: "完全访问权限", short: "Auto" },
 ];
 
+export function composerModel(
+  models: AgentModel[],
+  state: Pick<
+    ReturnType<typeof useChat.getState>,
+    "current" | "currentBotId" | "conversations" | "draftAgentModels"
+  >,
+) {
+  const id = state.current
+    ? state.conversations.find((c) => c.id === state.current)?.agentModelId
+    : state.draftAgentModels[draftKey(state.currentBotId, null)];
+  return (
+    models.find((m) => m.id === id && m.agentCompatible) ??
+    models.find((m) => m.active)
+  );
+}
+
 export interface ComposerProps {
   inputRef: RefObject<HTMLTextAreaElement | null>;
   hasMessages: boolean;
@@ -59,6 +75,7 @@ export interface ComposerProps {
   dragActive: boolean;
   canSend: boolean;
   modeSwitchBusy: boolean;
+  modelSwitchBusy: boolean;
   agentModels: AgentModel[];
   magpieStatus: MagpieStatus | null;
   magpieLoading: boolean;
@@ -86,6 +103,7 @@ export default function Composer({
   dragActive,
   canSend,
   modeSwitchBusy,
+  modelSwitchBusy,
   agentModels,
   magpieStatus,
   magpieLoading,
@@ -111,12 +129,11 @@ export default function Composer({
         : null))
     : s.pendingPermission;
   const composing = useRef(false);
-  const agentModelName =
-    agentModels.find((model) => model.active)?.name ??
-    t(locale, "composer.selectModel");
-  const activeMagpie = agentModels.find(
-    (model) => model.active && model.provider === "magpie",
-  );
+  const l = (zh: string, ja: string, en: string) =>
+    locale === "ja" ? ja : locale === "en" ? en : zh;
+  const selected = composerModel(agentModels, s);
+  const agentModelName = selected?.name ?? t(locale, "composer.selectModel");
+  const activeMagpie = selected?.provider === "magpie" ? selected : undefined;
   const magpieAvailable =
     magpieStatus?.state === "connected" &&
     magpieStatus.url === activeMagpie?.baseUrl &&
@@ -281,15 +298,19 @@ export default function Composer({
               >
                 <Dropdown.Trigger
                   className="v2-capsule-pill"
-                  aria-label="选择 Agent 模型"
-                  disabled={modeSwitchBusy}
+                  aria-label={l(
+                    "选择 Agent 模型",
+                    "モデルを選択",
+                    "Select agent model",
+                  )}
+                  disabled={modelSwitchBusy}
                 >
                   <span className="v2-pill-mono">
                     {agentModelName}
                     {activeMagpie && !magpieAvailable
                       ? magpieLoading
                         ? "…"
-                        : "（不可用）"
+                        : l("（不可用）", "（利用不可）", " (unavailable)")
                       : ""}
                   </span>
                   <ChevronDown size={11} className="v2-chevron" />
@@ -302,7 +323,7 @@ export default function Composer({
                     align="start"
                   >
                     <Dropdown.Label className="dropdown-label">
-                      直连 Agent 模型
+                      {l("直连 Agent 模型", "API モデル", "Direct API models")}
                     </Dropdown.Label>
                     {agentModels
                       .filter(
@@ -313,23 +334,24 @@ export default function Composer({
                         <Dropdown.Item
                           key={model.id}
                           className="dropdown-item"
-                          disabled={modeSwitchBusy}
+                          disabled={modelSwitchBusy}
                           onSelect={() => onActivateAgentModel(model.id)}
                         >
                           <div>
                             <span>{model.name}</span>
                             <small>{model.modelId}</small>
                           </div>
-                          {model.active && <Check size={15} />}
+                          {selected?.id === model.id && <Check size={15} />}
                         </Dropdown.Item>
                       ))}
                     <Dropdown.Separator className="dropdown-separator" />
                     <Dropdown.Label className="dropdown-label">
-                      Magpie 通道
+                      {l("Magpie 通道", "Magpie 接続", "Magpie gateway")}
                     </Dropdown.Label>
                     {activeMagpie && !magpieAvailable && (
                       <Dropdown.Label className="permission-note">
-                        当前：{activeMagpie.name}（不可用）
+                        {activeMagpie.name} ·{" "}
+                        {l("不可用", "利用不可", "Unavailable")}
                       </Dropdown.Label>
                     )}
                     {magpieStatus?.state === "connected" &&
@@ -350,7 +372,9 @@ export default function Composer({
                               key={model.id}
                               className="dropdown-item"
                               disabled={
-                                modeSwitchBusy || magpieLoading || invalidEffort
+                                modelSwitchBusy ||
+                                magpieLoading ||
+                                invalidEffort
                               }
                               onSelect={() =>
                                 onSelectMagpieModel(
@@ -363,11 +387,26 @@ export default function Composer({
                                 <span>{model.name}</span>
                                 <small>
                                   {invalidEffort ? (
-                                    "请在设置中重新选择推理强度"
+                                    l(
+                                      "请在设置中重新选择推理强度",
+                                      "設定で推論強度を再選択してください",
+                                      "Review reasoning effort in settings",
+                                    )
                                   ) : (
                                     <>
-                                      {model.provider ?? "提供方未知"}
-                                      {model.routingGroup ? " · 路由组" : ""}
+                                      {model.provider ??
+                                        l(
+                                          "提供方未知",
+                                          "不明な提供元",
+                                          "Unknown provider",
+                                        )}
+                                      {model.routingGroup
+                                        ? l(
+                                            " · 路由组",
+                                            " · ルートグループ",
+                                            " · Routing group",
+                                          )
+                                        : ""}
                                     </>
                                   )}
                                 </small>
@@ -381,20 +420,32 @@ export default function Composer({
                         })}
                     {magpieLoading ? (
                       <Dropdown.Label className="permission-note">
-                        正在检测 Magpie…
+                        {l(
+                          "正在检测 Magpie…",
+                          "Magpie を確認中…",
+                          "Checking Magpie…",
+                        )}
                       </Dropdown.Label>
                     ) : (
                       (magpieStatus?.state !== "connected" ||
                         !magpieStatus.models.some((model) => model.isChat)) && (
                         <Dropdown.Label className="permission-note">
-                          暂无可用目录，请在模型设置中检测。
+                          {l(
+                            "暂无可用目录，请在模型设置中检测。",
+                            "モデル設定で接続を確認してください。",
+                            "Check the connection in model settings.",
+                          )}
                         </Dropdown.Label>
                       )
                     )}
                     {!agentModels.length &&
                       !magpieStatus?.models.some((model) => model.isChat) && (
                         <Dropdown.Label className="permission-note">
-                          还未配置聊天模型。
+                          {l(
+                            "还未配置聊天模型。",
+                            "チャットモデルがありません。",
+                            "No chat models configured.",
+                          )}
                         </Dropdown.Label>
                       )}
                     <Dropdown.Separator className="dropdown-separator" />
@@ -403,7 +454,7 @@ export default function Composer({
                       onSelect={() => onOpenSettings("agent")}
                     >
                       <SettingsIcon size={15} />
-                      管理模型
+                      {l("管理模型", "モデル管理", "Manage models")}
                     </Dropdown.Item>
                   </Dropdown.Content>
                 </Dropdown.Portal>
@@ -437,7 +488,9 @@ export default function Composer({
                         key={mode.value}
                         className="dropdown-item permission-option"
                         disabled={modeSwitchBusy}
-                        onSelect={() => void s.setAgentPermissionMode(mode.value)}
+                        onSelect={() =>
+                          void s.setAgentPermissionMode(mode.value)
+                        }
                       >
                         <span>
                           {mode.label} <small>({mode.short})</small>
@@ -449,7 +502,8 @@ export default function Composer({
                     ))}
                     <Dropdown.Separator className="dropdown-separator" />
                     <div className="permission-note">
-                      Ask（请求批准）按原生规则逐项询问；Assist（帮我批准）自动放行工作目录编辑与常规文件操作；Auto（完全访问）由当前 Windows 用户自主执行。
+                      Ask（请求批准）按原生规则逐项询问；Assist（帮我批准）自动放行工作目录编辑与常规文件操作；Auto（完全访问）由当前
+                      Windows 用户自主执行。
                     </div>
                   </Dropdown.Content>
                 </Dropdown.Portal>

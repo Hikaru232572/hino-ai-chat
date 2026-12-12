@@ -245,7 +245,7 @@ impl AttachmentTurn {
                 // official Claude default.
                 let direct_pdf = file.metadata.media_type == PDF
                     && file.metadata.byte_size <= MAX_NATIVE_PDF_BYTES
-                    && db.active_agent_model()?.base_url.is_empty();
+                    && db.conversation_agent_model(&prepared.conversation)?.base_url.is_empty();
                 Ok((file, db.attachment_lease_dir()?, direct_pdf))
             })?;
         let media_type = &file.metadata.media_type;
@@ -367,6 +367,7 @@ mod tests {
         // history grant (a plain ContextAssembler leaves remote as None and
         // would permit all attachments).
         db.save_agent_model(crate::models::AgentModelInput {
+            profile: Default::default(),
             id: None,
             name: "附件授权夹具".into(),
             provider: "custom".into(),

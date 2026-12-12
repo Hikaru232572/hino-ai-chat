@@ -206,6 +206,7 @@ async fn saved_attachment_reaches_sdk_after_reopen() {
     let db = Db::open(&path).unwrap();
     let model = db
         .save_agent_model(AgentModelInput {
+            profile: Default::default(),
             id: None,
             name: "附件探针".into(),
             provider: "custom".into(),
@@ -366,6 +367,7 @@ async fn verify_real_magpie(file: Fixture<'_>, question: &str, expected: &str) {
     let db = Db::open(&path).unwrap();
     let model = db
         .save_agent_model(AgentModelInput {
+            profile: Default::default(),
             id: None,
             name: "附件验收模型".into(),
             provider: "custom".into(),

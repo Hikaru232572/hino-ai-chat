@@ -73,6 +73,8 @@ pub(crate) fn config_fingerprint(
     model: &crate::agent_models::RuntimeModel,
 ) -> Result<String, String> {
     let mut binding = format!("{config_root}\u{0}{}\u{0}{}", model.base_url, model.model);
+    binding.push_str(&serde_json::to_string(&(&model.entry_id, &model.provider, &model.profile))
+        .map_err(|_| "模型配置无效。")?);
     if let Some(magpie) = &model.magpie {
         binding.push_str(&format!("\u{0}magpie\u{0}{}", magpie.revision));
     }
@@ -125,21 +127,30 @@ pub(crate) fn config_env(
             model.api_key.as_str().into()
         },
     ));
+    let aliases = &model.profile.aliases;
+    let gateway = model.magpie.is_some() || !model.base_url.is_empty();
+    let fallback = if gateway { model.model.as_str() } else { "" };
+    fn slot<'a>(value: &'a str, fallback: &'a str) -> &'a str {
+        if value.is_empty() { fallback } else { value }
+    }
+    let haiku = slot(&aliases.haiku, fallback);
+    let small_fast_fallback = if gateway { haiku } else { "" };
+    let fable = if gateway { slot(&aliases.sonnet, fallback) } else { "" };
+    for (key, value) in [
+        ("ANTHROPIC_MODEL", fallback),
+        ("ANTHROPIC_DEFAULT_OPUS_MODEL", slot(&aliases.opus, fallback)),
+        ("ANTHROPIC_DEFAULT_SONNET_MODEL", slot(&aliases.sonnet, fallback)),
+        ("ANTHROPIC_DEFAULT_HAIKU_MODEL", haiku),
+        ("ANTHROPIC_DEFAULT_FABLE_MODEL", fable),
+        ("ANTHROPIC_SMALL_FAST_MODEL", slot(&aliases.small_fast, small_fast_fallback)),
+        ("CLAUDE_CODE_SUBAGENT_MODEL", slot(&aliases.subagent, fallback)),
+    ] {
+        if !value.is_empty() {
+            env.push((key.into(), value.into()));
+        }
+    }
     if model.magpie.is_some() {
         env.push(("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST".into(), "1".into()));
-        // Claude Code also runs auxiliary requests. Keep its built-in aliases
-        // on the selected route, including title/compaction and subagent calls.
-        for variable in [
-            "ANTHROPIC_MODEL",
-            "ANTHROPIC_DEFAULT_OPUS_MODEL",
-            "ANTHROPIC_DEFAULT_SONNET_MODEL",
-            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-            "ANTHROPIC_DEFAULT_FABLE_MODEL",
-            "ANTHROPIC_SMALL_FAST_MODEL",
-            "CLAUDE_CODE_SUBAGENT_MODEL",
-        ] {
-            env.push((variable.into(), model.model.as_str().into()));
-        }
         let mut headers = Vec::new();
         if model.api_key != crate::magpie::CLIENT_KEY {
             headers.push(format!("User-Agent: {}", crate::magpie::USER_AGENT));
@@ -150,12 +161,12 @@ pub(crate) fn config_env(
         if !headers.is_empty() {
             env.push(("ANTHROPIC_CUSTOM_HEADERS".into(), headers.join("\n").into()));
         }
-        if crate::magpie::is_loopback(&model.base_url) {
-            env.retain(|(key, _)| !key.to_string_lossy().eq_ignore_ascii_case("NO_PROXY"));
-            let host = url::Url::parse(&model.base_url)
-                .ok().and_then(|url| url.host_str().map(str::to_owned)).unwrap_or_default();
-            env.push(("NO_PROXY".into(), format!("localhost,127.0.0.1,::1,{host}").into()));
-        }
+    }
+    if crate::magpie::is_loopback(&model.base_url) {
+        env.retain(|(key, _)| !key.to_string_lossy().eq_ignore_ascii_case("NO_PROXY"));
+        let host = url::Url::parse(&model.base_url)
+            .ok().and_then(|url| url.host_str().map(str::to_owned)).unwrap_or_default();
+        env.push(("NO_PROXY".into(), format!("localhost,127.0.0.1,::1,{host}").into()));
     }
     Ok(env)
 }

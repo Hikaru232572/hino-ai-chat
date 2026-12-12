@@ -83,10 +83,10 @@ export const bridge = {
     invoke<BaiShouMemoryStoreResult>("memory_store", { botId, content, tags }),
   baishouMemoryDelete: (botId: string, memoryId: string) =>
     invoke<BaiShouMemoryDeleteResult>("memory_delete", { botId, memoryId }),
-  memoryRemoteAuthorization: (botId: string, modelEntryId: string) =>
-    invoke<MemoryRemoteAuthorization>("memory_remote_authorization", { botId, modelEntryId, organizer: false }),
-  setMemoryChatAuthorization: (botId: string, modelEntryId: string, confirmation: string | null) =>
-    invoke<void>("set_memory_chat_authorization", { botId, modelEntryId, confirmation }),
+  memoryRemoteAuthorization: (botId: string, modelEntryId: string, conversationId?: string | null) =>
+    invoke<MemoryRemoteAuthorization>("memory_remote_authorization", { botId, modelEntryId, organizer: false, conversationId }),
+  setMemoryChatAuthorization: (botId: string, modelEntryId: string, confirmation: string | null, conversationId?: string | null) =>
+    invoke<void>("set_memory_chat_authorization", { botId, modelEntryId, confirmation, conversationId }),
   history: (botId: string, query: HistoryQuery) =>
     invoke<HistoryRecall>("search_history", { botId, query }),
   historyStatus: (botId: string) =>
@@ -110,14 +110,15 @@ export const bridge = {
           before: before ?? null,
         })
       : Promise.resolve([]),
-  newConversation: (botId: string, modelEntryId: string | null) =>
+  newConversation: (botId: string, modelEntryId: string | null, agentModelId?: string | null) =>
     desktop
-      ? invoke<Conversation>("new_conversation", { botId, modelEntryId })
+      ? invoke<Conversation>("new_conversation", { botId, modelEntryId, agentModelId })
       : Promise.resolve({
           id: crypto.randomUUID(),
           botId,
           title: "新对话",
           modelEntryId,
+          agentModelId,
           updatedAt: new Date().toISOString(),
         }),
   deleteConversation: (conversationId: string) =>
@@ -153,8 +154,10 @@ export const bridge = {
   refreshMagpie: () => desktop ? invoke<MagpieStatus>("refresh_magpie") : Promise.resolve(null),
   saveMagpieGateway: (input: { manualUrl: string | null; gatewayKey?: string }) =>
     invoke<MagpieStatus>("save_magpie_gateway", { input }),
-  selectMagpieModel: (modelId: string, effort: string | null = null) =>
-    invoke<AgentModel>("select_magpie_model", { modelId, effort }),
+  setConversationAgentModel: (conversationId: string, agentModelId: string) =>
+    invoke<void>("set_conversation_agent_model", { conversationId, agentModelId }),
+  selectMagpieModel: (modelId: string, effort: string | null = null, conversationId?: string | null, draft = false) =>
+    invoke<AgentModel>("select_magpie_model", { modelId, effort, conversationId, draft }),
   testMagpieModel: (modelId: string) => invoke<string>("test_magpie_model", { modelId }),
   getModelCapabilities: (modelId: string) =>
     invoke<CapabilitySnapshot>("get_model_capabilities", { modelId }),
@@ -236,6 +239,8 @@ export const bridge = {
     invoke<void>("delete_agent_model", { modelId }),
   activateAgentModel: (modelId: string) =>
     invoke<void>("activate_agent_model", { modelId }),
+  verifyAgentModelMatrix: (modelId: string, probeVision = false) =>
+    invoke<import("./types").AgentModelVerificationReport>("verify_agent_model_matrix", { modelId, probeVision }),
   testAgentModel: (modelId: string) =>
     invoke<string>("test_agent_model", { modelId }),
   previewClaudeImport: (source: string | null) =>

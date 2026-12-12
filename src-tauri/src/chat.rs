@@ -152,11 +152,31 @@ impl AppState {
     }
 
     pub fn new_conversation(&self, bot: &str, model: Option<&str>) -> Result<Conversation, String> {
+        self.new_conversation_with_agent(bot, model, None)
+    }
+
+    pub fn new_conversation_with_agent(&self, bot: &str, model: Option<&str>, agent: Option<&str>) -> Result<Conversation, String> {
         let gate = self.lifecycle.lock().map_err(|_| "请求状态不可用。")?;
         if gate.bots.contains(bot) {
             return Err("人物正在删除，请稍候。".into());
         }
-        self.with_db(|db| db.new_bot_conversation(bot, model))
+        self.with_db(|db| db.new_bot_conversation_with_agent(bot, model, agent))
+    }
+
+    pub fn set_conversation_agent_model(&self, conv: &str, entry: &str) -> Result<(), String> {
+        self.with_model_selection(Some(conv), |db| db.set_conversation_agent_model(conv, entry))
+    }
+
+    pub(crate) fn with_model_selection<T>(&self, conversation: Option<&str>, select: impl FnOnce(&Db) -> Result<T, String>) -> Result<T, String> {
+        // Serialize against begin_submission. with_db rechecks active runs, so
+        // release the runs lock before entering it.
+        let _gate = self.lifecycle.lock().map_err(|_| "请求状态不可用。")?;
+        if let Some(id) = conversation {
+            if self.runs.lock().map_err(|_| "请求状态不可用。")?.contains_key(id) {
+                return Err("当前对话正在生成，请先停止。".into());
+            }
+        }
+        self.with_db(select)
     }
     pub fn prepare(
         &self,
@@ -680,7 +700,16 @@ where
     tokio::task::yield_now().await;
     let agent_model = if model == crate::claude::MODEL && !cancel.is_cancelled() {
         let check = async {
-            let selected = state.with_db(|db| db.active_agent_model())?;
+            let selected = state.with_db(|db| {
+                let selected = db.conversation_agent_model(conversation)?;
+                // Pin an inherited selection at first use so a default change cannot
+                // retarget a legacy conversation while this turn is running.
+                db.conn.execute(
+                    "UPDATE conversations SET agent_model_id=? WHERE id=? AND agent_model_id IS NULL",
+                    rusqlite::params![selected.entry_id, conversation],
+                ).map_err(|_| "无法绑定本轮模型。")?;
+                Ok(selected)
+            })?;
             if selected.magpie.is_some() {
                 state.confirm_magpie_model(&selected).await?;
             }
@@ -709,7 +738,7 @@ where
             let guard = state.db.lock().map_err(|_| "本地数据库状态不可用。")?;
             let db = guard.as_ref().map_err(Clone::clone)?;
             if agent_model.as_ref().is_some_and(|selected| {
-                !db.active_agent_model().is_ok_and(|active| selected.matches(&active))
+                !db.conversation_agent_model(conversation).is_ok_and(|active| selected.matches(&active))
             }) {
                 Err(ContextError::Stale)
             } else {

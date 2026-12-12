@@ -69,10 +69,15 @@ fn migration_preserves_v2_rows_and_key_blobs_and_optional_profiles() {
     assert_eq!(
         c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        31
+        33
     );
     for (t, old) in tables.iter().zip(&before) {
         let mut current = rows(&c, t);
+        if *t == "conversations" {
+            for row in &mut current {
+                assert_eq!(row.pop(), Some(Value::Null), "legacy chat should inherit default");
+            }
+        }
         if *t == "settings" {
             current.retain(|row| row.first() != Some(&Value::Text("agent_legacy_cleanup".into())));
         }
@@ -139,6 +144,11 @@ fn migration_preserves_v2_rows_and_key_blobs_and_optional_profiles() {
     let restored = Connection::open(&restored).unwrap();
     for table in tables {
         let mut current = rows(&restored, table);
+        if table == "conversations" {
+            for row in &mut current {
+                assert_eq!(row.pop(), Some(Value::Null));
+            }
+        }
         if table == "settings" {
             current.retain(|row| row.first() != Some(&Value::Text("agent_legacy_cleanup".into())));
         }

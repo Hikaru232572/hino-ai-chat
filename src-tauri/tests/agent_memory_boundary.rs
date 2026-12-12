@@ -106,6 +106,7 @@ async fn sdk_rebuilds_unversioned_context_and_resumes_after_reopen() {
     let path = temp.path().join("chat.sqlite");
     let db = Db::open(&path).unwrap();
     let entry = db.save_agent_model(AgentModelInput {
+        profile: Default::default(),
         id: None, name: "Fixture".into(), provider: "custom".into(),
         base_url: url, model_id: CONFIGURED.into(), api_key: Some(upstream.expected_key.clone()),
     }).unwrap();
@@ -197,6 +198,7 @@ async fn paused_memory_keeps_the_current_conversation_and_hides_recall_from_the_
     upstream.seen.lock().unwrap().clear();
     let db = Db::open(&path).unwrap();
     let entry = db.save_agent_model(AgentModelInput {
+        profile: Default::default(),
         id: None,
         name: "Local SDK".into(),
         provider: "custom".into(),
@@ -339,6 +341,7 @@ async fn baishou_recall_only_changes_the_current_outbound_turn() {
     let path = tmp.path().join("chat.sqlite");
     let db = Db::open(&path).unwrap();
     let entry = db.save_agent_model(AgentModelInput {
+        profile: Default::default(),
         id: None, name: "Synthetic Agent".into(), provider: "custom".into(),
         base_url, model_id: MODEL.into(), api_key: None,
     }).unwrap();
@@ -575,6 +578,7 @@ async fn baishou_writes_only_completed_turns_in_the_background() {
     let db = Db::open(&path).unwrap();
     let entry = db
         .save_agent_model(AgentModelInput {
+            profile: Default::default(),
             id: None,
             name: "Synthetic Agent".into(),
             provider: "custom".into(),
@@ -1044,6 +1048,7 @@ async fn baishou_pending_writes_survive_process_death_and_graceful_exit() {
     let db = Db::open(&root.join("chat.sqlite")).unwrap();
     let model = db
         .save_agent_model(AgentModelInput {
+            profile: Default::default(),
             id: None,
             name: "Synthetic pending fixture".into(),
             provider: "custom".into(),

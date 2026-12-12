@@ -1,6 +1,7 @@
 pub mod api;
 pub mod artifacts;
 mod agent_egress;
+mod openai_bridge;
 mod attachment_agent;
 mod attachments;
 mod attachments_commands;
@@ -219,6 +220,7 @@ pub fn run() {
             commands::list_conversations,
             commands::read_messages,
             commands::new_conversation,
+            commands::set_conversation_agent_model,
             commands::delete_conversation,
             commands::get_agent_workspace,
             commands::choose_workspace_directory,
@@ -235,6 +237,7 @@ pub fn run() {
             commands::select_magpie_model,
             commands::test_magpie_model,
             commands::test_agent_model,
+            commands::verify_agent_model_matrix,
             commands::preview_claude_import,
             commands::import_claude_extensions,
             commands::select_model,

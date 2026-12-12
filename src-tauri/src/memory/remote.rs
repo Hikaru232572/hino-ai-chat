@@ -98,9 +98,12 @@ impl Db {
         Ok(route)
     }
 
-    fn chat_memory_route(&self, model: &str) -> Result<(String, RemoteRoute, String), String> {
+    fn chat_memory_route(&self, model: &str, conversation: Option<&str>) -> Result<(String, RemoteRoute, String), String> {
         if model == crate::claude::MODEL {
-            let selected = self.active_agent_model()?;
+            let selected = match conversation {
+                Some(id) => self.conversation_agent_model(id)?,
+                None => self.active_agent_model()?,
+            };
             let endpoint = if selected.base_url.is_empty() {
                 "https://api.anthropic.com"
             } else {
@@ -120,6 +123,14 @@ impl Db {
                 )
                 .map_err(|e| e.to_string())?;
             route.bind_account(&selected.entry_id, &key_blob);
+            // A grant for one recipient must not authorize newly added auxiliary models.
+            let profile = &selected.profile;
+            if profile.aliases.slots().iter().any(|s| !s.is_empty())
+                || profile.endpoint_tier == "openai_experimental" || profile.auth_mode != "x-api-key"
+            {
+                route.digest = digest(&encode(&(&route.digest, &profile.endpoint_tier,
+                    &profile.auth_mode, &profile.aliases)).map_err(|e| e.to_string())?);
+            }
             let label = if selected.model == "opusplan" {
                 format!("{}（opusplan：Opus / Sonnet）", selected.name)
             } else {
@@ -138,7 +149,7 @@ impl Db {
         model: &str,
         conversation: Option<&str>,
     ) -> Result<RemoteChatPolicy, String> {
-        let (id, route, _) = self.chat_memory_route(model)?;
+        let (id, route, _) = self.chat_memory_route(model, conversation)?;
         let attachment_history = if model == crate::claude::MODEL {
             conversation.map(|conv| self.conversation_has_attachment_sources(conv)).transpose()?.unwrap_or(false)
         } else {
@@ -160,8 +171,12 @@ impl Db {
         bot: &str,
         model: &str,
     ) -> Result<RemoteChatAuthorization, String> {
+        self.chat_authorization_for(bot, model, None)
+    }
+
+    pub(crate) fn chat_authorization_for(&self, bot: &str, model: &str, conversation: Option<&str>) -> Result<RemoteChatAuthorization, String> {
         self.memory_store().scope(bot).map_err(|e| e.to_string())?;
-        let (id, route, label) = self.chat_memory_route(model)?;
+        let (id, route, label) = self.chat_memory_route(model, conversation)?;
         let current = self.find_memory_remote_grant(bot, "chat_context", model, &id, &route)?;
         Ok(RemoteChatAuthorization {
             confirmation: route.digest,
@@ -177,13 +192,19 @@ impl Db {
         model: &str,
         confirmation: Option<&str>,
     ) -> Result<bool, String> {
+        self.set_chat_authorization_for(bot, model, confirmation, None)
+    }
+
+    pub(crate) fn set_chat_authorization_for(
+        &self, bot: &str, model: &str, confirmation: Option<&str>, conversation: Option<&str>,
+    ) -> Result<bool, String> {
         self.memory_store().scope(bot).map_err(|e| e.to_string())?;
         let tx = self
             .conn
             .unchecked_transaction()
             .map_err(|e| e.to_string())?;
         let changed = if let Some(confirmation) = confirmation {
-            let (id, route, _) = self.chat_memory_route(model)?;
+            let (id, route, _) = self.chat_memory_route(model, conversation)?;
             if confirmation != route.digest {
                 return Err("接收方已变化，请重新查看并确认。".into());
             }

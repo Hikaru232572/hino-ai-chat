@@ -482,6 +482,7 @@ mod tests {
         assert!(db.codex_task_attachment_sources(&other_context, &task).unwrap().is_none());
 
         let model = db.save_agent_model(AgentModelInput {
+            profile: Default::default(),
             id: None,
             name: "附件授权夹具".into(),
             provider: "custom".into(),

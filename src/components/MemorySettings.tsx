@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { bridge, desktop } from "../bridge";
-import { CLAUDE_CODE_MODEL_ID } from "../state/chat";
+import { CLAUDE_CODE_MODEL_ID, useChat } from "../state/chat";
 import type { MemoryRemoteAuthorization } from "../types";
 
 function expiryText(expires: number) {
@@ -8,6 +8,7 @@ function expiryText(expires: number) {
 }
 
 export function ChatHistoryAuthorization({ botId }: { botId: string }) {
+  const conversationId = useChat(s => s.currentBotId === botId ? s.current : null);
   const [result, setResult] = useState<
     { botId: string; route: MemoryRemoteAuthorization } | { botId: string; error: string }
   >();
@@ -18,14 +19,14 @@ export function ChatHistoryAuthorization({ botId }: { botId: string }) {
     let current = true;
     setResult(undefined);
     if (desktop) {
-      void bridge.memoryRemoteAuthorization(botId, CLAUDE_CODE_MODEL_ID).then((route) => {
+      void bridge.memoryRemoteAuthorization(botId, CLAUDE_CODE_MODEL_ID, conversationId).then((route) => {
         if (current) setResult({ botId, route });
       }).catch((failure) => {
         if (current) setResult({ botId, error: String(failure) });
       });
     }
     return () => { current = false; };
-  }, [botId, refresh]);
+  }, [botId, conversationId, refresh]);
 
   const lookup = result?.botId === botId ? result : undefined;
   const route = lookup && "route" in lookup ? lookup.route : undefined;
@@ -34,7 +35,7 @@ export function ChatHistoryAuthorization({ botId }: { botId: string }) {
     setBusy(true);
     setError("");
     try {
-      await bridge.setMemoryChatAuthorization(botId, CLAUDE_CODE_MODEL_ID, confirmation);
+      await bridge.setMemoryChatAuthorization(botId, CLAUDE_CODE_MODEL_ID, confirmation, conversationId);
     } catch (e) {
       setError(String(e));
     } finally {

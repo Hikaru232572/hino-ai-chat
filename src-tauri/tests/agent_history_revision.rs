@@ -9,6 +9,7 @@ use hino_chat_core::{claude, context::ContextAssembler, db::Db, models::AgentMod
 fn seed(db: &Db) -> String {
     let model = db
         .save_agent_model(AgentModelInput {
+            profile: Default::default(),
             id: None,
             name: "Fixture".into(),
             provider: "custom".into(),

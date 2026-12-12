@@ -268,8 +268,15 @@ impl Db {
         .transpose()
     }
 
-    fn select_magpie_model(
+    #[cfg(test)]
+    fn select_magpie_model(&self, url: &str, model: &MagpieModel, effort: Option<&str>) -> Result<AgentModelEntry, String> {
+        self.bind_magpie_model(None, false, url, model, effort)
+    }
+
+    fn bind_magpie_model(
         &self,
+        conversation: Option<&str>,
+        draft: bool,
         url: &str,
         model: &MagpieModel,
         effort: Option<&str>,
@@ -287,19 +294,28 @@ impl Db {
             )
             .optional()
             .map_err(db_error)?;
+        // A picker must not rewrite effort or updated_at on a route used by another turn.
+        let reuse = existing.is_some() && (conversation.is_some() || draft);
         let entry = existing.unwrap_or_else(id);
         let time = now();
-        tx.execute(
+        if !reuse {
+            tx.execute(
             "INSERT INTO agent_models(id,name,provider,base_url,model_id,effort,created_at,updated_at)
              VALUES(?,?,'magpie',?,?,?,?,?)
              ON CONFLICT(id) DO UPDATE SET name=excluded.name,effort=excluded.effort,updated_at=excluded.updated_at,
-             verified_at=CASE WHEN agent_models.effort IS excluded.effort THEN agent_models.verified_at END",
+             verified_at=CASE WHEN agent_models.effort IS excluded.effort THEN agent_models.verified_at END
+             WHERE agent_models.effort IS NOT excluded.effort OR agent_models.name<>excluded.name",
             params![entry, model.name, url, model.id, effort, time, time],
         ).map_err(db_error)?;
-        tx.execute(
-            "INSERT INTO settings(key,value) VALUES('agent_model_id',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            [&entry],
-        ).map_err(db_error)?;
+        }
+        if let Some(conv) = conversation {
+            self.set_conversation_agent_model(conv, &entry)?;
+        } else if !draft {
+            tx.execute(
+                "INSERT INTO settings(key,value) VALUES('agent_model_id',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [&entry],
+            ).map_err(db_error)?;
+        }
         tx.commit().map_err(db_error)?;
         self.agent_models()?
             .into_iter()
@@ -380,7 +396,11 @@ impl AppState {
         model_id: &str,
         effort: Option<&str>,
     ) -> Result<AgentModelEntry, String> {
-        self.with_db(|db| {
+        self.select_magpie_for(model_id, effort, None, false)
+    }
+
+    pub(crate) fn select_magpie_for(&self, model_id: &str, effort: Option<&str>, conversation: Option<&str>, draft: bool) -> Result<AgentModelEntry, String> {
+        self.with_model_selection(conversation, |db| {
             let revision = db.magpie_config()?.revision;
             let live = self
                 .magpie
@@ -398,7 +418,7 @@ impl AppState {
                 .iter()
                 .find(|model| model.id == model_id)
                 .ok_or("此模型已不在 Magpie 目录中，请刷新后重新选择。")?;
-            db.select_magpie_model(url, model, effort)
+            db.bind_magpie_model(conversation, draft, url, model, effort)
         })
     }
 

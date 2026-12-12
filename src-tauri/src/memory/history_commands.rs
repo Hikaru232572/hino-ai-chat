@@ -107,11 +107,17 @@ pub fn memory_remote_authorization(
     bot_id: String,
     model_entry_id: String,
     organizer: bool,
+    conversation_id: Option<String>,
 ) -> std::result::Result<RemoteChatAuthorization, String> {
     if organizer || model_entry_id != crate::claude::MODEL {
         return Err("当前构建仅提供 Agent 历史附件授权。".into());
     }
-    state.with_db(|db| db.memory_chat_authorization(&bot_id, &model_entry_id))
+    state.with_db(|db| {
+        if let Some(id) = &conversation_id {
+            if db.conversation_bot(id)? != bot_id { return Err("对话与人物不匹配。".into()); }
+        }
+        db.chat_authorization_for(&bot_id, &model_entry_id, conversation_id.as_deref())
+    })
 }
 
 #[tauri::command]
@@ -120,12 +126,16 @@ pub fn set_memory_chat_authorization(
     bot_id: String,
     model_entry_id: String,
     confirmation: Option<String>,
+    conversation_id: Option<String>,
 ) -> std::result::Result<(), String> {
     if model_entry_id != crate::claude::MODEL {
         return Err("当前构建仅提供 Agent 历史附件授权。".into());
     }
     state.with_db(|db| {
-        db.set_memory_chat_authorization(&bot_id, &model_entry_id, confirmation.as_deref())
+        if let Some(id) = &conversation_id {
+            if db.conversation_bot(id)? != bot_id { return Err("对话与人物不匹配。".into()); }
+        }
+        db.set_chat_authorization_for(&bot_id, &model_entry_id, confirmation.as_deref(), conversation_id.as_deref())
             .map(|_| ())
     })
 }

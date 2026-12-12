@@ -505,6 +505,7 @@ export default function App() {
             dragActive={dragActive}
             canSend={canSend}
             modeSwitchBusy={modeSwitchBusy}
+            modelSwitchBusy={!!currentActive || models.modelBusy}
             agentModels={models.agentModels}
             magpieStatus={models.magpieStatus}
             magpieLoading={models.magpieLoading}

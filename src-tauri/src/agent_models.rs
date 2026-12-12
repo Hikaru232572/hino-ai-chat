@@ -1,4 +1,4 @@
-//! Stage 3 global Agent model storage and the user-triggered connection probe.
+//! Shared Agent model storage and the user-triggered connection probe.
 //!
 //! Key material is protected with Hino's existing DPAPI wrapper and is only
 //! unsealed for a turn or a probe started by the user, never logged or returned.
@@ -8,6 +8,9 @@ use rusqlite::{params, OptionalExtension};
 pub(crate) const KEYLESS_AGENT_PLACEHOLDER: &str = "hino-local-no-key";
 
 pub struct RuntimeModel {
+    pub(crate) provider: String,
+    pub(crate) profile: AgentModelProfile,
+    pub latest_verification: Option<AgentModelVerificationReport>,
     pub(crate) entry_id: String,
     pub(crate) name: String,
     pub(crate) base_url: String,
@@ -22,8 +25,19 @@ pub(crate) struct MagpieBinding {
 }
 
 impl RuntimeModel {
+    pub(crate) fn permits_wire_model(&self, wire: &str) -> bool {
+        std::iter::once(self.model.as_str())
+            .chain(self.profile.aliases.slots())
+            .any(|slot| !slot.is_empty() && permits_wire_model(slot, wire))
+    }
+
     pub(crate) fn matches(&self, other: &Self) -> bool {
         self.entry_id == other.entry_id
+            && self.provider == other.provider
+            && self.profile.endpoint_tier == other.profile.endpoint_tier
+            && self.profile.auth_mode == other.profile.auth_mode
+            && self.profile.aliases == other.profile.aliases
+            && self.profile.capabilities == other.profile.capabilities
             && self.base_url == other.base_url
             && self.model == other.model
             && self.api_key == other.api_key
@@ -35,6 +49,9 @@ impl RuntimeModel {
 /// Claude Code expands its native model aliases before submitting an HTTP body.
 /// A named custom route or full model ID continues to match exactly.
 pub(crate) fn permits_wire_model(configured: &str, wire: &str) -> bool {
+    if wire.is_empty() || wire == "[1m]" {
+        return false;
+    }
     let configured = configured.strip_suffix("[1m]").unwrap_or(configured);
     let wire = wire.strip_suffix("[1m]").unwrap_or(wire);
     if configured == wire {
@@ -59,10 +76,70 @@ fn provider(value: &str) -> Result<&'static str, String> {
     match value.trim() {
         "claude" => Ok("claude"),
         "deepseek" => Ok("deepseek"),
+        "minimax" => Ok("minimax"),
+        "glm" => Ok("glm"),
+        "kimi" => Ok("kimi"),
+        "openrouter" => Ok("openrouter"),
         "ollama" => Ok("ollama"),
         "custom" => Ok("custom"),
         _ => Err("请选择支持的模型提供方。".into()),
     }
+}
+
+pub(crate) fn sdk_version() -> &'static str {
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VERSION.get_or_init(|| {
+        let lock: serde_json::Value = serde_json::from_str(
+            include_str!("../../tools/agent-sdk.lock.json").trim_start_matches('\u{feff}'),
+        )
+        .expect("SDK lock");
+        lock["sdkVersion"].as_str().expect("sdkVersion").to_owned()
+    })
+}
+
+fn endpoint_tier(value: &str) -> Result<(), String> {
+    match value {
+        "anthropic_official" | "custom_gateway" | "openai_experimental" => Ok(()),
+        _ => Err("无效的接口类型。".into()),
+    }
+}
+
+fn auth_mode(value: &str) -> Result<(), String> {
+    match value {
+        "x-api-key" | "bearer" => Ok(()),
+        _ => Err("无效的鉴权方式。".into()),
+    }
+}
+
+impl ModelAliases {
+    pub(crate) fn slots(&self) -> [&str; 5] {
+        [
+            &self.opus,
+            &self.sonnet,
+            &self.haiku,
+            &self.subagent,
+            &self.small_fast,
+        ]
+    }
+}
+
+fn read_profile(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentModelProfile> {
+    Ok(AgentModelProfile {
+        endpoint_tier: r.get("endpoint_tier")?,
+        auth_mode: r.get("auth_mode")?,
+        aliases: ModelAliases {
+            opus: r.get("alias_opus")?,
+            sonnet: r.get("alias_sonnet")?,
+            haiku: r.get("alias_haiku")?,
+            subagent: r.get("alias_subagent")?,
+            small_fast: r.get("alias_small_fast")?,
+        },
+        capabilities: ModelCapabilities {
+            vision: r.get("declared_vision")?,
+            image_gen: r.get("declared_image_gen")?,
+            thinking: r.get("declared_thinking")?,
+        },
+    })
 }
 
 fn base_url(provider: &str, value: &str) -> Result<String, String> {
@@ -72,7 +149,7 @@ fn base_url(provider: &str, value: &str) -> Result<String, String> {
         return if provider == "claude" {
             Ok(String::new())
         } else {
-            Err("请填写 Anthropic 兼容的 Base URL。".into())
+            Err("请填写 Base URL。".into())
         };
     }
     normalize_base(value).map(|normalized| {
@@ -101,20 +178,46 @@ fn model_id(value: &str) -> Result<String, String> {
 impl crate::db::Db {
     pub(crate) fn agent_operation_binding(&self, id: &str) -> Result<String, String> {
         use sha2::{Digest, Sha256};
-        self.conn.query_row(
-            "SELECT provider,base_url,model_id,key_blob FROM agent_models WHERE id=?",
-            [id],
-            |row| {
-                let mut digest = Sha256::new();
-                for at in 0..3 {
-                    let value = row.get::<_, String>(at)?;
-                    digest.update(value.len().to_le_bytes());
-                    digest.update(value.as_bytes());
-                }
-                digest.update(row.get::<_, Vec<u8>>(3)?);
-                Ok(format!("{:x}", digest.finalize()))
-            },
-        ).map_err(model_error)
+        self.conn
+            .query_row(
+                "SELECT provider,base_url,model_id,key_blob FROM agent_models WHERE id=?",
+                [id],
+                |row| {
+                    let mut digest = Sha256::new();
+                    for at in 0..3 {
+                        let value = row.get::<_, String>(at)?;
+                        digest.update(value.len().to_le_bytes());
+                        digest.update(value.as_bytes());
+                    }
+                    digest.update(row.get::<_, Vec<u8>>(3)?);
+                    Ok(format!("{:x}", digest.finalize()))
+                },
+            )
+            .map_err(model_error)
+    }
+
+    fn latest_verification(
+        &self,
+        id: &str,
+    ) -> Result<Option<AgentModelVerificationReport>, String> {
+        let binding = self.agent_operation_binding(id)?;
+        let row: Option<(String,String,String)> = self.conn.query_row(
+            "SELECT v.overall_status,v.tested_at,v.checks_json FROM agent_model_verifications v
+             JOIN agent_models m ON m.id=v.model_entry_id
+             WHERE m.id=? AND v.provider=m.provider AND v.base_url=m.base_url AND v.model_id=m.model_id
+             AND v.endpoint_tier=m.endpoint_tier AND v.auth_mode=m.auth_mode AND v.sdk_version=? AND v.binding=?
+             ORDER BY v.tested_at DESC,v.rowid DESC LIMIT 1",
+            params![id,sdk_version(),binding], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+        ).optional().map_err(model_error)?;
+        row.map(|(overall_status, tested_at, json)| {
+            Ok(AgentModelVerificationReport {
+                overall_status,
+                tested_at,
+                sdk_version: sdk_version().into(),
+                checks: serde_json::from_str(&json).map_err(|_| "验证记录格式错误。")?,
+            })
+        })
+        .transpose()
     }
 
     pub fn agent_models(&self) -> Result<Vec<AgentModelEntry>, String> {
@@ -122,15 +225,17 @@ impl crate::db::Db {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id,name,provider,base_url,model_id,length(key_blob)>0,verified_at IS NOT NULL,updated_at,effort FROM agent_models ORDER BY created_at,rowid",
+                "SELECT id,name,provider,base_url,model_id,length(key_blob)>0,verified_at IS NOT NULL,updated_at,effort,endpoint_tier,auth_mode,alias_opus,alias_sonnet,alias_haiku,alias_subagent,alias_small_fast,declared_vision,declared_image_gen,declared_thinking FROM agent_models ORDER BY created_at,rowid",
             )
             .map_err(model_error)?;
-        let rows = stmt
+        let mut rows = stmt
             .query_map([], |r| {
                 let id: String = r.get(0)?;
                 let base_url: String = r.get(3)?;
                 let agent_compatible = !crate::native::is_native_url(&base_url);
                 Ok(AgentModelEntry {
+                    profile: read_profile(r)?,
+                    latest_verification: None,
                     active: agent_compatible && active.as_deref() == Some(id.as_str()),
                     id,
                     name: r.get(1)?,
@@ -147,6 +252,15 @@ impl crate::db::Db {
             .map_err(model_error)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(model_error)?;
+        for entry in &mut rows {
+            entry.latest_verification = self.latest_verification(&entry.id)?;
+            if entry.provider != "magpie" {
+                entry.verified &= entry
+                    .latest_verification
+                    .as_ref()
+                    .is_some_and(|v| v.overall_status == "verified");
+            }
+        }
         Ok(rows)
     }
 
@@ -156,8 +270,30 @@ impl crate::db::Db {
             return Err("请填写 1–80 字的模型名称，不含换行或控制字符。".into());
         }
         let provider = provider(&input.provider)?;
-        let base = base_url(provider, &input.base_url)?;
+        let mut base = base_url(provider, &input.base_url)?;
+        if input.profile.endpoint_tier == "openai_experimental"
+            && input
+                .base_url
+                .trim()
+                .trim_end_matches('/')
+                .ends_with("/chat/completions")
+        {
+            base = crate::openai_bridge::url(input.base_url.trim())?;
+        }
         let model = model_id(&input.model_id)?;
+        let profile = &input.profile;
+        endpoint_tier(&profile.endpoint_tier)?;
+        auth_mode(&profile.auth_mode)?;
+        if base.is_empty() && profile.endpoint_tier != "anthropic_official" {
+            return Err("请填写网关地址。".into());
+        }
+        let [opus, sonnet, haiku, subagent, small_fast] = profile.aliases.slots().map(str::trim);
+        for alias in [opus, sonnet, haiku, subagent, small_fast] {
+            if !alias.is_empty() {
+                model_id(alias)?;
+            }
+        }
+        let c = &profile.capabilities;
         let blob = if let Some(key) = input.api_key.as_ref() {
             let key = key.trim();
             if key.len() > 4096
@@ -191,7 +327,14 @@ impl crate::db::Db {
             if old_provider == "magpie" {
                 return Err("请从 Magpie 模型目录选择或配置此模型。".into());
             }
-            let same = old_provider == provider && old_base == base && old_model == model;
+            let old_profile = tx
+                .query_row("SELECT * FROM agent_models WHERE id=?", [id], read_profile)
+                .map_err(model_error)?;
+            let same = old_profile.endpoint_tier == profile.endpoint_tier
+                && old_profile.auth_mode == profile.auth_mode
+                && old_provider == provider
+                && old_base == base
+                && old_model == model;
             let verified = if same && blob.is_none() {
                 old_verified
             } else {
@@ -209,11 +352,22 @@ impl crate::db::Db {
             )
             .map_err(model_error)?;
         }
+        tx.execute("UPDATE agent_models SET endpoint_tier=?,auth_mode=?,alias_opus=?,alias_sonnet=?,alias_haiku=?,
+            alias_subagent=?,alias_small_fast=?,declared_vision=?,declared_image_gen=?,declared_thinking=? WHERE id=?",
+            params![profile.endpoint_tier,profile.auth_mode,opus,sonnet,haiku,subagent,small_fast,c.vision,c.image_gen,c.thinking,id]).map_err(model_error)?;
         // The first configured model becomes active so chat can start without a
         // second manual step; later models still require an explicit choice.
         if crate::native::is_native_url(&base) {
-            tx.execute("DELETE FROM settings WHERE key='agent_model_id' AND value=?", [&id])
-                .map_err(model_error)?;
+            tx.execute(
+                "UPDATE conversations SET agent_model_id=NULL WHERE agent_model_id=?",
+                [&id],
+            )
+            .map_err(model_error)?;
+            tx.execute(
+                "DELETE FROM settings WHERE key='agent_model_id' AND value=?",
+                [&id],
+            )
+            .map_err(model_error)?;
         } else if tx
             .query_row(
                 "SELECT value FROM settings WHERE key='agent_model_id'",
@@ -261,8 +415,13 @@ impl crate::db::Db {
     }
 
     pub fn activate_agent_model(&self, id: &str) -> Result<(), String> {
-        let (provider, base_url): (String, String) = self.conn
-            .query_row("SELECT provider,base_url FROM agent_models WHERE id=?", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+        let (provider, base_url): (String, String) = self
+            .conn
+            .query_row(
+                "SELECT provider,base_url FROM agent_models WHERE id=?",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .optional()
             .map_err(model_error)?
             .ok_or("模型不存在，请刷新。")?;
@@ -275,10 +434,38 @@ impl crate::db::Db {
         self.set_setting("agent_model_id", id)
     }
 
+    /// Registry entry ID (not the provider's wire model ID). Never opens DPAPI.
+    pub fn conversation_agent_model_id(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Option<String>, String> {
+        self.conn
+            .query_row(
+                "SELECT coalesce(m.id,(SELECT value FROM settings WHERE key='agent_model_id'))
+             FROM conversations c LEFT JOIN agent_models m ON m.id=c.agent_model_id WHERE c.id=?",
+                [conversation_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map(Option::flatten)
+            .map_err(model_error)
+    }
+
+    pub fn conversation_agent_model(&self, conversation_id: &str) -> Result<RuntimeModel, String> {
+        let Some(id) = self.conversation_agent_model_id(conversation_id)? else {
+            return self.active_agent_model();
+        };
+        let model = self.resolve_runtime_model(&id)?;
+        if crate::native::is_native_url(&model.base_url) {
+            return Err("请为 Agent 对话另选兼容连接。".into());
+        }
+        Ok(model)
+    }
+
     pub fn active_agent_model(&self) -> Result<RuntimeModel, String> {
         let id = self
             .setting("agent_model_id")?
-            .ok_or("尚未设置全局 Agent 模型，请到设置中配置并设为当前模型。")?;
+            .ok_or("请为当前对话选择模型，或在设置中配置新对话默认模型。")?;
         let model = self.agent_model_config(&id)?;
         if crate::native::is_native_url(&model.base_url) {
             return Err("请为 Agent 对话另选兼容连接。".into());
@@ -292,16 +479,18 @@ impl crate::db::Db {
             return Ok(None);
         };
         self.conn
-            .query_row(
-                "SELECT model_id FROM agent_models WHERE id=?",
-                [id],
-                |r| r.get(0),
-            )
+            .query_row("SELECT model_id FROM agent_models WHERE id=?", [id], |r| {
+                r.get(0)
+            })
             .optional()
             .map_err(model_error)
     }
 
     pub fn agent_model_config(&self, id: &str) -> Result<RuntimeModel, String> {
+        self.resolve_runtime_model(id)
+    }
+
+    pub fn resolve_runtime_model(&self, id: &str) -> Result<RuntimeModel, String> {
         let (base_url, model, blob, provider, name, effort): (String, String, Vec<u8>, String, String, Option<String>) = self
             .conn
             .query_row(
@@ -314,13 +503,25 @@ impl crate::db::Db {
             .ok_or("模型不存在，请刷新。")?;
         let (api_key, magpie) = if provider == "magpie" {
             let config = self.magpie_config()?;
-            (config.agent_key(&base_url)?, Some(MagpieBinding { revision: config.revision, effort }))
+            (
+                config.agent_key(&base_url)?,
+                Some(MagpieBinding {
+                    revision: config.revision,
+                    effort,
+                }),
+            )
         } else if blob.is_empty() {
             (String::new(), None)
         } else {
             (secrets::unprotect(&blob)?, None)
         };
         Ok(RuntimeModel {
+            provider,
+            profile: self
+                .conn
+                .query_row("SELECT * FROM agent_models WHERE id=?", [id], read_profile)
+                .map_err(model_error)?,
+            latest_verification: self.latest_verification(id)?,
             entry_id: id.to_owned(),
             name,
             base_url,
@@ -357,7 +558,19 @@ pub(crate) fn messages_url(base_url: &str) -> Result<String, String> {
     }
 }
 
-fn redact(text: &str, key: &str) -> String {
+pub(crate) fn apply_upstream_auth(
+    builder: reqwest::RequestBuilder,
+    model: &RuntimeModel,
+) -> reqwest::RequestBuilder {
+    match model.profile.auth_mode.as_str() {
+        "bearer" if model.api_key.is_empty() => builder,
+        "bearer" => builder.bearer_auth(&model.api_key),
+        _ if model.api_key.is_empty() => builder.header("x-api-key", KEYLESS_AGENT_PLACEHOLDER),
+        _ => builder.header("x-api-key", &model.api_key),
+    }
+}
+
+pub(crate) fn redact(text: &str, key: &str) -> String {
     if key.is_empty() {
         text.to_string()
     } else {
@@ -365,77 +578,30 @@ fn redact(text: &str, key: &str) -> String {
     }
 }
 
-/// One minimal Anthropic Messages request. A successful tool_use is the only
-/// result that marks the model verified; a plain text reply stays unverified.
-pub(crate) async fn probe(model: &RuntimeModel) -> Result<String, String> {
-    let url = messages_url(&model.base_url)?;
-    let mut request = reqwest::Client::new()
-        .post(&url)
-        .timeout(std::time::Duration::from_secs(60))
-        .header("anthropic-version", "2023-06-01")
-        .json(&serde_json::json!({
-            "model": model.model,
-            "max_tokens": 4096,
-            "messages": [{"role":"user","content":"Call the hino_agent_test tool now, without arguments."}],
-            "tools": [{
-                "name": "hino_agent_test",
-                "description": "Connectivity probe. Call this tool immediately.",
-                "input_schema": {"type": "object", "properties": {}, "required": []}
-            }],
-            "tool_choice": {"type": "auto"}
-        }));
-    if !model.api_key.is_empty() {
-        request = request.header("x-api-key", &model.api_key);
+pub(crate) fn upstream_error_message(
+    json: Option<&serde_json::Value>,
+    raw: &[u8],
+    api_key: &str,
+) -> String {
+    if let Some(message) = json.and_then(|v| {
+        [&v["error"]["message"], &v["message"]]
+            .into_iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::trim)
+            .find(|message| !message.is_empty())
+    }) {
+        return redact(message, api_key);
     }
-    let response = request.send().await.map_err(|e| {
-        if e.is_timeout() {
-            "连接超时，请检查模型端点与网络。".to_string()
-        } else if e.is_connect() {
-            "无法连接模型端点，请检查 Base URL 与网络代理。".to_string()
-        } else {
-            "连接请求失败，请检查端点配置。".to_string()
-        }
-    })?;
-    let status = response.status();
-    let body = response
-        .text()
-        .await
-        .map_err(|_| "无法读取模型端点响应。".to_string())?;
-    let value: serde_json::Value = serde_json::from_str(&body)
-        .map_err(|_| format!("模型端点返回了非 JSON 响应（HTTP {status}）。"))?;
-    if !status.is_success() {
-        let detail = value
-            .pointer("/error/message")
-            .and_then(|v| v.as_str())
-            .unwrap_or("端点拒绝了测试请求。");
-        return Err(format!(
-            "连接测试失败（HTTP {status}）：{}",
-            redact(detail, &model.api_key)
-        ));
+    let raw = String::from_utf8_lossy(raw);
+    let body = raw.trim();
+    if body.is_empty() {
+        return "Upstream response body is empty".into();
     }
-    let content = value
-        .get("content")
-        .and_then(|v| v.as_array())
-        .ok_or("模型端点没有返回消息内容。")?;
-    if content
-        .iter()
-        .any(|block| block["type"] == "tool_use" && block["name"] == "hino_agent_test")
-    {
-        return Ok("连接成功，模型已完成一次工具调用。".into());
-    }
-    let text = content
-        .iter()
-        .filter_map(|block| block["text"].as_str())
-        .collect::<String>();
-    if text.is_empty() {
-        Err("连接测试未返回工具调用或文本，模型未被标记为已验证。".into())
-    } else {
-        Err(format!(
-            "端点已连通但未返回工具调用，未标记验证：{}",
-            redact(text.trim(), &model.api_key)
-        ))
-    }
+    redact(body, api_key).chars().take(400).collect()
 }
+
+mod matrix;
+pub(crate) use matrix::verify;
 
 #[cfg(test)]
 mod tests {
@@ -460,6 +626,140 @@ mod tests {
         assert!(normalize_base("http://example.test").is_err());
     }
 
+    #[test]
+    fn profile_validation_and_invalidation() {
+        let db = crate::db::Db::memory().unwrap();
+        let mut input: AgentModelInput = serde_json::from_value(serde_json::json!({
+            "name":"Demo","provider":"kimi","baseUrl":"https://example.test","modelId":"demo"
+        }))
+        .unwrap();
+        input.profile.auth_mode = "invalid".into();
+        assert!(db.save_agent_model(input.clone()).is_err());
+        input.profile.auth_mode = "bearer".into();
+        input.profile.endpoint_tier = "invalid".into();
+        assert!(db.save_agent_model(input.clone()).is_err());
+        input.profile.endpoint_tier = "custom_gateway".into();
+        input.profile.aliases.haiku = "bad id".into();
+        assert!(db.save_agent_model(input.clone()).is_err());
+        input.profile.aliases.haiku = "fast\u{0001}mode".into();
+        assert!(db.save_agent_model(input.clone()).is_err());
+        input.profile.aliases.haiku = "  fast  ".into();
+        let saved = db.save_agent_model(input.clone()).unwrap();
+        assert_eq!(saved.profile.aliases.haiku, "fast");
+        assert_eq!(db.conversation_agent_model_id("missing").unwrap(), None);
+        let id = saved.id;
+        input.id = Some(id.clone());
+        for i in 0..2 {
+            db.conn
+                .execute("UPDATE agent_models SET verified_at='old'", [])
+                .unwrap();
+            if i == 0 {
+                input.profile.auth_mode = "x-api-key".into()
+            } else {
+                input.base_url = "https://example.org".into()
+            }
+            let entry = db.save_agent_model(input.clone()).unwrap();
+            assert!(!entry.verified);
+            assert!(db
+                .conn
+                .query_row("SELECT verified_at IS NULL FROM agent_models", [], |r| r
+                    .get::<_, bool>(
+                    0
+                ))
+                .unwrap());
+        }
+    }
+
+    #[test]
+    fn official_claude_injects_only_explicit_slots() {
+        let db = crate::db::Db::memory().unwrap();
+        let input = serde_json::from_value(serde_json::json!({
+            "name":"Claude","provider":"claude","baseUrl":"","modelId":"sonnet",
+            "aliases":{"haiku":"claude-haiku-test","subagent":"claude-sonnet-test"}
+        }))
+        .unwrap();
+        let entry = db.save_agent_model(input).unwrap();
+        let mut model = db.resolve_runtime_model(&entry.id).unwrap();
+        let slot_env = |model: &RuntimeModel| {
+            crate::claude_sdk::config_env("test", model, None)
+                .unwrap()
+                .into_iter()
+                .map(|(key, value)| (key.into_string().unwrap(), value.into_string().unwrap()))
+                .filter(|(key, _)| {
+                    key.starts_with("ANTHROPIC_DEFAULT_")
+                        || matches!(
+                            key.as_str(),
+                            "ANTHROPIC_MODEL"
+                                | "ANTHROPIC_SMALL_FAST_MODEL"
+                                | "CLAUDE_CODE_SUBAGENT_MODEL"
+                        )
+                })
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        let env = slot_env(&model);
+        assert_eq!(env.len(), 2);
+        assert_eq!(env["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "claude-haiku-test");
+        assert_eq!(env["CLAUDE_CODE_SUBAGENT_MODEL"], "claude-sonnet-test");
+
+        model.profile.aliases.opus = "custom-opus".into();
+        model.profile.aliases.sonnet = "custom-sonnet".into();
+        model.profile.aliases.small_fast = "custom-small".into();
+        let env = slot_env(&model);
+        assert_eq!(env.len(), 5);
+        assert_eq!(env["ANTHROPIC_DEFAULT_OPUS_MODEL"], "custom-opus");
+        assert_eq!(env["ANTHROPIC_DEFAULT_SONNET_MODEL"], "custom-sonnet");
+        assert_eq!(env["ANTHROPIC_SMALL_FAST_MODEL"], "custom-small");
+    }
+
+    #[test]
+    fn auth_and_direct_slots_are_exclusive() {
+        let db = crate::db::Db::memory().unwrap();
+        for provider in ["deepseek", "openrouter", "custom"] {
+            let input=serde_json::from_value(serde_json::json!({
+                "name":"Demo","provider":provider,"baseUrl":"http://127.0.0.1:9876","modelId":"main",
+                "aliases":{"haiku":"deepseek-chat"}
+            })).unwrap();
+            let mut model = db
+                .resolve_runtime_model(&db.save_agent_model(input).unwrap().id)
+                .unwrap();
+            let env: std::collections::HashMap<_, _> =
+                crate::claude_sdk::config_env("test", &model, None)
+                    .unwrap()
+                    .into_iter()
+                    .map(|(k, v)| (k.into_string().unwrap(), v.into_string().unwrap()))
+                    .collect();
+            for key in [
+                "ANTHROPIC_MODEL",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                "ANTHROPIC_DEFAULT_FABLE_MODEL",
+                "CLAUDE_CODE_SUBAGENT_MODEL",
+            ] {
+                assert_eq!(env[key], "main");
+            }
+            assert_eq!(env["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "deepseek-chat");
+            assert_eq!(env["ANTHROPIC_SMALL_FAST_MODEL"], "deepseek-chat");
+            assert!(env["NO_PROXY"].contains("127.0.0.1"));
+            assert!(model.permits_wire_model("deepseek-chat"));
+            assert!(!model.permits_wire_model("gpt-4o-random"));
+            let req = |m: &RuntimeModel| {
+                apply_upstream_auth(reqwest::Client::new().post(&m.base_url), m)
+                    .build()
+                    .unwrap()
+            };
+            model.api_key = "fixture".into();
+            let r = req(&model);
+            assert_eq!(r.headers()["x-api-key"], "fixture");
+            assert!(!r.headers().contains_key("authorization"));
+            model.profile.auth_mode = "bearer".into();
+            let r = req(&model);
+            assert_eq!(r.headers()["authorization"], "Bearer fixture");
+            assert!(!r.headers().contains_key("x-api-key"));
+            model.api_key.clear();
+            assert!(!req(&model).headers().contains_key("authorization"));
+        }
+    }
+
     #[tokio::test]
     async fn probe_only_verifies_a_tool_call() {
         use axum::{routing::post, Json, Router};
@@ -479,12 +779,13 @@ mod tests {
                 })))
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let model = RuntimeModel {
+            provider: "custom".into(),
+            profile: Default::default(),
+            latest_verification: None,
             entry_id: "fixture".into(),
             name: "Fixture".into(),
             magpie: None,
@@ -492,7 +793,7 @@ mod tests {
             model: "test-model".into(),
             api_key: "unit-test-key".into(),
         };
-        let note = probe(&model).await.unwrap();
-        assert!(note.contains("工具调用"), "{note}");
+        let (_, call) = matrix::probe(&model).await.unwrap();
+        assert_eq!(call, "toolu_test");
     }
 }

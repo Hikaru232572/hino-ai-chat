@@ -402,7 +402,21 @@ impl Db {
         bot: &str,
         model: Option<&str>,
     ) -> Result<Conversation, String> {
+        self.new_bot_conversation_with_agent(bot, model, None)
+    }
+
+    pub fn new_bot_conversation_with_agent(
+        &self, bot: &str, model: Option<&str>, agent: Option<&str>,
+    ) -> Result<Conversation, String> {
+        let agent_model_id = match agent {
+            Some(id) => {
+                self.validate_agent_target(id)?;
+                Some(id.to_owned())
+            }
+            None => self.setting("agent_model_id")?,
+        };
         let c = Conversation {
+            agent_model_id,
             id: id(),
             bot_id: bot.into(),
             title: "新对话".into(),
@@ -411,20 +425,21 @@ impl Db {
         };
         self.conn
             .execute(
-                "INSERT INTO conversations(id,title,model_entry_id,updated_at,bot_id) VALUES(?,?,?,?,?)",
-                params![c.id, c.title, c.model_entry_id, c.updated_at, c.bot_id],
+                "INSERT INTO conversations(id,title,model_entry_id,updated_at,bot_id,agent_model_id) VALUES(?,?,?,?,?,?)",
+                params![c.id, c.title, c.model_entry_id, c.updated_at, c.bot_id, c.agent_model_id],
             )
             .map_err(err)?;
         Ok(c)
     }
     pub fn conversations(&self) -> Result<Vec<Conversation>, String> {
-        let mut st=self.conn.prepare("SELECT id,title,model_entry_id,updated_at,bot_id FROM conversations ORDER BY updated_at DESC,rowid DESC").map_err(err)?;
+        let mut st=self.conn.prepare("SELECT id,title,model_entry_id,updated_at,bot_id,agent_model_id FROM conversations ORDER BY updated_at DESC,rowid DESC").map_err(err)?;
         let rows = st
             .query_map([], |r| {
                 Ok(Conversation {
                     id: r.get(0)?,
                     title: r.get(1)?,
                     model_entry_id: r.get(2)?,
+                    agent_model_id: r.get(5)?,
                     updated_at: r.get(3)?,
                     bot_id: r.get(4)?,
                 })
@@ -434,6 +449,29 @@ impl Db {
             .map_err(err)?;
         Ok(rows)
     }
+    fn validate_agent_target(&self, id: &str) -> Result<(), String> {
+        let (provider, url, model): (String, String, String) = self.conn.query_row(
+            "SELECT provider,base_url,model_id FROM agent_models WHERE id=?", [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).optional().map_err(err)?.ok_or("模型不存在，请刷新。")?;
+        if crate::native::is_native_url(&url) {
+            return Err("此连接仅用于原生操作。".into());
+        }
+        if provider == "magpie" && !self.magpie_model_metadata(&url, &model)?.is_some_and(|m| m.is_chat()) {
+            return Err("请从当前 Magpie 目录选择聊天模型。".into());
+        }
+        Ok(())
+    }
+
+    pub fn set_conversation_agent_model(&self, conversation_id: &str, agent_model_id: &str) -> Result<(), String> {
+        self.validate_agent_target(agent_model_id)?;
+        if self.conn.execute("UPDATE conversations SET agent_model_id=? WHERE id=?",
+            params![agent_model_id,conversation_id]).map_err(err)? == 0 {
+            return Err("对话不存在。".into());
+        }
+        Ok(())
+    }
+
     pub fn select_model(&self, conv: &str, model: &str) -> Result<(), String> {
         self.conn
             .execute(

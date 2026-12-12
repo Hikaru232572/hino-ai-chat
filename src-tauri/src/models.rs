@@ -33,9 +33,68 @@ pub struct ProviderInput {
     pub api_key: Option<String>,
     pub models: Vec<ModelInput>,
 }
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ModelAliases {
+    pub opus: String,
+    pub sonnet: String,
+    pub haiku: String,
+    pub subagent: String,
+    pub small_fast: String,
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ModelCapabilities {
+    pub vision: bool,
+    pub image_gen: bool,
+    pub thinking: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerificationCheck {
+    pub key: String,
+    pub status: String,
+    pub message: String,
+    pub latency_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentModelVerificationReport {
+    pub sdk_version: String,
+    pub overall_status: String,
+    pub tested_at: String,
+    pub checks: Vec<VerificationCheck>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AgentModelProfile {
+    pub endpoint_tier: String,
+    pub auth_mode: String,
+    pub aliases: ModelAliases,
+    pub capabilities: ModelCapabilities,
+}
+
+impl Default for AgentModelProfile {
+    fn default() -> Self {
+        Self {
+            endpoint_tier: "anthropic_official".into(),
+            auth_mode: "x-api-key".into(),
+            aliases: ModelAliases::default(),
+            capabilities: ModelCapabilities::default(),
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentModelEntry {
+    #[serde(flatten)]
+    pub profile: AgentModelProfile,
+    pub latest_verification: Option<AgentModelVerificationReport>,
     pub id: String,
     pub name: String,
     pub provider: String,
@@ -51,6 +110,8 @@ pub struct AgentModelEntry {
 #[derive(Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentModelInput {
+    #[serde(flatten)]
+    pub profile: AgentModelProfile,
     pub id: Option<String>,
     pub name: String,
     pub provider: String,
@@ -86,6 +147,8 @@ pub struct BotInput {
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Conversation {
+    #[serde(default)]
+    pub agent_model_id: Option<String>,
     pub id: String,
     pub bot_id: String,
     pub title: String,

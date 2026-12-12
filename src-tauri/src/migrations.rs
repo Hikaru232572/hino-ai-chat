@@ -4,7 +4,7 @@ use rusqlite::{types::ValueRef, Connection, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-pub(crate) const CURRENT_SCHEMA: i64 = 32;
+pub(crate) const CURRENT_SCHEMA: i64 = 33;
 fn db_error(error: rusqlite::Error) -> String {
     #[cfg(debug_assertions)]
     {
@@ -215,6 +215,10 @@ pub(crate) fn upgrade(c: &Connection, path: Option<&Path>) -> Result<(), String>
     migrate(c, version, path)
 }
 fn migrate(c: &Connection, version: i64, path: Option<&Path>) -> Result<(), String> {
+    migrate_to(c, version, path, CURRENT_SCHEMA)
+}
+
+fn migrate_to(c: &Connection, version: i64, path: Option<&Path>, target: i64) -> Result<(), String> {
     integrity(c)?;
     let before = Snapshot::capture(c, version)?;
     if let Some(path) = path {
@@ -405,6 +409,21 @@ fn migrate(c: &Connection, version: i64, path: Option<&Path>) -> Result<(), Stri
         ))
         .map_err(db_error)?;
     }
+    if version < 33 && target >= 33 {
+        // Some upgrade fixtures replay earlier versions on an already extended database.
+        let present: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('agent_models') WHERE name='endpoint_tier')",
+            [], |row| row.get(0),
+        ).map_err(db_error)?;
+        if !present {
+            tx.execute_batch(include_str!("../migrations/033_agent_model_profiles_and_matrix.sql"))
+                .map_err(db_error)?;
+        }
+        tx.prepare("SELECT m.auth_mode,m.alias_opus,m.alias_sonnet,m.alias_haiku,m.alias_small_fast,
+                    m.alias_subagent,m.declared_vision,m.declared_thinking,m.declared_image_gen,
+                    c.agent_model_id,v.binding FROM agent_models m, conversations c, agent_model_verifications v LIMIT 0")
+            .map_err(db_error)?;
+    }
     integrity(&tx)?;
     if version == 1 {
         let invalid: i64 = tx
@@ -418,7 +437,7 @@ fn migrate(c: &Connection, version: i64, path: Option<&Path>) -> Result<(), Stri
             return Err("旧会话人物归属校验失败，已回滚。".into());
         }
     }
-    tx.pragma_update(None, "user_version", CURRENT_SCHEMA)
+    tx.pragma_update(None, "user_version", target)
         .map_err(db_error)?;
     tx.commit().map_err(db_error)
 }
@@ -426,6 +445,17 @@ fn migrate(c: &Connection, version: i64, path: Option<&Path>) -> Result<(), Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn upgrade_032_preserves_old_model() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(include_str!("../migrations/001_initial.sql")).unwrap();
+        migrate_to(&c, 1, None, 32).unwrap();
+        c.execute("INSERT INTO agent_models(id,name,provider,base_url,model_id,created_at,updated_at) VALUES('a','A','claude','','opus','1','1')", []).unwrap();
+        upgrade(&c, None).unwrap();
+        let defaults: bool = c.query_row("SELECT endpoint_tier='anthropic_official' AND auth_mode='x-api-key' AND alias_haiku='' AND declared_vision=0 AND model_id='opus' FROM agent_models WHERE id='a'", [], |r| r.get(0)).unwrap();
+        assert!(defaults);
+    }
+
     fn old() -> Connection {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(include_str!("../migrations/001_initial.sql"))

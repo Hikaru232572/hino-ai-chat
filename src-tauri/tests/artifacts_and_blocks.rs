@@ -165,12 +165,12 @@ async fn workspace_listing_artifacts_and_path_traversal_guards_work() {
     assert_eq!(a2.version, 2);
     assert_eq!(db.list_artifacts(&conv.id).unwrap().len(), 2);
 
-    // Schema version is 32.
+    // Schema version is 33.
     let conn = Connection::open(dir.path().join("chat.sqlite")).unwrap();
     let ver: i64 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 32);
+    assert_eq!(ver, 33);
 }
 
 #[test]

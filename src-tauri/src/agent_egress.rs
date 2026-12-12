@@ -1,7 +1,7 @@
 //! Per-turn Anthropic wire boundary used by both bundled Agent transports.
 use crate::{
     agent_models::RuntimeModel, api, chat::AppState, context::PreparedContext,
-    dispatch::RequestDispatcher, models::WireMessage,
+    dispatch::RequestDispatcher, models::WireMessage, openai_bridge,
 };
 use axum::{
     body::{Body, Bytes},
@@ -103,12 +103,14 @@ impl AgentEgress {
                 body,
                 reply,
             } = incoming;
-            let allowed_payload = body.is_empty()
+            let allowed_payload = (method == Method::GET && body.is_empty())
                 || serde_json::from_slice::<serde_json::Value>(&body)
                     .ok()
-                    .is_some_and(|value| value["model"].as_str().is_some_and(|wire| {
-                        crate::agent_models::permits_wire_model(&model.model, wire)
-                    }));
+                    .is_some_and(|value| {
+                        value["model"]
+                            .as_str()
+                            .is_some_and(|wire| model.permits_wire_model(wire))
+                    });
             if !allowed_payload {
                 let _ = reply.send(
                     (StatusCode::BAD_REQUEST, "模型与已授权的接收方不一致。").into_response(),
@@ -135,41 +137,84 @@ impl AgentEgress {
                 uri.path_and_query()
                     .map_or(uri.path(), |path| path.as_str())
             );
-            let mut builder = client.request(method, recipient);
-            for (name, val) in &headers {
-                if !matches!(
-                    name.as_str(),
-                    "host"
-                        | "x-api-key"
-                        | "authorization"
-                        | "connection"
-                        | "transfer-encoding"
-                        | "content-length"
-                        | "proxy-authorization"
-                        | "upgrade"
-                        | "te"
-                        | "trailer"
-                        | "expect"
-                        | "cookie"
-                        | "accept-encoding"
-                ) {
-                    builder = builder.header(name, val);
+            let bridge =
+                model.profile.endpoint_tier == "openai_experimental" && model.magpie.is_none();
+            let mut stream = false;
+            let (mut builder, body) = if bridge {
+                if uri.path() != "/v1/messages" {
+                    let _ = reply.send(openai_bridge::error(
+                        StatusCode::NOT_FOUND,
+                        "Only Messages is supported by this bridge.",
+                    ));
+                    continue;
                 }
-            }
-            let key = if model.api_key.is_empty() {
-                crate::agent_models::KEYLESS_AGENT_PLACEHOLDER
+                let value = serde_json::from_slice(&body).map_err(|_| "无效消息。")?;
+                let vision = model.profile.capabilities.vision
+                    || model.latest_verification.as_ref().is_some_and(|report| {
+                        report
+                            .checks
+                            .iter()
+                            .any(|check| check.key == "vision_input" && check.status == "verified")
+                    });
+                let translated = match openai_bridge::request(&value, vision) {
+                    Ok(value) => value,
+                    Err(e) => {
+                        let _ = reply.send(openai_bridge::error(
+                            StatusCode::BAD_REQUEST,
+                            &crate::agent_models::redact(&e, &model.api_key),
+                        ));
+                        continue;
+                    }
+                };
+                stream = translated["stream"] == true;
+                let data = Bytes::from(translated.to_string());
+                if data.len() > AGENT_BODY_LIMIT {
+                    let _ = reply.send(openai_bridge::error(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "16 MiB request limit",
+                    ));
+                    continue;
+                }
+                (
+                    client
+                        .post(openai_bridge::url(&model.base_url)?)
+                        .header("content-type", "application/json"),
+                    data,
+                )
             } else {
-                &model.api_key
+                let mut builder = client.request(method, recipient);
+                for (name, val) in &headers {
+                    if !matches!(
+                        name.as_str(),
+                        "host"
+                            | "x-api-key"
+                            | "authorization"
+                            | "connection"
+                            | "transfer-encoding"
+                            | "content-length"
+                            | "proxy-authorization"
+                            | "upgrade"
+                            | "te"
+                            | "trailer"
+                            | "expect"
+                            | "cookie"
+                            | "accept-encoding"
+                    ) {
+                        builder = builder.header(name, val);
+                    }
+                }
+                (builder, body)
             };
-            builder = builder.header("x-api-key", key);
+            builder = crate::agent_models::apply_upstream_auth(builder, model);
             let has_body = !body.is_empty();
             if has_body {
                 builder = builder.body(body.clone());
             }
             let mut audit = None;
+            let mut delivery = openai_bridge::Delivery(None);
             let upstream = api::checked_send(builder, cancel, &mut |poll| {
                 RequestDispatcher::with_chat_handoff_db(state, prepared, cancel, |active, db| {
-                    if !model.matches(&db.active_agent_model()?) {
+                    if !model.matches(&db.conversation_agent_model(&prepared.conversation)?) {
                         return Err("本轮 Agent 接收方已变化。".into());
                     }
                     if audit.is_none() && has_body {
@@ -179,6 +224,19 @@ impl AgentEgress {
                             "agent_http",
                             &body,
                         )?;
+                        if bridge {
+                            if let Some(id) = audit.clone() {
+                                let database = state.db.clone();
+                                delivery.0 = Some(Box::new(move || {
+                                    if let Ok(guard) = database.lock() {
+                                        if let Ok(db) = guard.as_ref() {
+                                            let _ =
+                                                db.mark_memory_delivery(&id, "interrupted", None);
+                                        }
+                                    }
+                                }));
+                            }
+                        }
                         active
                             .network_started
                             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -200,11 +258,25 @@ impl AgentEgress {
                             .with_db(|db| db.mark_memory_delivery(&id, "response_received", ack))?;
                     }
                     if status.is_redirection() {
+                        delivery.0 = None;
                         (StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({
                             "type":"error",
                             "error":{"type":"invalid_request_error","message":"模型接收方返回重定向，已停止转发。"}
                         }))).into_response()
                     } else {
+                        if bridge {
+                            let answer = openai_bridge::response(
+                                response,
+                                stream,
+                                &model.model,
+                                &model.api_key,
+                                cancel,
+                                delivery,
+                            )
+                            .await;
+                            let _ = reply.send(answer);
+                            continue;
+                        }
                         let mut answer = Response::builder().status(status);
                         for name in ["content-type", "request-id", "x-request-id", "retry-after"] {
                             if let Some(val) = response.headers().get(name) {
@@ -220,7 +292,8 @@ impl AgentEgress {
                     if let Some(id) = audit {
                         state.with_db(|db| db.mark_memory_delivery(&id, "interrupted", None))?;
                     }
-                    (StatusCode::BAD_GATEWAY, "模型请求已中断。").into_response()
+                    delivery.0 = None;
+                    openai_bridge::error(StatusCode::BAD_GATEWAY, "模型请求已中断。")
                 }
             };
             let _ = reply.send(answer);
@@ -240,7 +313,9 @@ fn augment_messages(body: &[u8], prompt: &str, reference: &WireMessage) -> Optio
         content.as_str() == Some(prompt)
             || content.as_array().is_some_and(|parts| {
                 !parts.iter().any(|part| part["type"] == "tool_result")
-                    && parts.iter().any(|part| part["type"] == "text" && part["text"] == prompt)
+                    && parts
+                        .iter()
+                        .any(|part| part["type"] == "text" && part["text"] == prompt)
             })
     })?;
     messages.insert(index, serde_json::to_value(reference).ok()?);
@@ -250,6 +325,93 @@ fn augment_messages(body: &[u8], prompt: &str, reference: &WireMessage) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn conversation_routing_survives_another_selection_during_forwarding() {
+        use axum::{routing::post, Json};
+        use std::sync::Arc;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let signals = (entered.clone(), resume.clone());
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", socket.local_addr().unwrap());
+        let app = Router::new().route(
+            "/v1/messages",
+            post(move |Json(v): Json<serde_json::Value>| async move {
+                assert_eq!(v["model"], "m1");
+                signals.0.notify_one();
+                signals.1.notified().await;
+                "ok"
+            }),
+        );
+        tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+        let db = crate::db::Db::memory().unwrap();
+        let add = |name: &str| {
+            db.save_agent_model(
+                serde_json::from_value(serde_json::json!({
+                    "provider":"custom","name":name,"modelId":name,"baseUrl":base
+                }))
+                .unwrap(),
+            )
+            .unwrap()
+            .id
+        };
+        let m1 = add("m1");
+        let m2 = add("m2");
+        let a = db.new_conversation(None).unwrap();
+        let b = db
+            .new_bot_conversation_with_agent("hino", None, Some(&m2))
+            .unwrap();
+        assert!(a.model_entry_id.is_none() && b.model_entry_id.is_none());
+        assert_eq!(db.conversation_agent_model(&b.id).unwrap().model, "m2");
+        let model = db.conversation_agent_model(&a.id).unwrap();
+        assert_eq!(model.model, "m1");
+        let prepared = Arc::new(
+            db.prepare_remote_chat(&a.id, crate::claude::MODEL, "test", None)
+                .unwrap(),
+        );
+        let state = AppState::new(Ok(db));
+        let cancel = CancellationToken::new();
+        state
+            .begin_submission("turn", &a.id, cancel.clone())
+            .unwrap();
+        state.register_context("turn", prepared.clone()).unwrap();
+        assert!(state.set_conversation_agent_model(&a.id, &m2).is_err());
+        let mut egress = AgentEgress::listen().await.unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let request = client
+            .post(format!("{}/v1/messages", egress.url))
+            .header("x-api-key", &egress.token)
+            .json(&serde_json::json!({"model":"m1","messages":[]}));
+        let exercise = async {
+            let pending = tokio::spawn(request.send());
+            entered.notified().await;
+            state.set_conversation_agent_model(&b.id, &m1).unwrap();
+            state.with_db(|db| db.activate_agent_model(&m2)).unwrap();
+            state.set_conversation_agent_model(&b.id, &m2).unwrap();
+            resume.notify_one();
+            assert_eq!(pending.await.unwrap().unwrap().text().await.unwrap(), "ok");
+            state
+                .with_db(|db| {
+                    db.activate_agent_model(&m1)?;
+                    db.delete_agent_model(&m2)?;
+                    assert!(db
+                        .conversations()?
+                        .iter()
+                        .find(|c| c.id == b.id)
+                        .unwrap()
+                        .agent_model_id
+                        .is_none());
+                    assert_eq!(db.conversation_agent_model(&b.id)?.entry_id, m1);
+                    Ok(())
+                })
+                .unwrap();
+        };
+        tokio::select! {
+            r=egress.run(&state,&prepared,&model,&cancel,None,|_,_|async{Ok(client)})=>panic!("{r:?}"),
+            r=tokio::time::timeout(std::time::Duration::from_secs(10),exercise)=>r.unwrap(),
+        }
+    }
 
     #[tokio::test]
     async fn a_request_exceeding_the_body_limit_is_rejected_before_forwarding() {
@@ -265,7 +427,10 @@ mod tests {
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
         let body: serde_json::Value = response.json().await.unwrap();
         assert_eq!(body["error"]["type"], "invalid_request_error");
-        assert!(body["error"]["message"].as_str().unwrap().contains("16 MiB"));
+        assert!(body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("16 MiB"));
         assert!(egress.incoming.try_recv().is_err());
     }
 }

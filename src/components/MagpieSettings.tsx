@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { bridge, desktop } from "../bridge";
 import { currentCapabilitySnapshot, operationLabel } from "../model-capabilities";
+import { useLocale } from "../state/locale";
 import { useChat } from "../state/chat";
 import type {
   AgentModel,
@@ -47,6 +48,9 @@ function details(model: MagpieModel) {
 }
 
 export default function MagpieSettings() {
+  const locale = useLocale(s => s.locale);
+  const label = (zh: string, ja: string, en: string) => locale === "ja" ? ja : locale === "en" ? en : zh;
+  const defaultLabel = label("新对话默认模型", "新規チャットの既定", "Default for new chats");
   const [status, setStatus] = useState<MagpieStatus | null>(null);
   const [models, setModels] = useState<AgentModel[]>([]);
   const [url, setUrl] = useState("");
@@ -247,7 +251,7 @@ export default function MagpieSettings() {
       </div>
       {active && (
         <p className="magpie-status">
-          当前：{active.name}
+          {defaultLabel} · {active.name}
           {active.effort ? ` · ${active.effort}` : " · 默认推理强度"} ·{" "}
           {active.verified ? "已通过工具调用测试" : "尚未验证工具调用"}
           {!available && " · 当前不可用，请检测网关或重新选择模型"}
@@ -289,7 +293,7 @@ export default function MagpieSettings() {
               >
                 <span>
                   <strong>{model.name}</strong>
-                  {available && active?.modelId === model.id && " · 当前"}
+                  {available && active?.modelId === model.id && " · " + defaultLabel}
                 </span>
                 <small>{model.id}</small>
                 <small>{details(model)}</small>
@@ -345,11 +349,11 @@ export default function MagpieSettings() {
               void run(async () => {
                 await bridge.selectMagpieModel(chosen, effort || null);
                 setModels(await bridge.listAgentModels());
-                setNotice("已设为当前模型，下一回合生效。");
+                setNotice(defaultLabel + " · " + chosen);
               })
             }
           >
-            使用此模型
+            {label("设为新建对话默认模型", "新規チャットの既定に設定", "Set as default for new chats")}
           </button>
           <CapabilityPanel model={selected} status={status} />
         </>
@@ -377,7 +381,7 @@ export default function MagpieSettings() {
               })
             }
           >
-            <RefreshCw size={14} /> 测试当前模型工具调用
+            <RefreshCw size={14} /> {label("测试默认模型工具调用", "既定モデルのツールをテスト", "Test default model tools")}
           </button>
           <p className="magpie-hint">
             会发起真实模型调用，可能消耗模型用量。

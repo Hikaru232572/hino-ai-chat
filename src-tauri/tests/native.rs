@@ -518,6 +518,7 @@ fn native_turn_commit_bumps_history_revision_for_mixed_sessions() {
     db.finish(&assistant, "本地回复", "complete", None).unwrap();
     let model = db
         .save_agent_model(hino_chat_core::models::AgentModelInput {
+            profile: Default::default(),
             id: None,
             name: "Fixture".into(),
             provider: "custom".into(),

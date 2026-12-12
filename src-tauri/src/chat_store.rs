@@ -201,6 +201,10 @@ impl Db {
         &self,
         model: &str,
     ) -> Result<(ModelProfile, String), ContextError> {
+        self.profile_config_for(model, None)
+    }
+
+    fn profile_config_for(&self, model: &str, conversation: Option<&str>) -> Result<(ModelProfile, String), ContextError> {
         let defaults = self
             .budget_defaults()
             .map_err(|_| ContextError::Invalid)?;
@@ -208,7 +212,10 @@ impl Db {
             let mut profile = ModelProfile::default();
             // The agent path runs on the user's active provider model; resolve
             // its real window instead of treating the pseudo entry as unknown.
-            let active = self.setting("agent_model_id").map_err(|_| ContextError::Invalid)?;
+            let active = match conversation {
+                Some(id) => self.conversation_agent_model_id(id),
+                None => self.setting("agent_model_id"),
+            }.map_err(|_| ContextError::Invalid)?;
             let info: Option<(String, String, String, Option<String>, String)> = active.as_deref().map(|id| {
                 self.conn.query_row(
                     "SELECT provider,base_url,model_id,effort,updated_at FROM agent_models WHERE id=?",
@@ -392,7 +399,7 @@ impl Db {
         let mut restrictions = store
             .checked_chat_restrictions(&scope, conv, persona.as_ref().map(|m| m.content.as_str()))
             .map_err(privacy_error)?;
-        let (profile, config) = self.profile_config(model)?;
+        let (profile, config) = self.profile_config_for(model, Some(conv))?;
         if !restrictions.holds.is_empty() {
             let mut recall_notes = vec![
                 "存在待处理的本地隐私限制，本轮仅提供当前输入和已配置的人格。".into(),
@@ -505,7 +512,7 @@ impl Db {
             || store.versions(&p.scope).map_err(privacy_error)? != p.versions
             || self.conversation_history_revision(&p.conversation).map_err(|_| ContextError::Stale)?
                 != p.expected_history_revision()
-            || self.profile_config(&p.model)?.1 != p.config
+            || self.profile_config_for(&p.model, Some(&p.conversation))?.1 != p.config
         {
             return Err(ContextError::Stale);
         }

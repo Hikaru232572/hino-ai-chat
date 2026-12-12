@@ -1164,6 +1164,7 @@ mod attachment_tests {
     fn attachment_sources_stay_out_of_baishou_and_require_history_consent() {
         let db = Db::memory().unwrap();
         let model = db.save_agent_model(crate::models::AgentModelInput {
+            profile: Default::default(),
             id: None,
             name: "附件记忆合并测试".into(),
             provider: "custom".into(),

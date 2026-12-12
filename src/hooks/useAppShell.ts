@@ -5,7 +5,7 @@ import {
   plugins,
   type AppearanceSnapshot,
 } from "../plugins/host";
-import { useChat } from "../state/chat";
+import { draftKey, useChat } from "../state/chat";
 import type { AgentModel, MagpieStatus } from "../types";
 
 export function useAgentModels(settingsOpen: boolean) {
@@ -13,7 +13,9 @@ export function useAgentModels(settingsOpen: boolean) {
   const [agentModels, setAgentModels] = useState<AgentModel[]>([]);
   const [magpieStatus, setMagpieStatus] = useState<MagpieStatus | null>(null);
   const [magpieLoading, setMagpieLoading] = useState(false);
-  const [modelBusy, setModelBusy] = useState(false);
+  const scope = draftKey(s.currentBotId, s.current);
+  const [pending, setPending] = useState<Record<string, boolean>>({});
+  const modelBusy = !!pending[scope];
   const initialized = useRef<Promise<void> | null>(null);
 
   useEffect(() => {
@@ -23,7 +25,22 @@ export function useAgentModels(settingsOpen: boolean) {
       .then(() => bridge.listAgentModels())
       .then(async (models) => {
         setAgentModels(models);
-        if (models.some((m) => m.active && m.provider === "magpie")) {
+        const ids = new Set(
+          models.filter((m) => m.agentCompatible).map((m) => m.id),
+        );
+        useChat.setState((state) => ({
+          draftAgentModels: Object.fromEntries(
+            Object.entries(state.draftAgentModels).filter(([, id]) =>
+              ids.has(id),
+            ),
+          ),
+          conversations: state.conversations.map((c) =>
+            c.agentModelId && !ids.has(c.agentModelId)
+              ? { ...c, agentModelId: null }
+              : c,
+          ),
+        }));
+        if (models.some((m) => m.provider === "magpie")) {
           setMagpieLoading(true);
           try {
             setMagpieStatus(await bridge.refreshMagpie());
@@ -49,13 +66,48 @@ export function useAgentModels(settingsOpen: boolean) {
       .finally(() => setMagpieLoading(false));
   };
 
-  const runModelAction = (action: () => Promise<unknown>) => {
-    setModelBusy(true);
-    void action()
-      .then(() => bridge.listAgentModels())
-      .then(setAgentModels)
-      .catch((error) => useChat.setState({ error: String(error) }))
-      .finally(() => setModelBusy(false));
+  const choose = async (
+    modelId: string,
+    magpie?: { effort: string | null },
+  ) => {
+    const conversation = s.current;
+    if (modelBusy || (conversation ? s.activeRuns[conversation] : s.active))
+      return;
+    setPending((prev) => ({ ...prev, [scope]: true }));
+    try {
+      let entryId = modelId;
+      if (magpie) {
+        const saved = await bridge.selectMagpieModel(
+          modelId,
+          magpie.effort,
+          conversation,
+          !conversation,
+        );
+        entryId = saved.id;
+        setAgentModels((prev) => [
+          ...prev.filter((m) => m.id !== saved.id),
+          saved,
+        ]);
+      } else if (conversation) {
+        await bridge.setConversationAgentModel(conversation, entryId);
+      }
+      useChat.setState((state) =>
+        conversation
+          ? {
+              mutationVersion: state.mutationVersion + 1,
+              conversations: state.conversations.map((c) =>
+                c.id === conversation ? { ...c, agentModelId: entryId } : c,
+              ),
+            }
+          : {
+              draftAgentModels: { ...state.draftAgentModels, [scope]: entryId },
+            },
+      );
+    } catch (error) {
+      useChat.setState({ error: String(error) });
+    } finally {
+      setPending((prev) => ({ ...prev, [scope]: false }));
+    }
   };
 
   return {
@@ -64,10 +116,9 @@ export function useAgentModels(settingsOpen: boolean) {
     magpieLoading,
     modelBusy,
     refreshMagpie,
-    activateAgentModel: (modelId: string) =>
-      runModelAction(() => bridge.activateAgentModel(modelId)),
+    activateAgentModel: (modelId: string) => void choose(modelId),
     selectMagpieModel: (modelId: string, effort: string | null) =>
-      runModelAction(() => bridge.selectMagpieModel(modelId, effort)),
+      void choose(modelId, { effort }),
   };
 }
 

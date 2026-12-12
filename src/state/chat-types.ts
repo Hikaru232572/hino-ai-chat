@@ -40,6 +40,7 @@ export interface PendingPermission {
 }
 
 export interface ChatState {
+  draftAgentModels: Record<string, string>;
   ready: boolean;
   error: string | null;
   bots: Bot[];

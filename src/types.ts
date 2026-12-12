@@ -17,8 +17,29 @@ export interface Provider {
   hasKey: boolean;
   models: ModelEntry[];
 }
-export type AgentProvider = "claude" | "deepseek" | "ollama" | "custom";
-export interface AgentModel {
+export type AgentProvider = "claude" | "deepseek" | "minimax" | "glm" | "kimi" | "openrouter" | "ollama" | "custom";
+export type EndpointTier = "anthropic_official" | "custom_gateway" | "openai_experimental";
+export type ModelSlot = "opus" | "sonnet" | "haiku" | "subagent" | "smallFast";
+export type DeclaredCapability = "vision" | "imageGen" | "thinking";
+export interface AgentModelProfile {
+  endpointTier?: EndpointTier;
+  authMode?: "bearer" | "x-api-key";
+  aliases?: Partial<Record<ModelSlot, string>>;
+  capabilities?: Partial<Record<DeclaredCapability, boolean>>;
+}
+export interface AgentModelVerificationReport {
+  sdkVersion: string;
+  testedAt: string;
+  overallStatus: "verified" | "partial" | "failed";
+  checks: {
+    key: "text_stream" | "tool_use" | "tool_result" | "thinking" | "vision_input";
+    status: "verified" | "unsupported" | "untested" | "failed";
+    message: string;
+    latencyMs: number;
+  }[];
+}
+export interface AgentModel extends AgentModelProfile {
+  latestVerification?: AgentModelVerificationReport | null;
   id: string;
   name: string;
   provider: AgentProvider | "magpie";
@@ -196,7 +217,7 @@ export interface NativeMessageMetadata {
   usage?: { inputTokens: number; outputTokens: number } | null;
   structured?: "valid" | "invalidSchema" | "partial" | "malformedJson" | "schemaMismatch" | "textInstead" | null;
 }
-export interface AgentModelInput {
+export interface AgentModelInput extends AgentModelProfile {
   id?: string;
   name: string;
   provider: AgentProvider;
@@ -258,6 +279,7 @@ export interface ProviderInput {
   models: { id?: string; modelId: string; name: string }[];
 }
 export interface Conversation {
+  agentModelId?: string | null;
   id: string;
   botId: string;
   title: string;

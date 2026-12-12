@@ -4155,3 +4155,47 @@
   padding-left: 14px;
   color: var(--stone);
 }
+
+.v2-model-profile {
+  margin: 0;
+  min-width: 0;
+}
+.v2-model-profile .v2-form-footer {
+  flex-wrap: wrap;
+}
+.v2-model-profile .v2-field select {
+  max-width: 100%;
+  text-overflow: ellipsis;
+}
+.v2-model-advanced {
+  color: var(--stone);
+  font-size: 12px;
+  border-block: 1px solid var(--hairline);
+  padding-block: 10px;
+  overflow-wrap: anywhere;
+}
+.v2-model-advanced summary {
+  cursor: pointer;
+  font-weight: 500;
+}
+.v2-model-advanced[open] > * + * {
+  margin-top: 12px;
+}
+.v2-profile-options, .v2-profile-options label, .v2-matrix {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+}
+.v2-profile-options label {
+  gap: 6px;
+  cursor: pointer;
+}
+.v2-matrix span {
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.v2-matrix small {
+  color: var(--muted);
+  font-family: var(--font-mono);
+}

@@ -1060,6 +1060,7 @@ fn manual_window_wins_over_provider_metadata_and_clearing_falls_back_to_metadata
 fn agent_chat_path_resolves_active_provider_model_window() {
     let (_dir, db, _c, _m) = setup();
     db.save_agent_model(AgentModelInput {
+        profile: Default::default(),
         id: None,
         name: "deepseek".into(),
         provider: "deepseek".into(),
@@ -1080,6 +1081,7 @@ fn agent_chat_path_resolves_active_provider_model_window() {
 fn agent_path_budget_accepts_input_over_16k_tokens() {
     let (_dir, db, c, _m) = setup();
     db.save_agent_model(AgentModelInput {
+        profile: Default::default(),
         id: None,
         name: "deepseek".into(),
         provider: "deepseek".into(),

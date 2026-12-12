@@ -11,6 +11,7 @@ fn new_chat_model(state: &AppState, name: &str, model_id: &str) -> String {
     state
         .with_db(|db| {
             db.save_agent_model(AgentModelInput {
+                profile: Default::default(),
                 id: None,
                 name: name.into(),
                 provider: "custom".into(),

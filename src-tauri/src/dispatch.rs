@@ -153,7 +153,7 @@ impl RequestDispatcher {
                 return Err("缺少本轮出站用途确认。".into());
             }
             if prepared.model == crate::claude::MODEL {
-                let active = db.active_agent_model()?;
+                let active = db.conversation_agent_model(&prepared.conversation)?;
                 if !agent_model.is_some_and(|selected| selected.matches(&active)) {
                     return Err("本轮 Agent 接收方已变化。".into());
                 }

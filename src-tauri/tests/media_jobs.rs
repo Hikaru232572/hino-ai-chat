@@ -155,6 +155,7 @@ async fn chat_media_requires_one_host_confirmation_before_submitting() {
     let tmp = tempfile::tempdir().unwrap();
     let db = Db::open(&tmp.path().join("chat.sqlite")).unwrap();
     let chat = db.save_agent_model(AgentModelInput {
+        profile: Default::default(),
         id: None, name: "Synthetic chat".into(), provider: "custom".into(),
         base_url: format!("{url}/v1"), model_id: "preview-chat".into(), api_key: None,
     }).unwrap();
