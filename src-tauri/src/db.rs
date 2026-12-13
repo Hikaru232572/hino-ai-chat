@@ -35,6 +35,7 @@ impl Db {
         let db = Self { conn, attachment_temp_root: Default::default() };
         if path.is_some() {
             db.interrupt_workspace_undo_records()?;
+            db.recover_delegated_tasks()?;
             db.recover_attachment_files();
         }
         Ok(db)
@@ -86,8 +87,8 @@ impl Db {
         if input.persona.len() > 262144 {
             return Err("人格提示词超过 256KiB，请缩短后保存。".into());
         }
-        if input.memory_mode.as_deref().is_some_and(|mode| mode != "session_only") {
-            return Err("子 Bot 的记忆模式仅支持 session_only。".into());
+        if input.memory_mode.as_deref().is_some_and(|mode| !matches!(mode, "session_only" | "baishou")) {
+            return Err("子 Bot 的记忆模式必须为 session_only 或 baishou。".into());
         }
         if input.id.as_deref() == Some("hino") {
             return Err("Hino 是内置默认空间，不能修改。".into());
@@ -112,8 +113,8 @@ impl Db {
         if input.id.is_some() {
             if tx
                 .execute(
-                    "UPDATE bots SET name=?,persona=?,updated_at=? WHERE id=?",
-                    params![name, input.persona, time, bid],
+                    "UPDATE bots SET name=?,persona=?,updated_at=?,memory_mode=coalesce(?,memory_mode) WHERE id=?",
+                    params![name, input.persona, time, input.memory_mode, bid],
                 )
                 .map_err(err)?
                 == 0
@@ -122,8 +123,8 @@ impl Db {
             }
         } else {
             tx.execute(
-                "INSERT INTO bots(id,name,persona,created_at,updated_at) VALUES(?,?,?,?,?)",
-                params![bid, name, input.persona, time, time],
+                "INSERT INTO bots(id,name,persona,created_at,updated_at,memory_mode) VALUES(?,?,?,?,?,coalesce(?,'session_only'))",
+                params![bid, name, input.persona, time, time, input.memory_mode],
             )
             .map_err(err)?;
         }
@@ -159,15 +160,19 @@ impl Db {
     pub fn conversation_allows_baishou(&self, conversation_id: &str) -> Result<bool, String> {
         self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM conversations c JOIN bots b ON b.id=c.bot_id
-             WHERE c.id=? AND c.bot_id='hino' AND c.session_kind='hino_personal' AND b.memory_mode='baishou')",
+             WHERE c.id=? AND b.memory_mode='baishou' AND (
+                 (c.bot_id='hino' AND c.session_kind='hino_personal')
+                 OR (c.bot_id<>'hino' AND c.session_kind<>'agent_task')))",
             [conversation_id], |row| row.get(0),
         ).map_err(err)
     }
 
-    pub(crate) fn baishou_source_allowed(
+    pub fn baishou_source_allowed(
         &self, bot_id: &str, conversation: &str, assistant: Option<&str>,
     ) -> Result<bool, String> {
-        if !self.conversation_allows_baishou(conversation)? || bot_id != "hino" {
+        if self.find_conversation_bot(conversation)?.as_deref() != Some(bot_id)
+            || !self.conversation_allows_baishou(conversation)?
+        {
             return Ok(false);
         }
         let Some(assistant) = assistant else { return Ok(true) };
@@ -423,7 +428,9 @@ impl Db {
     ) -> Result<Conversation, String> {
         let session_kind = match (bot, session_kind) {
             ("hino", None | Some("hino_personal")) => "hino_personal",
-            (_, None | Some("agent_task")) => "agent_task",
+            (_, Some("agent_task")) => "agent_task",
+            ("hino", Some("bot_personal")) => return Err("Hino 使用内置个人会话。".into()),
+            (_, None | Some("bot_personal")) => "bot_personal",
             (_, Some("hino_personal")) => return Err("只有 Hino 可以创建个人会话。".into()),
             (_, Some(_)) => return Err("无效的会话类型。".into()),
         };
@@ -432,6 +439,7 @@ impl Db {
                 self.validate_agent_target(id)?;
                 Some(id.to_owned())
             }
+            None if session_kind == "hino_personal" => None,
             None => self.setting("agent_model_id")?,
         };
         let c = Conversation {

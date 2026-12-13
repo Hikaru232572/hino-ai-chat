@@ -43,6 +43,10 @@ import type {
   AgentPermissionMode,
   Bot,
   BotInput,
+  DelegatedChatEvent,
+  DelegatedTaskEntry,
+  MemoryCandidateEntry,
+  MemoryCandidateStatus,
   ModelProfile,
   BudgetDefaults,
   HistoryQuery,
@@ -312,6 +316,25 @@ export const bridge = {
       : Promise.resolve([]),
   cancelReminder: (botId: string, id: string) =>
     invoke<Reminder>("cancel_reminder", { botId, id }),
+  getHinoCoreModel: () => desktop
+    ? invoke<string | null>("get_hino_core_model")
+    : Promise.resolve(null),
+  setHinoCoreModel: (modelId: string | null) =>
+    invoke<string | null>("set_hino_core_model", { modelId }),
+  listDelegatedTasks: (parentConversationId: string) =>
+    invoke<DelegatedTaskEntry[]>("list_delegated_tasks", { parentConversationId }),
+  listMemoryCandidates: (botId?: string, status?: MemoryCandidateStatus) =>
+    invoke<MemoryCandidateEntry[]>("list_memory_candidates", { botId, status }),
+  approveMemoryCandidate: (candidateId: string) =>
+    invoke<MemoryCandidateEntry>("approve_memory_candidate", { candidateId }),
+  dismissMemoryCandidate: (candidateId: string) =>
+    invoke<MemoryCandidateEntry>("dismiss_memory_candidate", { candidateId }),
+  listenDelegatedTasks: (callback: (parentId: string) => void) =>
+    listen<string>("delegated_task_updated", ({ payload }) => callback(payload)),
+  listenMemoryCandidates: (callback: (botId: string) => void) =>
+    listen<string>("memory_candidates_updated", ({ payload }) => callback(payload)),
+  listenDelegatedChat: (callback: (event: DelegatedChatEvent) => void) =>
+    listen<DelegatedChatEvent>("delegated_chat_event", ({ payload }) => callback(payload)),
   saveBot: (input: BotInput) => invoke<Bot>("save_bot", { input }),
   avatar: (botId: string) =>
     desktop
@@ -351,6 +374,7 @@ export const bridge = {
     compatibilityBinding?: string,
     permissionMode?: AgentPermissionMode,
     attachments?: AttachmentSubmission,
+    legacyAttachmentAgent?: boolean,
   ) => {
     const onResponse = new Channel<ChatEvent>();
     onResponse.onmessage = onEvent;
@@ -362,6 +386,7 @@ export const bridge = {
       compatibilityBinding: compatibilityBinding ?? null,
       permissionMode: permissionMode ?? "requestApproval",
       ...attachments,
+      ...(legacyAttachmentAgent ? { legacyAttachmentAgent } : {}),
     });
   },
   getBrowserState: () => invoke<BrowserViewState>("get_browser_state"),

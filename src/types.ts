@@ -279,7 +279,43 @@ export interface ProviderInput {
   apiKey?: string;
   models: { id?: string; modelId: string; name: string }[];
 }
-export type SessionKind = "hino_personal" | "agent_task";
+export type SessionKind = "hino_personal" | "bot_personal" | "agent_task";
+
+export type DelegatedTaskStatus = "queued" | "running" | "complete" | "failed" | "stopped";
+export interface DelegatedTaskEntry {
+  id: string;
+  parentConversationId: string;
+  childConversationId: string | null;
+  childRunId: string | null;
+  title: string;
+  workspace: string | null;
+  agentModelId: string | null;
+  status: DelegatedTaskStatus;
+  summaryText: string;
+  error: string | null;
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+}
+
+export type MemoryCandidateStatus = "pending" | "approved" | "dismissed";
+export interface MemoryCandidateEntry {
+  id: string;
+  botId: string;
+  sourceTaskId: string | null;
+  sourceConversationId: string | null;
+  content: string;
+  sourceLabel: string;
+  status: MemoryCandidateStatus;
+  baishouMemoryId: string | null;
+  createdAt: string;
+  reviewedAt: string | null;
+}
+
+export interface DelegatedChatEvent {
+  task: DelegatedTaskEntry;
+  event: ChatEvent;
+}
 
 export interface Conversation {
   sessionKind?: SessionKind;
@@ -339,7 +375,8 @@ export type MessageBlockKind =
   | "approval"
   | "text"
   | "artifact_ref"
-  | "browser_snapshot";
+  | "browser_snapshot"
+  | "delegated_task";
 export interface MessageBlock {
   id: string;
   messageId: string;
@@ -477,6 +514,7 @@ export interface Bot {
 export type AvatarChange =
   { kind: "keep" } | { kind: "remove" } | { kind: "replace"; bytes: number[] };
 export interface BotInput {
+  memoryMode?: "session_only" | "baishou";
   id?: string;
   name: string;
   persona: string;

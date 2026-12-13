@@ -451,6 +451,43 @@ impl crate::db::Db {
             .map_err(model_error)
     }
 
+    pub fn get_hino_core_model(&self) -> Result<Option<String>, String> {
+        Ok(self.setting("hino_core_model_id")?.filter(|id| !id.is_empty()))
+    }
+
+    pub fn set_hino_core_model(&self, model_id: Option<&str>) -> Result<Option<String>, String> {
+        if let Some(id) = model_id.filter(|id| !id.is_empty()) {
+            let exists = self.conn.query_row("SELECT EXISTS(SELECT 1 FROM agent_models WHERE id=?)",
+                [id], |row| row.get::<_, bool>(0)).map_err(model_error)?;
+            if !exists {
+                return Err("Hino 伴侣模型不存在，请刷新。".into());
+            }
+            self.conn.execute("INSERT INTO settings(key,value) VALUES('hino_core_model_id',?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value", [id]).map_err(model_error)?;
+        } else {
+            self.conn.execute("DELETE FROM settings WHERE key='hino_core_model_id'", []).map_err(model_error)?;
+        }
+        self.get_hino_core_model()
+    }
+
+    pub(crate) fn hino_core_model_id(&self, conversation_id: &str) -> Result<Option<String>, String> {
+        let bound: Option<String> = self.conn.query_row(
+            "SELECT agent_model_id FROM conversations WHERE id=?", [conversation_id], |row| row.get(0),
+        ).optional().map_err(model_error)?.ok_or("会话不存在。")?;
+        match bound {
+            Some(id) => Ok(Some(id)),
+            None => match self.get_hino_core_model()? {
+                Some(id) => Ok(Some(id)),
+                None => self.setting("agent_model_id"),
+            },
+        }
+    }
+
+    pub fn resolve_hino_core_model(&self, conversation_id: &str) -> Result<RuntimeModel, String> {
+        let id = self.hino_core_model_id(conversation_id)?.ok_or("请先配置 Hino 伴侣模型。")?;
+        self.resolve_runtime_model(&id).map_err(|error| format!("Hino 伴侣模型 {id}: {error}"))
+    }
+
     pub fn conversation_agent_model(&self, conversation_id: &str) -> Result<RuntimeModel, String> {
         let Some(id) = self.conversation_agent_model_id(conversation_id)? else {
             return self.active_agent_model();

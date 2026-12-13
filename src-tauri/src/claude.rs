@@ -1046,7 +1046,11 @@ async fn approve_host_write(
         .active_run(conversation_id)
         .ok_or("请求已结束。")?
         .permission_mode;
-    if mode.full_access() {
+    let core = state.active_run(conversation_id)
+        .and_then(|active| active.prepared)
+        .and_then(|prepared| prepared.remote.clone())
+        .is_some_and(|policy| policy.hino_core);
+    if mode.full_access() && !core {
         return Ok(());
     }
     let decision =

@@ -105,7 +105,7 @@ it("passes the selected memory boundary when the composer creates a conversation
     await state.newChat("hino_personal");
     state.setDraft("child");
     await state.send();
-    expect(create).toHaveBeenLastCalledWith("child", null, undefined, "agent_task");
+    expect(create).toHaveBeenLastCalledWith("child", null, undefined, "bot_personal");
   } finally {
     vi.restoreAllMocks();
     useChat.setState(initial, true);

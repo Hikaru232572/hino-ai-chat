@@ -1117,6 +1117,11 @@ async fn dispatch_bridge(
     if result["session_id"].as_str() != Some(session.as_str()) {
         return Err("内嵌 Agent 返回的会话标识不匹配。".into());
     }
+    let delegated = state.with_db(|db| db.is_delegated_child(&prepared.conversation))?;
+    if delegated {
+        let conclusion = result["result"].as_str().ok_or("派单 Agent 未返回最终结论。")?;
+        on_event(DispatchEvent::AgentConclusion(&redact(conclusion, &secrets)))?;
+    }
     state.with_db(|db| {
         if crate::memory::remote::contains_credential(&output.text) {
             db.mark_sdk_context_pending(&session)

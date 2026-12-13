@@ -167,7 +167,7 @@ async fn chat_media_requires_one_host_confirmation_before_submitting() {
         ("画一个蓝色圆形", "image.generate", true),
         ("生成一个蓝色圆形短视频", "video.generate", true),
     ] {
-        let conversation = new_conversation(&state);
+        let conversation = state.new_conversation_with_agent("hino", None, None, Some("agent_task")).unwrap().id;
         let before_images = gateway.image_requests.lock().unwrap().len();
         let before_videos = gateway.videos.load(Ordering::SeqCst);
         let mut permissions = 0;
@@ -247,7 +247,7 @@ async fn direct_generation_requires_approval_and_publishes_live_artifact() {
     let db = Db::open(&temp.path().join("chat.sqlite")).unwrap();
     let entry = direct_image_model(&db, &url, true);
     let state = AppState::new(Ok(db));
-    let conversation = new_conversation(&state);
+    let conversation = state.new_conversation_with_agent("hino", None, None, Some("agent_task")).unwrap().id;
     assert_eq!(
         state.select_media_operation_model(&conversation, "image.generate", None).await.unwrap(),
         format!("direct::{entry}")

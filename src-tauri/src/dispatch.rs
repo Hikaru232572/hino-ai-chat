@@ -22,6 +22,7 @@ pub enum DispatchEvent<'a> {
     ContextReset,
     Text(&'a str),
     Activity(&'a str),
+    AgentConclusion(&'a str),
     Permission(&'a crate::tool_permission::Permission),
     BlockUpsert(&'a crate::models::MessageBlock),
     ArtifactCreated(&'a crate::models::Artifact),
@@ -153,7 +154,11 @@ impl RequestDispatcher {
                 return Err("缺少本轮出站用途确认。".into());
             }
             if prepared.model == crate::claude::MODEL {
-                let active = db.conversation_agent_model(&prepared.conversation)?;
+                let active = if prepared.remote.as_ref().is_some_and(|policy| policy.hino_core) {
+                    db.resolve_hino_core_model(&prepared.conversation)?
+                } else {
+                    db.conversation_agent_model(&prepared.conversation)?
+                };
                 if !agent_model.is_some_and(|selected| selected.matches(&active)) {
                     return Err("本轮 Agent 接收方已变化。".into());
                 }
@@ -167,6 +172,9 @@ impl RequestDispatcher {
         })?;
         if prepared.model == crate::claude::MODEL {
             let model = agent_model.ok_or("缺少本轮 Agent 模型配置。")?;
+            if prepared.remote.as_ref().is_some_and(|policy| policy.hino_core) {
+                return crate::hino_core::dispatch(state, prepared, model, cancel, reference, resolve, on_event).await;
+            }
             let mut egress = crate::agent_egress::AgentEgress::listen().await?;
             let local_url = egress.url.clone();
             let local_token = egress.token.clone();

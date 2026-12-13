@@ -111,7 +111,7 @@ async fn sdk_rebuilds_unversioned_context_and_resumes_after_reopen() {
         base_url: url, model_id: CONFIGURED.into(), api_key: Some(upstream.expected_key.clone()),
     }).unwrap();
     db.activate_agent_model(&entry.id).unwrap();
-    let conversation = db.new_conversation(None).unwrap().id;
+    let conversation = db.new_bot_conversation_with_agent("hino", None, None, Some("agent_task")).unwrap().id;
     let (assistant, _, _, _) = db.start_turn(&conversation, "claude-code", "OLD_CHAT_RECORD").unwrap();
     db.finish(&assistant, "OLD_ASSISTANT_REPLY", "complete", None).unwrap();
     db.set_setting("agent_runtime", "print").unwrap();
@@ -1190,7 +1190,7 @@ async fn baishou_pending_writes_survive_process_death_and_graceful_exit() {
 
 
 #[tokio::test]
-async fn only_hino_personal_chat_recalls_and_queues_baishou_memory() {
+async fn only_eligible_personal_chats_recall_and_queue_bot_scoped_baishou_memory() {
     use hino_chat_core::{
         baishou_host::{BaiShouHost, Config},
         chat::send_events,
@@ -1228,10 +1228,10 @@ const server = http.createServer(async (req, res) => {
     case 'config_set_model': result = {}; break;
     case 'vault_create': result = {id: params.name, name: params.name}; break;
     case 'memory_store':
-      result = {id: String(records.length + 1), content: params.content, tags: params.tags || []};
+      result = {id: String(records.length + 1), content: params.content, tags: params.tags || [], vault: params.vaultId};
       records.push(result);
       break;
-    case 'memory_list': result = {records}; break;
+    case 'memory_list': result = {records: records.filter(record => record.vault === params.vaultId)}; break;
     case 'memory_search': result = {keyword: [], vector: []}; break;
     default: res.writeHead(400).end(JSON.stringify({ok:false,error:method})); return;
   }
@@ -1346,6 +1346,40 @@ server.listen(port, '127.0.0.1', () => console.log('[embed-server] listening on 
     state.replay_baishou_writes().await;
     let records = host.list("hino").await.unwrap();
     assert!(records["records"].as_array().unwrap().iter().any(|record| record["content"] == "I brew jasmine tea every morning."));
+    let hino_count = records["records"].as_array().unwrap().len();
+    state.with_db(|db| {
+        db.save_bot(BotInput {
+            memory_mode: Some("baishou".into()), id: Some(child.id.clone()),
+            name: child.name.clone(), persona: child.persona.clone(), avatar: AvatarChange::Keep,
+        })?;
+        Ok(())
+    }).unwrap();
+    let child_fact = "CHILD_FACT: I ferment oolong tea.";
+    host.store(&child.id, child_fact, None).await.unwrap();
+    upstream.seen.lock().unwrap().clear();
+    tokio::time::timeout(Duration::from_secs(25), send_events(
+        &state, &child_chat.id, "claude-code", "What tea do I prefer?", None,
+        &mut |event| {
+            if event.kind == "failed" { panic!("{:?}", event.error); }
+            Ok(())
+        },
+        |_, _| async { Ok(reqwest::Client::builder().no_proxy().build().unwrap()) },
+    )).await.unwrap().unwrap();
+    {
+        let seen = upstream.seen.lock().unwrap();
+        assert!(seen.iter().any(|(_, body)| body.to_string().contains(child_fact)));
+        assert!(!seen.iter().any(|(_, body)| body.to_string().contains(fact)));
+    }
+    tokio::time::timeout(Duration::from_secs(8), extracting.notified()).await.unwrap();
+    let pending: Vec<Value> = serde_json::from_slice(&std::fs::read(&queue).unwrap()).unwrap();
+    assert_eq!(pending[0]["bot_id"], child.id);
+    assert_eq!(pending[0]["conversation_id"], child_chat.id);
+    release.notify_one();
+    state.replay_baishou_writes().await;
+    assert_eq!(host.list("hino").await.unwrap()["records"].as_array().unwrap().len(), hino_count);
+    let child_records = host.list(&child.id).await.unwrap();
+    assert!(child_records["records"].as_array().unwrap().iter()
+        .any(|record| record["content"] == "I brew jasmine tea every morning."));
     host.shutdown().await.unwrap();
     server.abort();
 }

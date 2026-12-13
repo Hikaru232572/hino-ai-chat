@@ -118,13 +118,13 @@ fn session_kind_and_memory_mode_are_validated() {
     assert!(db.save_bot(invalid).is_err());
     let mut reserved = input("Reserved");
     reserved.memory_mode = Some("baishou".into());
-    assert!(db.save_bot(reserved).is_err());
+    assert_eq!(db.save_bot(reserved).unwrap().memory_mode, "baishou");
 
     let child = db.save_bot(input("Child")).unwrap();
     assert_eq!(child.memory_mode, "session_only");
     assert_eq!(db.bot("hino").unwrap().memory_mode, "baishou");
     assert!(db.new_bot_conversation_with_agent(&child.id, None, None, Some("hino_personal")).is_err());
     assert!(db.new_bot_conversation_with_agent("hino", None, None, Some("unknown")).is_err());
-    assert_eq!(db.new_bot_conversation(&child.id, None).unwrap().session_kind, "agent_task");
+    assert_eq!(db.new_bot_conversation(&child.id, None).unwrap().session_kind, "bot_personal");
     assert_eq!(db.new_conversation(None).unwrap().session_kind, "hino_personal");
 }

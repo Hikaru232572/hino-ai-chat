@@ -12,6 +12,7 @@ import {
 } from "./components/Attachments";
 import BotEditor from "./components/BotEditor";
 import Composer from "./components/chat/Composer";
+import DelegationPanel from "./components/chat/DelegationPanel";
 import MessageList from "./components/chat/MessageList";
 import PlanBar from "./components/chat/PlanBar";
 import WorkspaceDialog from "./components/chat/WorkspaceDialog";
@@ -29,6 +30,7 @@ import WorkbenchPanel, {
 import {
   useAgentModels,
   useCodexTaskSync,
+  useDelegationSync,
   usePluginAppearance,
   useThemeSync,
 } from "./hooks/useAppShell";
@@ -84,6 +86,15 @@ export default function App() {
   const appearance = usePluginAppearance();
   const actualTheme = useThemeSync();
   useCodexTaskSync(s.currentBotId);
+  const currentConversation = s.conversations.find((entry) => entry.id === s.current);
+  const sessionKind = currentConversation?.sessionKind ??
+    (s.currentBotId === "hino" ? s.draftSessionKind : "bot_personal");
+  const personal = s.currentBotId === "hino" && sessionKind === "hino_personal";
+  const delegationParent = personal ? s.current : null;
+  const tasks = delegationParent ? (s.delegatedTasks[delegationParent] ?? []) : [];
+  const candidates = s.memoryCandidates.filter((candidate) =>
+    tasks.some((task) => task.id === candidate.sourceTaskId));
+  useDelegationSync(delegationParent);
 
   const activeConversationIds = [
     ...new Set([
@@ -341,11 +352,7 @@ export default function App() {
         deletingBots={s.deletingBots}
         workspace={s.workspace}
         hasConversation={!!s.current}
-        sessionKind={
-          s.currentBotId !== "hino" ? "agent_task" : s.current
-            ? (s.conversations.find((conversation) => conversation.id === s.current)?.sessionKind ?? "hino_personal")
-            : s.draftSessionKind
-        }
+        sessionKind={sessionKind}
         onToggleSidebar={() => setCollapsed((v) => !v)}
         onSelectBot={(id) => void s.enterBot(id)}
         onEditBot={(id) => setBotEditor(id)}
@@ -492,6 +499,15 @@ export default function App() {
             onRetryTurn={(userId) => void s.retryAttachmentTurn(userId)}
           />
 
+          {delegationParent && (
+            <DelegationPanel key={delegationParent} locale={locale} tasks={tasks} candidates={candidates}
+              onOpen={(id) => void (async () => {
+                if (!useChat.getState().conversations.some((entry) => entry.id === id)) await s.refresh();
+                await s.open(id);
+              })()}
+              onReview={s.reviewMemoryCandidate} />
+          )}
+
           <Composer
             inputRef={input}
             hasMessages={messages.length > 0}
@@ -514,6 +530,10 @@ export default function App() {
             modeSwitchBusy={modeSwitchBusy}
             modelSwitchBusy={!!currentActive || models.modelBusy}
             agentModels={models.agentModels}
+            hinoCoreModelId={personal ? models.hinoCoreModelId : null}
+            onLegacyAttachmentSubmit={personal && canSend && (attachments.some((item) => item.state === "ready")
+              || messages.some((message) => !!message.attachments?.length))
+              ? () => void s.send(undefined, undefined, true) : undefined}
             magpieStatus={models.magpieStatus}
             magpieLoading={models.magpieLoading}
             onRefreshMagpie={models.refreshMagpie}

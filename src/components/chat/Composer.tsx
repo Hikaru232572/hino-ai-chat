@@ -51,12 +51,13 @@ export function composerModel(
     ReturnType<typeof useChat.getState>,
     "current" | "currentBotId" | "conversations" | "draftAgentModels"
   >,
+  hinoCoreModelId?: string | null,
 ) {
   const id = state.current
     ? state.conversations.find((c) => c.id === state.current)?.agentModelId
     : state.draftAgentModels[draftKey(state.currentBotId, null)];
   return (
-    models.find((m) => m.id === id && m.agentCompatible) ??
+    models.find((m) => m.id === (id ?? hinoCoreModelId) && m.agentCompatible) ??
     models.find((m) => m.active)
   );
 }
@@ -77,6 +78,8 @@ export interface ComposerProps {
   modeSwitchBusy: boolean;
   modelSwitchBusy: boolean;
   agentModels: AgentModel[];
+  hinoCoreModelId?: string | null;
+  onLegacyAttachmentSubmit?: () => void;
   magpieStatus: MagpieStatus | null;
   magpieLoading: boolean;
   onRefreshMagpie: () => void;
@@ -105,6 +108,8 @@ export default function Composer({
   modeSwitchBusy,
   modelSwitchBusy,
   agentModels,
+  hinoCoreModelId,
+  onLegacyAttachmentSubmit,
   magpieStatus,
   magpieLoading,
   onRefreshMagpie,
@@ -131,7 +136,7 @@ export default function Composer({
   const composing = useRef(false);
   const l = (zh: string, ja: string, en: string) =>
     locale === "ja" ? ja : locale === "en" ? en : zh;
-  const selected = composerModel(agentModels, s);
+  const selected = composerModel(agentModels, s, hinoCoreModelId);
   const agentModelName = selected?.name ?? t(locale, "composer.selectModel");
   const activeMagpie = selected?.provider === "magpie" ? selected : undefined;
   const magpieAvailable =
@@ -139,7 +144,7 @@ export default function Composer({
     magpieStatus.url === activeMagpie?.baseUrl &&
     magpieStatus.models.some((model) => model.id === activeMagpie.modelId);
   const currentPerm =
-    PERMISSION_MODES.find((m) => m.value === s.agentPermissionMode) ??
+    PERMISSION_MODES.find((m) => m.value === (currentActive?.delegated ? "requestApproval" : s.agentPermissionMode)) ??
     PERMISSION_MODES[0];
 
   return (
@@ -234,6 +239,12 @@ export default function Composer({
                 ),
               )}
             </ul>
+          )}
+
+          {onLegacyAttachmentSubmit && (
+            <button type="button" className="v2-btn-ghost v2-legacy-attachments" onClick={onLegacyAttachmentSubmit}>
+              {t(locale, "core.legacyAttachments")}
+            </button>
           )}
 
           <textarea

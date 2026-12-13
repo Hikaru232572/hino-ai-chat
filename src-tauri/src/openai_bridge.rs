@@ -230,7 +230,7 @@ fn emit(out: &mut String, value: Value) {
     out.push_str(&format!("event: {kind}\ndata: {value}\n\n"));
 }
 
-fn set_tool_identity(field: &mut String, incoming: &Value) -> Result<(), String> {
+pub(crate) fn set_tool_identity(field: &mut String, incoming: &Value) -> Result<(), String> {
     if let Some(value) = incoming.as_str().filter(|value| !value.is_empty()) {
         if field.is_empty() {
             field.push_str(value);

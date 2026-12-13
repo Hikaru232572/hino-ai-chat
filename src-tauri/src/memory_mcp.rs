@@ -122,48 +122,7 @@ async fn handle(
         ),
         Some("ping") => rpc(id, json!({})),
         Some("tools/list") => {
-            let Value::Array(mut tools) = json!([{
-                "name":"find_weather_locations","description":"查询天气城市坐标与行政区域；地区不明确时先问用户，不推断当前位置。",
-                "inputSchema":{"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":128}},"required":["query"],"additionalProperties":false},
-                "annotations":{"readOnlyHint":true}
-            },{
-                "name":"get_weather","description":"按已确认城市坐标取得当前天气与今天预报，返回真实资料时间、单位和来源URL。失败不得猜温度。",
-                "inputSchema":{"type":"object","properties":{"latitude":{"type":"number","minimum":-90,"maximum":90},"longitude":{"type":"number","minimum":-180,"maximum":180}},"required":["latitude","longitude"],"additionalProperties":false},
-                "annotations":{"readOnlyHint":true}
-            },{
-                "name":"delegate_codex","description":"把用户明确要求的项目可行性/方案研究委托给本机Codex。仅只读，不改项目；按当前权限配置通过原生审批后执行。通过审批后立即排队返回真实任务ID，接受不等于完成，期间可以继续聊天，不循环等待。完成后后台通知原Bot会话。应用退出会中断，不自动续跑。没有项目目录可省略project_path使用空研究目录。",
-                "inputSchema":{"type":"object","properties":{"task":{"type":"string","minLength":1,"maxLength":8000},"project_path":{"type":"string"}},"required":["task"],"additionalProperties":false},
-                "annotations":{"readOnlyHint":false,"destructiveHint":false}
-            },{
-                "name":"get_codex_task","description":"查询当前Bot的Codex任务真实状态、结果和错误，不能指定其他Bot。仅用户问进度或结果时查询，不循环轮询等待。",
-                "inputSchema":{"type":"object","properties":{"task_id":{"type":"string"}},"required":["task_id"],"additionalProperties":false},
-                "annotations":{"readOnlyHint":true}
-            },{
-                "name":"get_local_time","description":"取得本机当前真实日期时间（RFC3339及UTC偏移分钟数）。判断用户说的明天、下周、分钟后等相对时间前必须先调用本工具确认真实时间，再换算为带偏移的RFC3339绝对时间；不明确时先追问，不猜。",
-                "inputSchema":{"type":"object","additionalProperties":false},
-                "annotations":{"readOnlyHint":true}
-            },{
-                "name":"create_reminder","description":"创建一次性桌面提醒。at必须是带时区偏移的RFC3339未来时间；按当前权限配置完成原生审批并实际注册系统任务成功才算scheduled，失败返回具体错误。仅电脑开机且当前用户已登录时到点弹窗响铃；关机、睡眠或错过时间可能延后或不响，不承诺准点，延后补触发时显示原定时间。",
-                "inputSchema":{"type":"object","properties":{"message":{"type":"string","minLength":1,"maxLength":2000},"at":{"type":"string"}},"required":["message","at"],"additionalProperties":false},
-                "annotations":{"readOnlyHint":false,"destructiveHint":false}
-            },{
-                "name":"list_reminders","description":"列出当前Bot的提醒真实状态（ID、内容、时间、状态），不能指定其他Bot。",
-                "inputSchema":{"type":"object","additionalProperties":false},
-                "annotations":{"readOnlyHint":true}
-            },{
-                "name":"cancel_reminder","description":"取消当前Bot的某个提醒，使用 list_reminders 返回的真实ID；取消后不再触发。",
-                "inputSchema":{"type":"object","properties":{"id":{"type":"string","minLength":1}},"required":["id"],"additionalProperties":false},
-                "annotations":{"readOnlyHint":false,"destructiveHint":true}
-            },{
-                "name":"submit_media_task","description":"按用户明确要求生成或编辑图片、生成视频。可省略 model_ref 让宿主选择有声明的媒体模型；显式指定时接受当前对话的 direct:: 模型或 Magpie 目录的 magpie:: 模型引用。宿主会展示发送计划并请求逐次确认。",
-                "inputSchema":{"type":"object","properties":{
-                    "operation":{"type":"string","enum":["image.generate","image.edit","video.generate"]},
-                    "asset_ids":{"type":"array","items":{"type":"string"}},
-                    "prompt":{"type":"string","minLength":1,"maxLength":2000},
-                    "model_ref":{"type":"string"}
-                },"required":["operation","asset_ids","prompt"],"additionalProperties":false},
-                "annotations":{"readOnlyHint":false,"destructiveHint":false}
-            }]) else { unreachable!("literal array") };
+            let mut tools = personal_tool_catalog();
             if !state.media_tools {
                 tools.retain(|tool| tool["name"] != "submit_media_task");
             }
@@ -307,4 +266,50 @@ mod tests {
         assert_eq!(response["error"]["code"], -32602);
         assert!(bridge.requests.try_recv().is_err());
     }
+}
+
+pub(crate) fn personal_tool_catalog() -> Vec<Value> {
+    let Value::Array(tools) = json!([{
+        "name":"find_weather_locations","description":"查询天气城市坐标与行政区域；地区不明确时先问用户，不推断当前位置。",
+        "inputSchema":{"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":128}},"required":["query"],"additionalProperties":false},
+        "annotations":{"readOnlyHint":true}
+    },{
+        "name":"get_weather","description":"按已确认城市坐标取得当前天气与今天预报，返回真实资料时间、单位和来源URL。失败不得猜温度。",
+        "inputSchema":{"type":"object","properties":{"latitude":{"type":"number","minimum":-90,"maximum":90},"longitude":{"type":"number","minimum":-180,"maximum":180}},"required":["latitude","longitude"],"additionalProperties":false},
+        "annotations":{"readOnlyHint":true}
+    },{
+        "name":"delegate_codex","description":"把用户明确要求的项目可行性/方案研究委托给本机Codex。仅只读，不改项目；按当前权限配置通过原生审批后执行。通过审批后立即排队返回真实任务ID，接受不等于完成，期间可以继续聊天，不循环等待。完成后后台通知原Bot会话。应用退出会中断，不自动续跑。没有项目目录可省略project_path使用空研究目录。",
+        "inputSchema":{"type":"object","properties":{"task":{"type":"string","minLength":1,"maxLength":8000},"project_path":{"type":"string"}},"required":["task"],"additionalProperties":false},
+        "annotations":{"readOnlyHint":false,"destructiveHint":false}
+    },{
+        "name":"get_codex_task","description":"查询当前Bot的Codex任务真实状态、结果和错误，不能指定其他Bot。仅用户问进度或结果时查询，不循环轮询等待。",
+        "inputSchema":{"type":"object","properties":{"task_id":{"type":"string"}},"required":["task_id"],"additionalProperties":false},
+        "annotations":{"readOnlyHint":true}
+    },{
+        "name":"get_local_time","description":"取得本机当前真实日期时间（RFC3339及UTC偏移分钟数）。判断用户说的明天、下周、分钟后等相对时间前必须先调用本工具确认真实时间，再换算为带偏移的RFC3339绝对时间；不明确时先追问，不猜。",
+        "inputSchema":{"type":"object","additionalProperties":false},
+        "annotations":{"readOnlyHint":true}
+    },{
+        "name":"create_reminder","description":"创建一次性桌面提醒。at必须是带时区偏移的RFC3339未来时间；按当前权限配置完成原生审批并实际注册系统任务成功才算scheduled，失败返回具体错误。仅电脑开机且当前用户已登录时到点弹窗响铃；关机、睡眠或错过时间可能延后或不响，不承诺准点，延后补触发时显示原定时间。",
+        "inputSchema":{"type":"object","properties":{"message":{"type":"string","minLength":1,"maxLength":2000},"at":{"type":"string"}},"required":["message","at"],"additionalProperties":false},
+        "annotations":{"readOnlyHint":false,"destructiveHint":false}
+    },{
+        "name":"list_reminders","description":"列出当前Bot的提醒真实状态（ID、内容、时间、状态），不能指定其他Bot。",
+        "inputSchema":{"type":"object","additionalProperties":false},
+        "annotations":{"readOnlyHint":true}
+    },{
+        "name":"cancel_reminder","description":"取消当前Bot的某个提醒，使用 list_reminders 返回的真实ID；取消后不再触发。",
+        "inputSchema":{"type":"object","properties":{"id":{"type":"string","minLength":1}},"required":["id"],"additionalProperties":false},
+        "annotations":{"readOnlyHint":false,"destructiveHint":true}
+    },{
+        "name":"submit_media_task","description":"按用户明确要求生成或编辑图片、生成视频。可省略 model_ref 让宿主选择有声明的媒体模型；显式指定时接受当前对话的 direct:: 模型或 Magpie 目录的 magpie:: 模型引用。宿主会展示发送计划并请求逐次确认。",
+        "inputSchema":{"type":"object","properties":{
+            "operation":{"type":"string","enum":["image.generate","image.edit","video.generate"]},
+            "asset_ids":{"type":"array","items":{"type":"string"}},
+            "prompt":{"type":"string","minLength":1,"maxLength":2000},
+            "model_ref":{"type":"string"}
+        },"required":["operation","asset_ids","prompt"],"additionalProperties":false},
+        "annotations":{"readOnlyHint":false,"destructiveHint":false}
+    }]) else { unreachable!("literal array") };
+    tools
 }

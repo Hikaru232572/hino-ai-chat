@@ -40,6 +40,7 @@ pub struct AppState {
     baishou_lifecycle: Option<crate::baishou_host::commands::ManagedHost>,
     baishou_policy: Arc<std::sync::atomic::AtomicU8>,
     pub(crate) baishou_admin: tokio::sync::Mutex<()>,
+    pub(crate) delegation_owner: std::sync::OnceLock<crate::hino_core::delegation::Owner>,
     pub runs: Mutex<HashMap<String, Active>>,
     lifecycle: Mutex<Lifecycle>,
 }
@@ -94,6 +95,7 @@ impl AppState {
             baishou_lifecycle: None,
             baishou_policy: Default::default(),
             baishou_admin: Default::default(),
+            delegation_owner: Default::default(),
             runs: Mutex::new(HashMap::new()),
             lifecycle: Mutex::new(Lifecycle::default()),
         }
@@ -122,7 +124,7 @@ impl AppState {
         self.baishou_policy.store(flags, std::sync::atomic::Ordering::Release);
     }
 
-    fn baishou_recall_host(&self) -> Option<&Arc<crate::baishou_host::BaiShouHost>> {
+    pub(crate) fn baishou_recall_host(&self) -> Option<&Arc<crate::baishou_host::BaiShouHost>> {
         self.baishou_recall.as_ref().filter(|_| self.baishou_flags() & crate::baishou_host::settings::RECALL != 0)
     }
 
@@ -554,7 +556,7 @@ pub async fn send(
 ) -> Result<(), String> {
     send_with_attachments(
         state, conversation_id, model_entry_id, text, compatibility_binding,
-        permission_mode, AttachmentSubmission::default(), channel,
+        permission_mode, AttachmentSubmission::default(), false, channel,
     ).await
 }
 
@@ -566,6 +568,7 @@ pub(crate) async fn send_with_attachments(
     compatibility_binding: Option<String>,
     permission_mode: crate::tool_permission::AgentPermissionMode,
     submission: AttachmentSubmission,
+    legacy_attachment_agent: bool,
     channel: Channel<ChatEvent>,
 ) -> Result<(), String> {
     send_events_with_permissions(
@@ -576,6 +579,7 @@ pub(crate) async fn send_with_attachments(
         compatibility_binding.as_deref(),
         permission_mode,
         submission,
+        legacy_attachment_agent,
         &mut ChatEventTarget::Desktop(channel),
         |url, cancel| async move { crate::proxy::client_for_url(&url, &cancel).await },
     )
@@ -635,7 +639,7 @@ where
 {
     send_events_with_permissions(
         state, conversation, model, text, compatibility_binding,
-        Default::default(), Default::default(), &mut ChatEventTarget::Callback(emit), resolve,
+        Default::default(), Default::default(), false, &mut ChatEventTarget::Callback(emit), resolve,
     ).await
 }
 
@@ -647,6 +651,7 @@ async fn send_events_with_permissions<F, Fut>(
     compatibility_binding: Option<&str>,
     permission_mode: crate::tool_permission::AgentPermissionMode,
     mut submission: AttachmentSubmission,
+    legacy_attachment_agent: bool,
     target: &mut ChatEventTarget<'_>,
     resolve: F,
 ) -> Result<(), String>
@@ -708,16 +713,37 @@ where
     }
     // Give stop_generation an opportunity before and after CPU-only preparation.
     tokio::task::yield_now().await;
+    let hino_core = state.with_db(|db| {
+        if !db.is_hino_core_chat(model, Some(conversation))? {
+            return Ok(false);
+        }
+        let has_attachments = !submission.ids.is_empty()
+            || (legacy_attachment_agent && db.conversation_has_attachment_sources(conversation)?);
+        Ok(!(legacy_attachment_agent && has_attachments))
+    })?;
     let agent_model = if model == crate::claude::MODEL && !cancel.is_cancelled() {
         let check = async {
             let selected = state.with_db(|db| {
+                if hino_core {
+                    let selected = db.resolve_hino_core_model(conversation)?;
+                    let files = db.submission_attachments(conversation, "hino", &submission)?;
+                    if files.iter().any(|file| !matches!(file.media_type.as_str(), "image/jpeg" | "image/png" | "image/gif" | "image/webp")) {
+                        return Err("Hino 伴侣模型只接收图片附件。请用 Agent 处理此文件。".into());
+                    }
+                    if !files.is_empty() && !selected.profile.capabilities.vision {
+                        return Err("Hino 伴侣模型未开启视觉能力。请选用支持视觉的模型，或用 Agent 处理图片。".into());
+                    }
+                    return Ok(selected);
+                }
                 let selected = db.conversation_agent_model(conversation)?;
                 // Pin an inherited selection at first use so a default change cannot
                 // retarget a legacy conversation while this turn is running.
-                db.conn.execute(
-                    "UPDATE conversations SET agent_model_id=? WHERE id=? AND agent_model_id IS NULL",
-                    rusqlite::params![selected.entry_id, conversation],
-                ).map_err(|_| "无法绑定本轮模型。")?;
+                if !db.is_hino_core_chat(model, Some(conversation))? {
+                    db.conn.execute(
+                        "UPDATE conversations SET agent_model_id=? WHERE id=? AND agent_model_id IS NULL",
+                        rusqlite::params![selected.entry_id, conversation],
+                    ).map_err(|error| format!("无法绑定本轮模型：{error}"))?;
+                }
                 Ok(selected)
             })?;
             if selected.magpie.is_some() {
@@ -747,12 +773,17 @@ where
         {
             let guard = state.db.lock().map_err(|_| "本地数据库状态不可用。")?;
             let db = guard.as_ref().map_err(Clone::clone)?;
-            if agent_model.as_ref().is_some_and(|selected| {
-                !db.conversation_agent_model(conversation).is_ok_and(|active| selected.matches(&active))
-            }) {
+            let route_matches = if let Some(selected) = &agent_model {
+                let active = if hino_core { db.resolve_hino_core_model(conversation) }
+                    else { db.conversation_agent_model(conversation) }?;
+                selected.matches(&active)
+            } else {
+                true
+            };
+            if !route_matches {
                 Err(ContextError::Stale)
             } else {
-                db.prepare_remote_submission(conversation, model, text, compatibility_binding, submission)
+                db.prepare_remote_submission_for(conversation, model, text, compatibility_binding, submission, hino_core)
             }
         }
     };
@@ -794,10 +825,12 @@ where
         let _ = target.emit(event);
         return Ok(());
     }
-    let label = agent_model.as_ref()
+    let label = if hino_core {
+        agent_model.as_ref().ok_or("缺少 Hino 伴侣模型。")?.name.clone()
+    } else { agent_model.as_ref()
         .filter(|model| model.magpie.is_some())
         .map(|model| format!("Magpie · {}", model.name))
-        .unwrap_or_else(|| endpoint.label.clone());
+        .unwrap_or_else(|| endpoint.label.clone()) };
     let (assistant, turn, user) = match state.with_db(|db| db.commit_submission(&prepared, &label))
     {
         Ok(ids) => ids,
@@ -816,7 +849,9 @@ where
     };
     event.message_id = assistant.clone();
     event.run_id = Some(request.clone());
-    let engine_name = if model == crate::claude::MODEL {
+    let engine_name = if hino_core {
+        "hino_core"
+    } else if model == crate::claude::MODEL {
         "claude_sdk"
     } else {
         "http"
@@ -880,7 +915,9 @@ where
             }) => block,
         };
         if let Some(error) = source_error { return Err(error); }
-        Ok(block.filter(|_| state.baishou_recall_host().is_some()).map(|content| WireMessage {
+        let enabled = state.baishou_recall_host().is_some()
+            && state.with_db(|db| db.conversation_allows_baishou(conversation))?;
+        Ok(block.filter(|_| enabled).map(|content| WireMessage {
             role: "user".into(), content,
         }))
     }.await;
@@ -914,6 +951,12 @@ where
                     waiting.kind = "tool_permission".into();
                     waiting.permission = Some(permission.clone());
                     return target.publish(state, &prepared, &cancel, waiting);
+                }
+                crate::dispatch::DispatchEvent::AgentConclusion(conclusion) => {
+                    let mut result = event.clone();
+                    result.kind = "agent_conclusion".into();
+                    result.delta = Some(conclusion.into());
+                    return target.publish(state, &prepared, &cancel, result);
                 }
                 crate::dispatch::DispatchEvent::Activity(activity) => {
                     let mut progress = event.clone();
@@ -960,6 +1003,7 @@ where
     // Final check, save and privacy qualification share the same short DB lock.
     let mut queued = false;
     let (private, status, error) = {
+        let mut runs = state.runs.lock().map_err(|_| "请求状态不可用。")?;
         let guard = state.db.lock().map_err(|_| "本地数据库状态不可用。")?;
         let db = guard.as_ref().map_err(Clone::clone)?;
         let private =
@@ -990,6 +1034,9 @@ where
             if status == "complete" && error.is_none()
                 && db.conversation_allows_baishou(conversation)?
                 && !db.message_has_attachment_sources(&assistant)?
+                && !db.conn.query_row("SELECT EXISTS(SELECT 1 FROM message_ai_state
+                    WHERE message_id=? AND (ai_allowed=0 OR evidence_allowed=0))",
+                    [&assistant], |row| row.get::<_, bool>(0)).map_err(|e| e.to_string())?
             {
                 if let Some(host) = state.baishou_write_host() {
                     use crate::baishou_host::pending_writes::PendingWrite;
@@ -998,16 +1045,21 @@ where
                     let item = PendingWrite::new(prepared.scope.id(), conversation, &assistant);
                     match host.enqueue_write(item) {
                         Ok(added) => queued = added,
-                        Err(error) => eprintln!("BaiShou pending write could not be recorded: {}", error.code),
+                        Err(error) => {
+                            let error = format!("BaiShou {}: {}", error.code, error.message);
+                            db.finish(&assistant, &content, "error", Some(&error))?;
+                            db.finish_agent_run(&request, "error", Some(&error), None, None)?;
+                            return Err(error);
+                        }
                     }
                 }
             }
             db.finish(&assistant, &content, &status, error.as_deref())?;
         }
-        let _ = db.finish_agent_run(&request, &status, error.as_deref(), None, None);
+        db.finish_agent_run(&request, &status, error.as_deref(), None, None)?;
         // End the in-flight lifetime atomically with final persistence. A later
         // privacy mutation applies to history, not a half-finalized request.
-        state.release(&request);
+        runs.retain(|_, active| active.request_id != request);
         (private, status, error)
     };
     state.cleanup_agent_contexts()?;

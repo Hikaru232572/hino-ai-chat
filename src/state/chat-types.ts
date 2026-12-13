@@ -10,6 +10,9 @@ import type {
   ContextIssue,
   ContextNotice,
   Conversation,
+  DelegatedTaskEntry,
+  DelegatedChatEvent,
+  MemoryCandidateEntry,
   Message,
   Provider,
   SessionKind,
@@ -31,6 +34,7 @@ export interface Active {
   persistedUserMessageId?: string;
   retryTurnId?: string;
   activity?: string;
+  delegated?: boolean;
 }
 
 export interface PendingPermission {
@@ -106,7 +110,7 @@ export interface ChatState {
   setAgentPermissionMode: (mode: AgentPermissionMode) => Promise<void>;
   setWorkspace: (path: string | null) => Promise<boolean>;
   refresh: () => Promise<void>;
-  send: (compatibilityBinding?: string, retryTurnId?: string) => Promise<void>;
+  send: (compatibilityBinding?: string, retryTurnId?: string, legacyAttachmentAgent?: boolean) => Promise<void>;
   stop: (conversationId?: string) => Promise<void>;
   resolvePermission: (
     allow: boolean,
@@ -114,6 +118,11 @@ export interface ChatState {
     reason?: string,
     rememberForSession?: boolean,
   ) => Promise<void>;
+  delegatedTasks: Record<string, DelegatedTaskEntry[]>;
+  memoryCandidates: MemoryCandidateEntry[];
+  loadDelegation: (parentId: string) => Promise<void>;
+  receiveDelegatedChat: (payload: DelegatedChatEvent) => void;
+  reviewMemoryCandidate: (id: string, approve: boolean) => Promise<void>;
   loadCodexTasks: () => Promise<void>;
   invalidateCodexTasks: (botId: string) => void;
   handleCodexTaskChanged: (payload: CodexTaskChanged) => Promise<void>;

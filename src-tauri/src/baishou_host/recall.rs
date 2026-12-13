@@ -92,8 +92,23 @@ impl BaiShouHost {
         &self,
         bot_id: &str,
         user_text: &str,
-        mut source_exists: impl FnMut(&str, Option<&str>) -> bool + Send,
+        source_exists: impl FnMut(&str, Option<&str>) -> bool + Send,
     ) -> Option<String> {
+        match self.recall_checked(bot_id, user_text, source_exists).await {
+            Ok(block) => block,
+            Err(reason) => {
+                eprintln!("BaiShou recall skipped: {reason}");
+                None
+            }
+        }
+    }
+
+    pub(crate) async fn recall_checked(
+        &self,
+        bot_id: &str,
+        user_text: &str,
+        mut source_exists: impl FnMut(&str, Option<&str>) -> bool + Send,
+    ) -> Result<Option<String>, &'static str> {
         let started = Instant::now();
         let result = timeout_at(started + TIMEOUT, async {
             let _bot = self.lock_bot(bot_id).await;
@@ -245,13 +260,12 @@ impl BaiShouHost {
             recall_block(entries).ok_or("NO_MATCH")
         })
         .await;
-        let reason = match result {
-            Ok(Ok(block)) => return Some(block),
-            Ok(Err(reason)) => reason,
-            Err(_) => "TIMEOUT",
-        };
-        eprintln!("BaiShou recall skipped: {reason}");
-        None
+        match result {
+            Ok(Ok(block)) => Ok(Some(block)),
+            Ok(Err("NO_MATCH" | "NO_VAULT")) => Ok(None),
+            Ok(Err(reason)) => Err(reason),
+            Err(_) => Err("TIMEOUT"),
+        }
     }
 }
 

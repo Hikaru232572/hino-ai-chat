@@ -9,6 +9,7 @@ import type {
   EndpointTier,
 } from "../types";
 import MagpieSettings from "./MagpieSettings";
+import { t } from "../i18n/messages";
 
 function useLabels() {
   const locale = useLocale((s) => s.locale);
@@ -48,7 +49,37 @@ function draft(m: AgentModel): AgentModelInput {
 }
 export default function AgentModelSettings() {
   const l = useLabels();
+  const locale = useLocale((s) => s.locale);
   const [section, setSection] = useState("api");
+  const [coreModels, setCoreModels] = useState<AgentModel[]>([]);
+  const [coreModel, setCoreModel] = useState<string | null>(null);
+  const [coreBusy, setCoreBusy] = useState(false);
+  const [coreReady, setCoreReady] = useState(false);
+  const [coreError, setCoreError] = useState("");
+  useEffect(() => {
+    if (!desktop) return;
+    let live = true;
+    void Promise.all([bridge.listAgentModels(), bridge.getHinoCoreModel()])
+      .then(([models, selected]) => {
+        if (!live) return;
+        setCoreModels(models);
+        setCoreModel(selected);
+        setCoreReady(true);
+      })
+      .catch((error) => { if (live) setCoreError(String(error)); });
+    return () => { live = false; };
+  }, [section]);
+  const saveCore = async (id: string) => {
+    setCoreBusy(true);
+    setCoreError("");
+    try {
+      setCoreModel(await bridge.setHinoCoreModel(id || null));
+    } catch (error) {
+      setCoreError(String(error));
+    } finally {
+      setCoreBusy(false);
+    }
+  };
   return (
     <section className="v2-settings-pane">
       <div className="v2-pane-header">
@@ -63,6 +94,19 @@ export default function AgentModelSettings() {
             "Manage API and Magpie connections. Windows DPAPI encrypts keys on this device.",
           )}
         </p>
+      </div>
+      <div className="v2-core-model">
+        <label className="v2-field">
+          <span>{t(locale, "core.model")}</span>
+          <select value={coreModel ?? ""} disabled={!coreReady || coreBusy}
+            onChange={(event) => void saveCore(event.currentTarget.value)}>
+            <option value="">{t(locale, "core.modelDefault")}</option>
+            {coreModel && !coreModels.some((model) => model.id === coreModel) &&
+              <option value={coreModel} disabled>{t(locale, "core.modelUnavailable")}</option>}
+            {coreModels.map((model) => <option key={model.id} value={model.id}>{model.name}</option>)}
+          </select>
+        </label>
+        {coreError && <p role="alert" className="form-error">{coreError}</p>}
       </div>
       <div
         className="v2-segmented"
@@ -84,7 +128,7 @@ export default function AgentModelSettings() {
         ))}
       </div>
       <div hidden={section !== "api"}>
-        <AgentApiSettings />
+        <AgentApiSettings onModels={setCoreModels} />
       </div>
       <div hidden={section !== "magpie"}>
         <MagpieSettings />
@@ -93,7 +137,7 @@ export default function AgentModelSettings() {
   );
 }
 
-function AgentApiSettings() {
+function AgentApiSettings({ onModels }: { onModels: (models: AgentModel[]) => void }) {
   const l = useLabels();
   const [models, setModels] = useState<AgentModel[]>([]);
   const [input, setInput] = useState(blank);
@@ -197,9 +241,9 @@ function AgentApiSettings() {
     setNotice("");
   };
   const load = async (id?: string) => {
-    const list = (await bridge.listAgentModels()).filter(
-      (m) => m.provider !== "magpie",
-    );
+    const all = await bridge.listAgentModels();
+    onModels(all);
+    const list = all.filter((m) => m.provider !== "magpie");
     setModels(list);
     select(
       list.find((m) => m.id === id) ?? list.find((m) => m.active) ?? list[0],

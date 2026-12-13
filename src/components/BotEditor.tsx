@@ -6,6 +6,29 @@ import { bridge } from "../bridge";
 import { useChat } from "../state/chat";
 import type { AvatarChange, Bot } from "../types";
 import BotAvatar from "./BotAvatar";
+import { t } from "../i18n/messages";
+import { useLocale } from "../state/locale";
+import type { AppLocale } from "../state/locale";
+
+export function BotMemorySwitch({
+  locale, enabled, disabled, onChange,
+}: {
+  locale: AppLocale;
+  enabled: boolean;
+  disabled?: boolean;
+  onChange: (mode: NonNullable<Bot["memoryMode"]>) => void;
+}) {
+  return (
+    <label className="v2-field v2-bot-memory">
+      <span>
+        <input type="checkbox" role="switch" checked={enabled} disabled={disabled}
+          onChange={(event) => onChange(event.currentTarget.checked ? "baishou" : "session_only")} />
+        {t(locale, "core.botMemory")}
+      </span>
+      {enabled && <small className="v2-field-hint">{t(locale, "core.botMemoryHint")}</small>}
+    </label>
+  );
+}
 
 export default function BotEditor({
   open,
@@ -16,6 +39,8 @@ export default function BotEditor({
   bot?: Bot;
   onClose: () => void;
 }) {
+  const locale = useLocale((state) => state.locale);
+  const [memoryMode, setMemoryMode] = useState<NonNullable<Bot["memoryMode"]>>("session_only");
   const [name, setName] = useState("");
   const [persona, setPersona] = useState("");
   const [avatar, setAvatar] = useState<AvatarChange>({ kind: "keep" });
@@ -36,6 +61,7 @@ export default function BotEditor({
   useEffect(() => {
     imageVersion.current++;
     if (open) {
+      setMemoryMode(bot?.memoryMode ?? "session_only");
       setName(bot?.name ?? "");
       setPersona(bot?.persona ?? "");
       setAvatar({ kind: "keep" });
@@ -82,7 +108,7 @@ export default function BotEditor({
     try {
       const saved = await useChat
         .getState()
-        .saveBot({ id: bot?.id, name, persona, avatar });
+        .saveBot({ id: bot?.id, name, persona, avatar, memoryMode });
       if (!bot && useChat.getState().navVersion === navigation)
         await useChat.getState().enterBot(saved.id);
       onClose();
@@ -221,6 +247,11 @@ export default function BotEditor({
                   placeholder="自由描述 TA 的专长、语气、边界与协作方式…"
                 />
               </label>
+
+              {bot?.id !== "hino" && (
+                <BotMemorySwitch locale={locale} enabled={memoryMode === "baishou"}
+                  disabled={busy} onChange={setMemoryMode} />
+              )}
 
               {error && (
                 <p role="alert" className="form-error">

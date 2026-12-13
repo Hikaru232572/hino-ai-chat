@@ -11,6 +11,7 @@ import type { AgentModel, MagpieStatus } from "../types";
 export function useAgentModels(settingsOpen: boolean) {
   const s = useChat();
   const [agentModels, setAgentModels] = useState<AgentModel[]>([]);
+  const [hinoCoreModelId, setHinoCoreModelId] = useState<string | null>(null);
   const [magpieStatus, setMagpieStatus] = useState<MagpieStatus | null>(null);
   const [magpieLoading, setMagpieLoading] = useState(false);
   const scope = draftKey(s.currentBotId, s.current);
@@ -22,8 +23,9 @@ export function useAgentModels(settingsOpen: boolean) {
     if (!initialized.current) initialized.current = s.init();
     if (!desktop || settingsOpen) return;
     void initialized.current
-      .then(() => bridge.listAgentModels())
-      .then(async (models) => {
+      .then(() => Promise.all([bridge.listAgentModels(), bridge.getHinoCoreModel()]))
+      .then(async ([models, coreId]) => {
+        setHinoCoreModelId(coreId);
         setAgentModels(models);
         const ids = new Set(
           models.filter((m) => m.agentCompatible).map((m) => m.id),
@@ -112,6 +114,7 @@ export function useAgentModels(settingsOpen: boolean) {
 
   return {
     agentModels,
+    hinoCoreModelId,
     magpieStatus,
     magpieLoading,
     modelBusy,
@@ -221,4 +224,38 @@ export function useCodexTaskSync(currentBotId: string) {
     );
     return () => window.clearInterval(timer);
   }, [currentBotId]);
+}
+
+export function useDelegationSync(parentId: string | null) {
+  useEffect(() => {
+    if (!desktop) return;
+    let disposed = false;
+    const cleanup: (() => void)[] = [];
+    const loadCurrent = () => {
+      const state = useChat.getState();
+      const conversation = state.conversations.find((entry) => entry.id === state.current);
+      if (conversation?.botId === "hino" && conversation.sessionKind === "hino_personal")
+        void state.loadDelegation(conversation.id);
+    };
+    const listeners = [
+      bridge.listenDelegatedChat((event) => useChat.getState().receiveDelegatedChat(event)),
+      bridge.listenDelegatedTasks((id) => void useChat.getState().loadDelegation(id)),
+      bridge.listenMemoryCandidates((bot) => { if (bot === "hino") loadCurrent(); }),
+    ];
+    for (const listener of listeners) {
+      void listener.then((stop) => {
+        if (disposed) stop();
+        else cleanup.push(stop);
+      }).catch((error) => { if (!disposed) useChat.setState({ error: String(error) }); });
+    }
+    void Promise.allSettled(listeners).then(() => { if (!disposed) loadCurrent(); });
+    return () => {
+      disposed = true;
+      cleanup.forEach((stop) => stop());
+    };
+  }, []);
+
+  useEffect(() => {
+    if (parentId) void useChat.getState().loadDelegation(parentId);
+  }, [parentId]);
 }

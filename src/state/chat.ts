@@ -36,6 +36,7 @@ export type { Active, ChatState, PendingPermission } from "./chat-types";
 let rememberQueue = Promise.resolve();
 let refreshSequence = 0;
 let codexLoadSequence = 0;
+const delegationLoads = new Map<string, number>();
 
 function remember(bot: string, conversation: string | null, version: number) {
   rememberQueue = rememberQueue
@@ -127,6 +128,8 @@ export const useChat = create<ChatState>((set, get) => {
     permissionModeBusy: false,
     workspace: null,
     workspaceBusy: false,
+    delegatedTasks: {},
+    memoryCandidates: [],
     codexTasks: [],
     codexTaskReminder: null,
     init: async () => {
@@ -171,7 +174,7 @@ export const useChat = create<ChatState>((set, get) => {
       if (chosen) await get().open(chosen.id);
       else {
         set({ currentBotId: id, codexTaskReminder: null });
-        await get().newChat(id === "hino" ? "hino_personal" : "agent_task");
+        await get().newChat(id === "hino" ? "hino_personal" : "bot_personal");
       }
     },
     open: async (id) => {
@@ -241,7 +244,7 @@ export const useChat = create<ChatState>((set, get) => {
       const version = get().navVersion + 1;
       set({
         current: null,
-        draftSessionKind: get().currentBotId === "hino" ? kind : "agent_task",
+        draftSessionKind: get().currentBotId === "hino" ? kind : "bot_personal",
         error: null,
         navVersion: version,
         selectedModel: CLAUDE_CODE_MODEL_ID,
@@ -462,7 +465,7 @@ export const useChat = create<ChatState>((set, get) => {
         set({ error: String(e) });
       }
     },
-    send: async (compatibilityBinding, retryTurnId) => {
+    send: async (compatibilityBinding, retryTurnId, legacyAttachmentAgent) => {
       const origin = get();
       const permissionMode = origin.agentPermissionMode;
       const bot = origin.currentBotId;
@@ -582,7 +585,7 @@ export const useChat = create<ChatState>((set, get) => {
       try {
         if (!conv) {
           const draftModel = origin.draftAgentModels[source];
-          const kind = bot === "hino" ? origin.draftSessionKind : "agent_task";
+          const kind = bot === "hino" ? origin.draftSessionKind : "bot_personal";
           const c = await bridge.newConversation(bot, null, draftModel, kind);
           conv = c.id;
           if (
@@ -711,6 +714,7 @@ export const useChat = create<ChatState>((set, get) => {
                   attachmentSubmissionId: submissionId,
                 }
               : undefined,
+          ...(legacyAttachmentAgent ? [true] as const : [] as const),
         );
         if (submissionId && !getOwnRun()?.persistedUserMessageId)
           await recoverAfterSend();
@@ -851,6 +855,66 @@ export const useChat = create<ChatState>((set, get) => {
         return;
       await appendConversationMessages(payload.conversationId);
     },
+    loadDelegation: async (parentId) => {
+      if (!desktop) return;
+      const version = (delegationLoads.get(parentId) ?? 0) + 1;
+      delegationLoads.set(parentId, version);
+      try {
+        const [tasks, candidates] = await Promise.all([
+          bridge.listDelegatedTasks(parentId),
+          bridge.listMemoryCandidates("hino", "pending"),
+        ]);
+        if (delegationLoads.get(parentId) !== version) return;
+        set((s) => ({
+          delegatedTasks: { ...s.delegatedTasks, [parentId]: tasks },
+          ...(s.current === parentId ? { memoryCandidates: candidates } : {}),
+        }));
+      } catch (error) {
+        if (get().current === parentId && delegationLoads.get(parentId) === version)
+          set({ error: String(error) });
+      }
+    },
+    receiveDelegatedChat: ({ task, event }) => {
+      const id = event.conversationId;
+      if (event.kind === "preparing") {
+        set((s) => {
+          if (s.deletingConversations.includes(id)) return {};
+          const run = {
+            operationId: event.requestId,
+            requestId: event.requestId,
+            botId: "hino",
+            conversationId: id,
+            cancelPending: false,
+            sourceKey: draftKey("hino", id),
+            submittedVersion: -1,
+            delegated: true,
+          };
+          return {
+            activeRuns: { ...s.activeRuns, [id]: run },
+            ...(s.current === id ? { active: run } : {}),
+            conversations: s.conversations.some((row) => row.id === id) ? s.conversations : [{
+              id, title: task.title, botId: "hino", sessionKind: "agent_task",
+              agentModelId: task.agentModelId, modelEntryId: null, updatedAt: task.updatedAt,
+            }, ...s.conversations],
+          };
+        });
+        void get().loadDelegation(task.parentConversationId);
+      }
+      get().receive(event);
+      if (["finished", "failed", "blocked", "stopped", "privacy_cancelled"].includes(event.kind)) {
+        set((s) => ({
+          activeRuns: omit(s.activeRuns, [id]),
+          pendingPermissions: omit(s.pendingPermissions, [id]),
+          ...(s.active?.conversationId === id ? { active: null } : {}),
+          ...(s.pendingPermission?.conversationId === id ? { pendingPermission: null } : {}),
+        }));
+      }
+    },
+    reviewMemoryCandidate: async (id, approve) => {
+      const review = approve ? bridge.approveMemoryCandidate : bridge.dismissMemoryCandidate;
+      await review(id);
+      set((s) => ({ memoryCandidates: s.memoryCandidates.filter((entry) => entry.id !== id) }));
+    },
     receive: (e) => {
       let shouldStop = false;
       let shouldRefresh = false;
@@ -860,6 +924,9 @@ export const useChat = create<ChatState>((set, get) => {
         shouldRefresh = !!result.shouldRefresh;
         return result.patch ?? {};
       });
+      if (e.kind === "block_upsert" && e.block?.kind === "delegated_task") {
+        void get().loadDelegation(e.conversationId);
+      }
       if (e.kind === "artifact_created") {
         useWorkbench.getState().bumpArtifacts();
       }

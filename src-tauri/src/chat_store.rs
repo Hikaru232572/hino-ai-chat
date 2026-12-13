@@ -205,6 +205,11 @@ impl Db {
     }
 
     fn profile_config_for(&self, model: &str, conversation: Option<&str>) -> Result<(ModelProfile, String), ContextError> {
+        let core = self.is_hino_core_chat(model, conversation).map_err(|_| ContextError::Invalid)?;
+        self.profile_config_for_route(model, conversation, core)
+    }
+
+    fn profile_config_for_route(&self, model: &str, conversation: Option<&str>, hino_core: bool) -> Result<(ModelProfile, String), ContextError> {
         let defaults = self
             .budget_defaults()
             .map_err(|_| ContextError::Invalid)?;
@@ -213,6 +218,7 @@ impl Db {
             // The agent path runs on the user's active provider model; resolve
             // its real window instead of treating the pseudo entry as unknown.
             let active = match conversation {
+                Some(id) if hino_core => self.hino_core_model_id(id),
                 Some(id) => self.conversation_agent_model_id(id),
                 None => self.setting("agent_model_id"),
             }.map_err(|_| ContextError::Invalid)?;
@@ -342,9 +348,17 @@ impl Db {
         &self, conv: &str, model: &str, text: &str, compatibility: Option<&str>,
         submission: AttachmentSubmission,
     ) -> Result<PreparedContext, ContextError> {
+        let core = self.is_hino_core_chat(model, Some(conv)).map_err(|_| ContextError::Invalid)?;
+        self.prepare_remote_submission_for(conv, model, text, compatibility, submission, core)
+    }
+
+    pub(crate) fn prepare_remote_submission_for(
+        &self, conv: &str, model: &str, text: &str, compatibility: Option<&str>,
+        submission: AttachmentSubmission, hino_core: bool,
+    ) -> Result<PreparedContext, ContextError> {
         let bot = self.conversation_bot(conv).map_err(|_| ContextError::Stale)?;
-        let policy = self.remote_chat_policy(&bot, model, Some(conv), !submission.ids.is_empty()).map_err(|_| ContextError::Invalid)?;
-        let mut input = self.context_input_with_history(conv, model, text, policy.grant.is_some())?;
+        let policy = self.remote_chat_policy(&bot, model, Some(conv), !submission.ids.is_empty(), hino_core).map_err(|_| ContextError::Invalid)?;
+        let mut input = self.context_input_for(conv, model, text, policy.grant.is_some(), hino_core)?;
         fn protected(source: &Material) -> bool {
             use crate::memory::remote::contains_credential;
             contains_credential(&source.message.content)
@@ -375,6 +389,13 @@ impl Db {
     fn context_input_with_history(
         &self, conv: &str, model: &str, text: &str, allow_attachment_history: bool,
     ) -> Result<ContextInput, ContextError> {
+        let core = self.is_hino_core_chat(model, Some(conv)).map_err(|_| ContextError::Invalid)?;
+        self.context_input_for(conv, model, text, allow_attachment_history, core)
+    }
+
+    fn context_input_for(
+        &self, conv: &str, model: &str, text: &str, allow_attachment_history: bool, hino_core: bool,
+    ) -> Result<ContextInput, ContextError> {
         let bot = self
             .bot(
                 &self
@@ -393,13 +414,13 @@ impl Db {
         if model == crate::claude::MODEL {
             persona = Some(WireMessage {
                 role: "system".into(),
-                content: crate::claude::persona(&bot),
+                content: if hino_core { crate::hino_core::PERSONA.into() } else { crate::claude::persona(&bot) },
             });
         }
         let mut restrictions = store
             .checked_chat_restrictions(&scope, conv, persona.as_ref().map(|m| m.content.as_str()))
             .map_err(privacy_error)?;
-        let (profile, config) = self.profile_config_for(model, Some(conv))?;
+        let (profile, config) = self.profile_config_for_route(model, Some(conv), hino_core)?;
         if !restrictions.holds.is_empty() {
             let mut recall_notes = vec![
                 "存在待处理的本地隐私限制，本轮仅提供当前输入和已配置的人格。".into(),
@@ -503,8 +524,12 @@ impl Db {
     }
     pub fn validate_context(&self, p: &PreparedContext) -> Result<(), ContextError> {
         let store = self.memory_store();
+        let hino_core = match &p.remote {
+            Some(policy) => policy.hino_core,
+            None => self.is_hino_core_chat(&p.model, Some(&p.conversation)).map_err(|_| ContextError::Stale)?,
+        };
         if let Some(policy) = &p.remote {
-            let current = self.remote_chat_policy(p.scope.id(), &p.model, Some(&p.conversation), !p.attachment_ids().is_empty()).map_err(|_| ContextError::Stale)?;
+            let current = self.remote_chat_policy(p.scope.id(), &p.model, Some(&p.conversation), !p.attachment_ids().is_empty(), hino_core).map_err(|_| ContextError::Stale)?;
             if current.route_digest != policy.route_digest
                 || (policy.grant.is_some() && policy.grant != current.grant)
             {
@@ -513,7 +538,8 @@ impl Db {
         }
         if p.model == crate::claude::MODEL {
             let bot = self.bot(p.scope.id()).map_err(|_| ContextError::Stale)?;
-            if p.wire.first().map(|m| m.content.as_str()) != Some(crate::claude::persona(&bot).as_str()) {
+            let persona = if hino_core { crate::hino_core::PERSONA.into() } else { crate::claude::persona(&bot) };
+            if p.wire.first().map(|m| m.content.as_str()) != Some(persona.as_str()) {
                 return Err(ContextError::Stale);
             }
         }
@@ -521,7 +547,11 @@ impl Db {
             || store.versions(&p.scope).map_err(privacy_error)? != p.versions
             || self.conversation_history_revision(&p.conversation).map_err(|_| ContextError::Stale)?
                 != p.expected_history_revision()
-            || self.profile_config_for(&p.model, Some(&p.conversation))?.1 != p.config
+            || (if p.remote.is_some() {
+                self.profile_config_for_route(&p.model, Some(&p.conversation), hino_core)?
+            } else {
+                self.profile_config_for(&p.model, Some(&p.conversation))?
+            }).1 != p.config
         {
             return Err(ContextError::Stale);
         }
@@ -609,7 +639,8 @@ impl Db {
         let title = title_source.chars().take(28).collect::<String>().replace(['\n', '\r'], " ");
         tx.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![format!("last_conversation:{}",p.scope.id()),p.conversation]).map_err(|_|"本地数据库操作失败。")?;
         let model = (p.model != crate::claude::MODEL).then_some(p.model.as_str());
-        if tx.execute("UPDATE conversations SET title=CASE WHEN NOT EXISTS(SELECT 1 FROM messages WHERE conversation_id=?1) THEN ?2 ELSE title END,model_entry_id=?3,updated_at=?4 WHERE id=?1",params![p.conversation,title,model,now()]).map_err(|_|"本地数据库操作失败。")?==0 {return Err("这段对话已删除。".into());}
+        if tx.execute("UPDATE conversations SET title=CASE WHEN NOT EXISTS(SELECT 1 FROM messages WHERE conversation_id=?1)
+            AND NOT EXISTS(SELECT 1 FROM delegated_tasks WHERE child_conversation_id=?1) THEN ?2 ELSE title END,model_entry_id=?3,updated_at=?4 WHERE id=?1",params![p.conversation,title,model,now()]).map_err(|_|"本地数据库操作失败。")?==0 {return Err("这段对话已删除。".into());}
         let (assistant, turn, user) = if let Some(retry) = &retry {
             if retry.text != p.current || retry.attachment_ids != submission.ids {
                 return Err("原消息已变化，无法重试。".into());

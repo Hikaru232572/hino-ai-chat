@@ -32,6 +32,7 @@ mod chat_store;
 mod commands;
 pub mod context;
 pub mod db;
+pub mod hino_core;
 pub mod dispatch;
 pub mod external_mcp;
 pub mod memory;
@@ -115,6 +116,8 @@ pub fn run() {
                 app.manage(host);
                 chat_state
             };
+            chat_state.delegation_owner.set(hino_core::delegation::Owner::Desktop(app.handle().clone()))
+                .map_err(|_| std::io::Error::other("派单运行器已配置。"))?;
             app.manage(chat_state);
             browser::commands::attach_events(app.handle().clone()).map_err(std::io::Error::other)?;
             {
@@ -255,6 +258,12 @@ pub fn run() {
             commands::set_agent_workspace,
             commands::save_provider,
             commands::delete_provider,
+            commands::get_hino_core_model,
+            commands::set_hino_core_model,
+            commands::list_delegated_tasks,
+            commands::list_memory_candidates,
+            commands::approve_memory_candidate,
+            commands::dismiss_memory_candidate,
             commands::list_agent_models,
             commands::save_agent_model,
             commands::delete_agent_model,

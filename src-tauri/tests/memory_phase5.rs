@@ -110,7 +110,7 @@ fn interrupted_migration_rolls_back_and_retry_recovers_searchable_history() {
     snapshot(&old, &candidate);
     let db = Db::open(&candidate).unwrap();
     assert_integrity(&candidate);
-    assert_eq!(schema(&candidate), 35);
+    assert_eq!(schema(&candidate), 36);
     assert_eq!(
         db.messages("old-chat", None).unwrap()[0].content,
         "合成旧历史"

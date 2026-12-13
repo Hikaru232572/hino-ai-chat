@@ -4411,3 +4411,77 @@ fieldset.v2-extension-form {
   gap: 8px; padding: 8px 12px; border-radius: 8px; border: 1px solid var(--terracotta);
   background: var(--bg-washi); color: var(--ink); cursor: pointer;
 }
+
+.v2-delegation {
+  width: min(100% - 32px, 720px);
+  margin: 0 auto 10px;
+  max-height: min(30vh, 260px);
+  overflow: auto;
+  display: grid;
+  gap: 8px;
+  padding: 2px 3px;
+}
+.v2-delegation-card {
+  min-width: 0;
+  border: 1px solid var(--ink-08);
+  border-radius: 12px;
+  background: var(--bg-washi);
+  padding: 10px 14px;
+  overflow-wrap: anywhere;
+}
+.v2-delegation-card header,
+.v2-delegation-card footer {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.v2-delegation-card header {
+  justify-content: space-between;
+}
+.v2-delegation-card p {
+  margin: 6px 0;
+  white-space: pre-wrap;
+}
+.v2-delegation-card small {
+  color: var(--stone);
+}
+.v2-delegation-card strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.v2-delegation-card footer {
+  margin-top: 8px;
+}
+.v2-delegation-status {
+  border-radius: 99px;
+  background: var(--ink-04);
+  padding: 3px 8px;
+  color: var(--stone);
+  font-size: 0.75rem;
+}
+.v2-delegation-status[data-status="running"],
+.v2-delegation-status[data-status="failed"] {
+  color: var(--terracotta);
+}
+.v2-delegation-candidate {
+  border-inline-start: 2px solid var(--terracotta);
+}
+.v2-core-model {
+  margin-bottom: 12px;
+}
+.v2-bot-memory > span {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.v2-bot-memory input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+  accent-color: var(--terracotta);
+}
+.v2-legacy-attachments {
+  align-self: flex-start;
+}

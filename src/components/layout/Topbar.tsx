@@ -141,7 +141,11 @@ export default function Topbar({
           </Dropdown.Portal>
         </Dropdown.Root>
         <span className="mono-label v2-session-kind">
-          {t(locale, sessionKind === "hino_personal" ? "session.personal" : "session.task")}
+          {t(locale, sessionKind === "hino_personal"
+            ? "session.personal"
+            : sessionKind === "bot_personal"
+              ? currentBot?.memoryMode === "baishou" ? "core.botMemoryBadge" : "core.botSession"
+              : "session.task")}
         </span>
 
         <span className="v2-topbar-slash" aria-hidden="true">

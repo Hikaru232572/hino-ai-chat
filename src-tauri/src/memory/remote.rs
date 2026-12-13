@@ -70,6 +70,7 @@ pub(crate) struct MemoryRemoteGrant {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RemoteChatPolicy {
+    pub(crate) hino_core: bool,
     pub(crate) route_digest: String,
     pub(crate) grant: Option<MemoryRemoteGrant>,
 }
@@ -98,22 +99,25 @@ impl Db {
         Ok(route)
     }
 
-    fn chat_memory_route(&self, model: &str, conversation: Option<&str>) -> Result<(String, RemoteRoute, String), String> {
+    fn chat_memory_route(&self, model: &str, conversation: Option<&str>, hino_core: bool) -> Result<(String, RemoteRoute, String), String> {
         if model == crate::claude::MODEL {
             let selected = match conversation {
+                Some(id) if hino_core => self.resolve_hino_core_model(id)?,
                 Some(id) => self.conversation_agent_model(id)?,
                 None => self.active_agent_model()?,
             };
+            // A route is bound to the same provider account and protocol whether
+            // it is driven by the SDK or by the companion transport.
             let endpoint = if selected.base_url.is_empty() {
-                "https://api.anthropic.com"
+                "https://api.anthropic.com".into()
             } else {
-                selected.base_url.as_str()
+                selected.base_url.clone()
             };
             let provider = selected.magpie.as_ref().map_or_else(
                 || "anthropic".to_string(),
                 |binding| format!("magpie:{}", binding.revision),
             );
-            let mut route = RemoteRoute::new(&provider, endpoint, &selected.model)?;
+            let mut route = RemoteRoute::new(&provider, &endpoint, &selected.model)?;
             let key_blob: Vec<u8> = self
                 .conn
                 .query_row(
@@ -149,8 +153,9 @@ impl Db {
         model: &str,
         conversation: Option<&str>,
         has_current_attachments: bool,
+        hino_core: bool,
     ) -> Result<RemoteChatPolicy, String> {
-        let (id, route, _) = self.chat_memory_route(model, conversation)?;
+        let (id, route, _) = self.chat_memory_route(model, conversation, hino_core)?;
         let attachment_history = if model == crate::claude::MODEL {
             has_current_attachments || conversation.map(|conv| self.conversation_has_attachment_sources(conv)).transpose()?.unwrap_or(false)
         } else {
@@ -162,6 +167,7 @@ impl Db {
             None
         };
         Ok(RemoteChatPolicy {
+            hino_core,
             route_digest: route.digest,
             grant,
         })
@@ -177,7 +183,7 @@ impl Db {
 
     pub(crate) fn chat_authorization_for(&self, bot: &str, model: &str, conversation: Option<&str>) -> Result<RemoteChatAuthorization, String> {
         self.memory_store().scope(bot).map_err(|e| e.to_string())?;
-        let (id, route, label) = self.chat_memory_route(model, conversation)?;
+        let (id, route, label) = self.chat_memory_route(model, conversation, false)?;
         let current = self.find_memory_remote_grant(bot, "chat_context", model, &id, &route)?;
         Ok(RemoteChatAuthorization {
             confirmation: route.digest,
@@ -205,7 +211,7 @@ impl Db {
             .unchecked_transaction()
             .map_err(|e| e.to_string())?;
         let changed = if let Some(confirmation) = confirmation {
-            let (id, route, _) = self.chat_memory_route(model, conversation)?;
+            let (id, route, _) = self.chat_memory_route(model, conversation, false)?;
             if confirmation != route.digest {
                 return Err("接收方已变化，请重新查看并确认。".into());
             }

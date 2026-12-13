@@ -216,7 +216,7 @@ async fn saved_attachment_reaches_sdk_after_reopen() {
         })
         .unwrap();
     db.activate_agent_model(&model.id).unwrap();
-    let conversation = db.new_conversation(None).unwrap().id;
+    let conversation = db.new_bot_conversation_with_agent("hino", None, None, Some("agent_task")).unwrap().id;
     let source = seed_attachment(
         &db,
         temp.path(),
@@ -377,7 +377,7 @@ async fn verify_real_magpie(file: Fixture<'_>, question: &str, expected: &str) {
         })
         .unwrap();
     db.activate_agent_model(&model.id).unwrap();
-    let conversation = db.new_conversation(None).unwrap().id;
+    let conversation = db.new_bot_conversation_with_agent("hino", None, None, Some("agent_task")).unwrap().id;
     seed_attachment(&db, temp.path(), &conversation, &id(), file);
     let config = temp.path().join("claude-config");
     std::fs::create_dir_all(&config).unwrap();

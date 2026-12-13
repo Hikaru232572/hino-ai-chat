@@ -22,8 +22,14 @@ fn check_bot(app: &AppState, bot_id: &str) -> Result<(), HostError> {
     db.as_ref()
         .map_err(|message| HostError::new("BOT_LOOKUP_FAILED", message))?
         .bot(bot_id)
-        .map(|_| ())
         .map_err(|message| HostError::new("BOT_LOOKUP_FAILED", message))
+        .and_then(|bot| {
+            if bot.memory_mode == "baishou" {
+                Ok(())
+            } else {
+                Err(HostError::new("MEMORY_DISABLED", "此 Bot 的专属长期记忆未开启。"))
+            }
+        })
 }
 
 async fn eligible_bot<'a>(

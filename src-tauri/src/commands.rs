@@ -250,6 +250,55 @@ pub fn delete_provider(state: State<AppState>, provider_id: String) -> Result<()
     state.with_db(|db| db.delete_provider(&provider_id))
 }
 #[tauri::command]
+pub fn get_hino_core_model(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    state.with_db(crate::db::Db::get_hino_core_model)
+}
+
+#[tauri::command]
+pub fn set_hino_core_model(
+    state: State<'_, AppState>, model_id: Option<String>,
+) -> Result<Option<String>, String> {
+    state.with_model_selection(None, |db| db.set_hino_core_model(model_id.as_deref()))
+}
+
+#[tauri::command]
+pub fn list_delegated_tasks(
+    state: State<'_, AppState>, parent_conversation_id: String,
+) -> Result<Vec<crate::hino_core::delegation::DelegatedTaskEntry>, String> {
+    state.with_db(|db| db.list_delegated_tasks(&parent_conversation_id))
+}
+
+#[tauri::command]
+pub fn list_memory_candidates(
+    state: State<'_, AppState>, bot_id: Option<String>, status: Option<String>,
+) -> Result<Vec<crate::hino_core::delegation::MemoryCandidateEntry>, String> {
+    let bot = match bot_id.as_deref() { Some(bot) => bot, None => "hino" };
+    state.with_db(|db| db.list_memory_candidates(bot, status.as_deref()))
+}
+
+#[tauri::command]
+pub async fn approve_memory_candidate(
+    app: tauri::AppHandle, state: State<'_, AppState>,
+    host: State<'_, crate::baishou_host::commands::ManagedHost>, candidate_id: String,
+) -> Result<crate::hino_core::delegation::MemoryCandidateEntry, String> {
+    use tauri::Emitter;
+    let host = host.inner().as_ref().map_err(|error| format!("{}: {}", error.code, error.message))?;
+    let entry = crate::hino_core::delegation::approve(&state, host, &candidate_id).await?;
+    app.emit("memory_candidates_updated", &entry.bot_id).map_err(|error| error.to_string())?;
+    Ok(entry)
+}
+
+#[tauri::command]
+pub async fn dismiss_memory_candidate(
+    app: tauri::AppHandle, state: State<'_, AppState>, candidate_id: String,
+) -> Result<crate::hino_core::delegation::MemoryCandidateEntry, String> {
+    use tauri::Emitter;
+    let entry = crate::hino_core::delegation::dismiss(&state, &candidate_id).await?;
+    app.emit("memory_candidates_updated", &entry.bot_id).map_err(|error| error.to_string())?;
+    Ok(entry)
+}
+
+#[tauri::command]
 pub fn list_agent_models(
     state: State<AppState>,
 ) -> Result<Vec<AgentModelEntry>, String> {
@@ -383,7 +432,16 @@ pub fn remember_conversation(
     state.with_db(|db| db.remember(&bot_id, conversation_id.as_deref()))
 }
 #[tauri::command]
-pub fn save_bot(state: State<AppState>, input: BotInput) -> Result<Bot, String> {
+pub async fn save_bot(
+    state: State<'_, AppState>, host: State<'_, crate::baishou_host::commands::ManagedHost>,
+    input: BotInput,
+) -> Result<Bot, String> {
+    // Wait for a previously authorized write to finish before changing its eligibility.
+    if let (Some(bot), Some(_), Ok(host)) = (input.id.as_deref(), input.memory_mode.as_ref(), host.inner()) {
+        let _admin = state.baishou_admin.lock().await;
+        let _vault = host.lock_bot(bot).await;
+        return state.with_db(|db| db.save_bot(input));
+    }
     state.with_db(|db| db.save_bot(input))
 }
 #[tauri::command]
@@ -437,6 +495,7 @@ pub async fn send_message(
     attachment_draft_id: Option<String>,
     attachment_submission_id: Option<String>,
     retry_turn_id: Option<String>,
+    legacy_attachment_agent: Option<bool>,
     on_response: Channel<ChatEvent>,
 ) -> Result<(), String> {
     chat::send_with_attachments(
@@ -452,6 +511,7 @@ pub async fn send_message(
             submission_id: attachment_submission_id,
             retry_user_id: retry_turn_id,
         },
+        legacy_attachment_agent == Some(true),
         on_response,
     )
     .await
