@@ -121,8 +121,9 @@ async function runProbe(mode) {
       body = {};
     }
     requests.push({ headers: req.headers, body, url: req.url ?? "" });
-    if (req.url === "/fixture-mcp") {
-      if (req.headers.authorization !== "Bearer fixture-http-token") {
+    if (req.url === "/fixture-mcp" || req.url === "/fixture-browser") {
+      const browser = req.url === "/fixture-browser";
+      if (req.headers.authorization !== (browser ? "Bearer fixture-browser-token" : "Bearer fixture-http-token")) {
         res.writeHead(401).end("Unexpected authorization");
         return;
       }
@@ -138,10 +139,12 @@ async function runProbe(mode) {
         initialize: {
           protocolVersion: body.params?.protocolVersion,
           capabilities: { tools: {} },
-          serverInfo: { name: "fixture", version: "1" },
+          serverInfo: { name: browser ? "hino_browser" : "fixture", version: "1" },
         },
-        "tools/list": { tools: [{ name: "echo", description: "Echo fixture", inputSchema: { type: "object" } }] },
-        "tools/call": { content: [{ type: "text", text: "fixture HTTP result" }] },
+        "tools/list": { tools: [{
+          name: browser ? "browser_snapshot" : "echo", description: "Fixture tool", inputSchema: { type: "object" },
+        }] },
+        "tools/call": { content: [{ type: "text", text: browser ? "fixture browser snapshot" : "fixture HTTP result" }] },
       }[body.method];
       if (!result) {
         res.writeHead(400).end("Unexpected RPC method");
@@ -275,6 +278,13 @@ async function runProbe(mode) {
       input.maxToolOutputBytes = 16384;
       input.mcpToolPolicies = { fixture: mode.external.rules };
       input.allowedTools = mode.external.sdkAllowed ? ["mcp__fixture__echo"] : [];
+    }
+    if (mode.browser) {
+      input.mcpServers.hino_browser = {
+        type: "http", url: `http://127.0.0.1:${addr.port}/fixture-browser`,
+        headers: { Authorization: "Bearer fixture-browser-token" },
+      };
+      input.allowedTools.push("mcp__hino_browser__browser_snapshot");
     }
     if (mode === "report") {
       input = { type: "report", cwd: workspace, prompt: "SYNTHETIC_TASK", systemPrompt: "SYNTHETIC_REPORT_PERSONA", env };
@@ -573,4 +583,22 @@ describe("Stage C MCP using the bundled SDK", () => {
     const recovered = await runProbe({ toolUse: call, external: { rules: { "*": "allow" } } });
     expect(recovered.mcpCalls).toHaveLength(1);
   }, 60_000);
+});
+
+
+describe("Stage D browser tools using the bundled SDK", () => {
+  it("invokes the host browser endpoint without an external MCP approval", async () => {
+    expect(missing).toEqual([]);
+    const toolUse = { name: "mcp__hino_browser__browser_snapshot", input: {} };
+    const result = await runProbe({
+      toolUse, browser: true, external: { http: true, rules: { "*": "deny" } },
+    });
+    const tools = result.requests.filter(({ url, body }) => url === "/fixture-browser" && body.method === "tools/call");
+    expect(tools).toHaveLength(1);
+    expect(tools[0].body.params.name).toBe("browser_snapshot");
+    expect(result.events.some(({ type }) => type === "permission_request")).toBe(false);
+    const returned = result.requests.filter(({ url }) => url.startsWith("/v1/messages"))
+      .some(({ body }) => JSON.stringify(toolResult(body))?.includes("fixture browser snapshot"));
+    expect(returned).toBe(true);
+  }, 40_000);
 });

@@ -6,7 +6,7 @@ import type {
   MessageBlock,
 } from "../types";
 
-export type WorkbenchTab = "artifacts" | "files" | "activity";
+export type WorkbenchTab = "artifacts" | "files" | "activity" | "browser";
 
 export type WorkbenchTarget =
   | { kind: "artifact"; artifact: Artifact }

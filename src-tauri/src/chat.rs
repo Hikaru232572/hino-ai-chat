@@ -24,6 +24,7 @@ pub struct Active {
     pub network_started: Arc<std::sync::atomic::AtomicBool>,
 }
 pub struct AppState {
+    pub(crate) browser: Arc<crate::browser::BrowserManager>,
     pub(crate) codex: crate::codex_jobs::Runtime,
     pub(crate) tool_permission: Mutex<HashMap<String, crate::tool_permission::Pending>>,
     pub(crate) session_tool_allows: Mutex<HashMap<String, HashSet<String>>>,
@@ -77,6 +78,7 @@ impl Drop for DeleteGuard<'_> {
 impl AppState {
     pub fn new(database: Result<Db, String>) -> Self {
         Self {
+            browser: crate::browser::BrowserManager::unconfigured(),
             codex: crate::codex_jobs::Runtime::default(),
             tool_permission: Mutex::new(HashMap::new()),
             session_tool_allows: Mutex::new(HashMap::new()),
@@ -95,6 +97,10 @@ impl AppState {
             runs: Mutex::new(HashMap::new()),
             lifecycle: Mutex::new(Lifecycle::default()),
         }
+    }
+    pub(crate) fn with_browser_root(mut self, root: std::path::PathBuf) -> Self {
+        self.browser = crate::browser::BrowserManager::new(root, Duration::from_secs(300));
+        self
     }
     pub fn with_baishou_recall(mut self, host: Arc<crate::baishou_host::BaiShouHost>) -> Self {
         self.baishou_recall = Some(host);

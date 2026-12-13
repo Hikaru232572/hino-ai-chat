@@ -488,7 +488,35 @@ export interface AskQuestion {
   options: { label: string; description?: string }[];
   multiSelect?: boolean;
 }
+export type BrowserRisk =
+  | "authentication" | "payment" | "account" | "form" | "message"
+  | "upload" | "interaction" | "unverified";
+
+export interface BrowserFrame {
+  jpeg: string;
+  width: number;
+  height: number;
+}
+export interface BrowserViewState {
+  control: "dormant" | "agent" | "takeover";
+  activeTab: string | null;
+  tabs: { id: string; url: string; title: string }[];
+  frame: BrowserFrame | null;
+  takeoverReason: string | null;
+  takeoverRisk: BrowserRisk | null;
+  agentBusy: boolean;
+  isolatedProfile: boolean;
+  filePickerPending: boolean;
+  notices: { kind: "blocked" | "completed" | "cancelled" | "isolated"; name: string }[];
+  error: string | null;
+}
+export type BrowserInputEvent =
+  | { kind: "pointer"; phase: "down" | "up" | "move"; x: number; y: number; button?: "left" | "middle" | "right"; buttons: number }
+  | { kind: "wheel"; x: number; y: number; delta_x: number; delta_y: number }
+  | { kind: "key"; key: string; code: string; pressed: boolean; modifiers: number }
+  | { kind: "text"; text: string };
 export type ToolPermissionAction =
+  | { kind: "browser_action"; risk: BrowserRisk; url: string; element: string; require_each_time: true }
   | { kind: "delegate_codex"; task: string; project_path: string }
   | { kind: "media_task"; plan: OperationPlan }
   | { kind: "create_reminder"; message: string; at: string }

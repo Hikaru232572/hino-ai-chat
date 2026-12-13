@@ -83,7 +83,7 @@ describe("V2 Editorial Workbench UI components", () => {
     expect(html).toContain("生成方案（1/2）");
   });
 
-  it("renders V2 WorkbenchPanel tabs PREVIEW/FILES/LOG and keeps unbuilt BROWSER hidden per v1.2 ledger", () => {
+  it("renders V2 WorkbenchPanel tabs PREVIEW/FILES/LOG/BROWSER", () => {
     const html = renderToStaticMarkup(
       createElement(WorkbenchPanel, {
         conversationId: "c-1",
@@ -99,7 +99,7 @@ describe("V2 Editorial Workbench UI components", () => {
     expect(html).toContain("PREVIEW");
     expect(html).toContain("FILES");
     expect(html).toContain("LOG");
-    expect(html).not.toContain("BROWSER");
+    expect(html).toContain("BROWSER");
     expect(html).toContain("v2-wb-orb-dock");
 
     useWorkbench.getState().toggleOrb();

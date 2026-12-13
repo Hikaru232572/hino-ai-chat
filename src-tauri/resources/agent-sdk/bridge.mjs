@@ -122,7 +122,8 @@ function externalMcp(toolName) {
   if (!toolName.startsWith('mcp__')) return null;
   const policies = config.mcpToolPolicies ?? {};
   const slugs = Object.keys(policies).filter((slug) => toolName.startsWith('mcp__' + slug + '__'));
-  const internal = toolName.startsWith('mcp__hino_memory__');
+  const internal = toolName.startsWith('mcp__hino_memory__') ||
+    toolName.startsWith('mcp__hino_browser__');
   if (slugs.length > 1 || internal && slugs.length) return { policy: 'deny' };
   if (internal) return null;
   if (!slugs.length) return { policy: 'ask' };
@@ -227,6 +228,9 @@ function cachePlan(message) {
 }
 
 async function canUseTool(toolName, input, options) {
+  if (toolName.startsWith('mcp__hino_browser__') && config.allowedTools?.includes(toolName)) {
+    return { behavior: 'allow', updatedInput: input };
+  }
   const mcp = externalMcp(toolName);
   if (mcp) return decideMcp(toolName, input, options?.toolUseID, mcp);
   if (toolName === 'AskUserQuestion') {

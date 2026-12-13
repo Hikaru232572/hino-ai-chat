@@ -30,7 +30,9 @@ export default function ToolPermissionCard() {
 
   const action = pending.permission.action;
   const title =
-    action.kind === "media_task"
+    action.kind === "browser_action"
+      ? t(locale, "browser.approval")
+      : action.kind === "media_task"
       ? "媒体生成请求"
       : action.kind === "native_tool"
         ? `工具调用 · ${action.tool_name}`
@@ -95,7 +97,7 @@ export default function ToolPermissionCard() {
   return (
     <div
       className="v2-approval-card tool-permission-card"
-      aria-label={`${title}授权，需要你的决定`}
+      aria-label={action.kind === "browser_action" ? title : `${title}授权，需要你的决定`}
     >
       <div className="v2-approval-head">
         <span className="v2-approval-dot" aria-hidden="true" />
@@ -104,7 +106,13 @@ export default function ToolPermissionCard() {
       </div>
 
       <div className="v2-approval-body">
-        {action.kind === "delegate_codex" ? (
+        {action.kind === "browser_action" ? (
+          <>
+            <p className="v2-approval-note">{t(locale, `browser.risk.${action.risk}`)}</p>
+            <p className="v2-approval-path">{action.url}</p>
+            {action.element && <p className="v2-approval-path">{t(locale, "browser.target")} · {action.element}</p>}
+          </>
+        ) : action.kind === "delegate_codex" ? (
           <>
             <p className="v2-approval-path">任务：{action.task}</p>
             <p className="v2-approval-path">目录：{action.project_path}</p>
@@ -312,7 +320,7 @@ export default function ToolPermissionCard() {
           disabled={s.permissionBusy}
           onClick={() => void s.resolvePermission(false)}
         >
-          {action.kind === "plan" ? "拒绝并继续修改" : "拒绝"}
+          {action.kind === "browser_action" ? t(locale, "browser.deny") : action.kind === "plan" ? "拒绝并继续修改" : "拒绝"}
         </button>
         {action.kind === "ask" ? (
           <button
@@ -335,11 +343,11 @@ export default function ToolPermissionCard() {
                 true,
                 undefined,
                 undefined,
-                rememberForSession,
+                action.kind === "browser_action" ? false : rememberForSession,
               )
             }
           >
-            {action.kind === "plan" ? "批准计划" : "允许本次"}
+            {action.kind === "browser_action" ? t(locale, "browser.allowOnce") : action.kind === "plan" ? "批准计划" : "允许本次"}
           </button>
         )}
       </div>

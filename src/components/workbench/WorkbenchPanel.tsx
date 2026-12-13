@@ -26,6 +26,7 @@ import LivingOrb from "../common/LivingOrb";
 import ActivityTab from "./ActivityTab";
 import ArtifactViewer from "./ArtifactViewer";
 import FilesTab from "./FilesTab";
+import BrowserTab, { dormantBrowser } from "./BrowserTab";
 
 function formatBytes(bytes: number): string {
   if (!bytes || !Number.isFinite(bytes)) return "";
@@ -113,11 +114,49 @@ export default function WorkbenchPanel({
   const openArtifact = useWorkbench((s) => s.openArtifact);
   const clearTarget = useWorkbench((s) => s.clearTarget);
   const [dragging, setDragging] = useState(false);
+  const [browser, setBrowser] = useState(dormantBrowser);
   const [contentMounted, setContentMounted] = useState(open);
   const wantOrb = open && orbVisible;
   const [orbPhase, setOrbPhase] = useState<"hidden" | "entering" | "leaving">(
     wantOrb ? "entering" : "hidden",
   );
+
+  useEffect(() => {
+    if (!desktop) return;
+    let mounted = true;
+    let received = false;
+    let previous = dormantBrowser.control;
+    const update = (view: typeof dormantBrowser) => {
+      if (!mounted) return;
+      if (view.control === "takeover" && previous !== "takeover") {
+        clearTarget();
+        setTab("browser");
+      }
+      previous = view.control;
+      setBrowser(view);
+    };
+    const stateListener = bridge.onBrowserState((view) => {
+      received = true;
+      update(view);
+    });
+    const artifactsListener = bridge.onBrowserArtifact(() => {
+      if (mounted) useWorkbench.getState().bumpArtifacts();
+    });
+    const report = (error: unknown) => {
+      if (mounted) setBrowser((state) => ({ ...state, error: String(error) }));
+    };
+    void stateListener.then(async () => {
+      const view = await bridge.getBrowserState();
+      if (!received) update(view);
+    }).catch(report);
+    void artifactsListener.catch(report);
+    return () => {
+      mounted = false;
+      for (const listener of [stateListener, artifactsListener]) {
+        void listener.then((dispose) => dispose(), () => undefined);
+      }
+    };
+  }, [clearTarget, setTab]);
 
   useEffect(() => {
     if (open) {
@@ -168,6 +207,13 @@ export default function WorkbenchPanel({
 
   return (
     <>
+      {browser.control === "takeover" && (!open || tab !== "browser") && (
+        <button type="button" className="v2-browser-open-takeover"
+          onClick={() => selectTab("browser")}>
+          <span className="v2-browser-dot is-takeover" aria-hidden="true" />
+          {t(locale, "browser.required")}
+        </button>
+      )}
       <div
         className={`v2-resizer ${dragging ? "is-dragging" : ""} ${!open ? "is-hidden" : ""}`}
         role="separator"
@@ -216,6 +262,15 @@ export default function WorkbenchPanel({
               onClick={() => selectTab("activity")}
             >
               <span>LOG</span>
+            </button>
+            <button type="button" role="tab" aria-selected={tab === "browser"}
+              aria-label={t(locale, "browser.tab")}
+              className={`v2-wb-tab ${tab === "browser" ? "is-active" : ""}`}
+              onClick={() => selectTab("browser")}>
+              <span>BROWSER</span>
+              {browser.control !== "dormant" &&
+                <span className={`v2-browser-dot ${browser.control === "takeover" ? "is-takeover" : ""}`}
+                  title={t(locale, browser.control === "takeover" ? "browser.required" : "browser.agent")} />}
             </button>
           </div>
 
@@ -337,6 +392,8 @@ export default function WorkbenchPanel({
                           ))}
                         </ul>
                       )
+                    ) : tab === "browser" ? (
+                      <BrowserTab view={browser} locale={locale} onView={setBrowser} />
                     ) : tab === "files" ? (
                       <FilesTab
                         conversationId={conversationId}

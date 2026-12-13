@@ -32,6 +32,9 @@ import type {
   McpServer,
   McpServerInput,
   McpTestReport,
+  BrowserInputEvent,
+  BrowserViewState,
+  BrowserFrame,
   McpPolicy,
   SkillEntry,
   SkillPreview,
@@ -361,4 +364,20 @@ export const bridge = {
       ...attachments,
     });
   },
+  getBrowserState: () => invoke<BrowserViewState>("get_browser_state"),
+  startBrowser: (url?: string) => invoke<BrowserViewState>("start_browser", { url }),
+  stopBrowser: () => invoke<BrowserViewState>("stop_browser"),
+  setBrowserTakeover: (active: boolean) => invoke<BrowserViewState>("set_browser_takeover", { active }),
+  browserUserNavigate: (url: string) => invoke<BrowserViewState>("browser_user_navigate", { url }),
+  browserUserNavAction: (action: "back" | "forward" | "reload") =>
+    invoke<BrowserViewState>("browser_user_nav_action", { action }),
+  browserUserTabAction: (action: "new" | "switch" | "close", tabId?: string) =>
+    invoke<BrowserViewState>("browser_user_tab_action", { action, tabId }),
+  browserUserInput: (event: BrowserInputEvent) => invoke<void>("browser_user_input", { event }),
+  browserUserChooseFile: () => invoke<BrowserViewState>("browser_user_choose_file"),
+  onBrowserState: (callback: (state: BrowserViewState) => void) =>
+    listen<BrowserViewState>("browser:state", ({ payload }) => callback(payload)),
+  onBrowserFrame: (callback: (frame: BrowserFrame | null) => void) =>
+    listen<BrowserFrame | null>("browser:frame", ({ payload }) => callback(payload)),
+  onBrowserArtifact: (callback: () => void) => listen<Artifact>("browser:artifact", callback),
 };

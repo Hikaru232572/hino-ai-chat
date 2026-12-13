@@ -21,7 +21,7 @@ pub const MODEL: &str = "claude-code";
 // Pre-approve only Hino's own read-only tools. Native tools follow the user's
 // Claude Code settings, permission mode and approval bridge unchanged.
 pub(crate) fn allowed_tools() -> Vec<&'static str> {
-    vec![
+    let mut tools = vec![
         "mcp__hino_memory__find_weather_locations",
         "mcp__hino_memory__get_weather",
         "mcp__hino_memory__get_codex_task",
@@ -29,7 +29,9 @@ pub(crate) fn allowed_tools() -> Vec<&'static str> {
         "mcp__hino_memory__list_reminders",
         "mcp__hino_memory__list_chat_attachments",
         "mcp__hino_memory__read_chat_attachment",
-    ]
+    ];
+    tools.extend_from_slice(crate::browser::mcp::ALLOWED);
+    tools
 }
 
 pub(crate) fn persona(bot: &Bot) -> String {

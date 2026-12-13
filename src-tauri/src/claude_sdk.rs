@@ -672,6 +672,22 @@ async fn dispatch_bridge(
     } else {
         return Err("MCP registry contains the reserved hino_memory name.".into());
     }
+    let mut browser_bridge = match crate::browser::mcp::Bridge::start().await {
+        Ok(browser) => {
+            if !external_configs["hino_browser"].is_null() {
+                return Err("MCP registry contains the reserved hino_browser name.".into());
+            }
+            external_configs["hino_browser"] = browser.config.clone();
+            secrets.push(browser.token.clone());
+            secrets.push(format!("Bearer {}", browser.token));
+            Some(browser)
+        }
+        Err(error) => {
+            on_event(DispatchEvent::Activity(&format!("Browser MCP: {error}")))?;
+            None
+        }
+    };
+    let mut browser_artifacts = state.browser.artifacts.subscribe();
     let stdio_env: std::collections::BTreeMap<_, _> = crate::mcp_registry::SYSTEM_ENV.iter()
         .filter_map(|key| std::env::var(key).ok().map(|value| (*key, value))).collect();
     let permission_mode = mode.sdk_mode();
@@ -822,6 +838,34 @@ async fn dispatch_bridge(
                     );
                     continue;
                 }
+                request = async {
+                    match &mut browser_bridge {
+                        Some(browser) => browser.requests.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Some(request) = request {
+                        progress.tick(std::time::Instant::now(), crate::stream_progress::StreamTick::Pause("tool"));
+                        let result = crate::browser::mcp::run_call(
+                            state, prepared, &request.action, mode, run_id.as_deref(), &secrets, cancel, on_event,
+                        ).await;
+                        RequestDispatcher::send_agent_tool_reply(state, prepared, cancel, request.reply, result)?;
+                        progress.tick(std::time::Instant::now(), crate::stream_progress::StreamTick::Resume);
+                    } else {
+                        browser_bridge = None;
+                        on_event(DispatchEvent::Activity("Browser MCP disconnected."))?;
+                    }
+                    continue;
+                }
+                artifact = browser_artifacts.recv() => {
+                    match artifact {
+                        Ok(artifact) if artifact.run_id == run_id && artifact.conversation_id == prepared.conversation =>
+                            on_event(DispatchEvent::ArtifactCreated(&artifact))?,
+                        Ok(_) => {}
+                        Err(error) => on_event(DispatchEvent::Activity(&format!("Browser artifact event: {error}")))?,
+                    }
+                    continue;
+                }
                 value = rx.recv() => match value {
                     Some(value) => value,
                     None if output.result.is_none() => break Err("内嵌 Agent 未返回最终结果，未保留旧 session。".into()),
@@ -941,6 +985,11 @@ async fn dispatch_bridge(
                             return Err("Agent 使用的会话标识与已登记边界不符。".into());
                         }
                         registered = Some(session);
+                        if browser_bridge.is_some() && !message["mcp_servers"].as_array().is_some_and(|servers| {
+                            servers.iter().any(|server| server["name"] == "hino_browser" && server["status"] == "connected")
+                        }) {
+                            on_event(DispatchEvent::Activity("Browser MCP did not connect during SDK initialization."))?;
+                        }
                         for server in &external {
                             let slug = &server.entry.slug;
                             let status = message["mcp_servers"].as_array()

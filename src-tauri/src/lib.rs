@@ -9,6 +9,7 @@ mod attachments_commands;
 mod attachment_readers;
 pub mod agent_models;
 pub mod baishou_host;
+pub mod browser;
 pub mod chat;
 pub mod magpie_state;
 pub mod magpie;
@@ -92,7 +93,7 @@ pub fn run() {
                     db
                 });
             app.manage(plugins::PluginHost::new(default.clone()));
-            let chat_state = chat::AppState::new(database);
+            let chat_state = chat::AppState::new(database).with_browser_root(default.clone());
             let chat_state = {
                 #[cfg(debug_assertions)]
                 let config = baishou_host::Config::development(&default);
@@ -115,6 +116,7 @@ pub fn run() {
                 chat_state
             };
             app.manage(chat_state);
+            browser::commands::attach_events(app.handle().clone()).map_err(std::io::Error::other)?;
             {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
@@ -170,24 +172,26 @@ pub fn run() {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<chat::AppState>();
                 state.codex.stopped.cancel();
-                let has_runs = state.has_active_runs();
-                if has_runs || state.codex.active.lock().map(|a| a.is_some()).unwrap_or(true) {
-                    api.prevent_close();
-                    state.cancel_all();
-                    let w = window.clone();
-                    tauri::async_runtime::spawn(async move {
-                        loop {
-                            let state = w.state::<chat::AppState>();
-                            if !state.has_active_runs()
-                                && state.codex.active.lock().map(|a| a.is_none()).unwrap_or(false)
-                            {
-                                let _ = w.destroy();
-                                break;
+                api.prevent_close();
+                state.cancel_all();
+                let w = window.clone();
+                tauri::async_runtime::spawn(async move {
+                    let state = w.state::<chat::AppState>();
+                    if let Err(error) = state.browser.shutdown().await {
+                        eprintln!("Browser shutdown: {error}");
+                    }
+                    loop {
+                        if !state.has_active_runs()
+                            && state.codex.active.lock().map(|a| a.is_none()).unwrap_or(false)
+                        {
+                            if let Err(error) = w.destroy() {
+                                eprintln!("Window teardown: {error}");
                             }
-                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                            break;
                         }
-                    });
-                }
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                });
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -214,6 +218,15 @@ pub fn run() {
             reminders::list_reminders,
             reminders::cancel_reminder,
             tool_permission::resolve_tool_permission,
+            browser::commands::get_browser_state,
+            browser::commands::start_browser,
+            browser::commands::stop_browser,
+            browser::commands::set_browser_takeover,
+            browser::commands::browser_user_navigate,
+            browser::commands::browser_user_nav_action,
+            browser::commands::browser_user_tab_action,
+            browser::commands::browser_user_input,
+            browser::commands::browser_user_choose_file,
             commands::bootstrap,
             commands::budget_defaults,
             commands::save_budget_defaults,
