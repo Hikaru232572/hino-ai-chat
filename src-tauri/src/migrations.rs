@@ -4,7 +4,7 @@ use rusqlite::{types::ValueRef, Connection, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-pub(crate) const CURRENT_SCHEMA: i64 = 36;
+pub(crate) const CURRENT_SCHEMA: i64 = 37;
 fn db_error(error: rusqlite::Error) -> String {
     #[cfg(debug_assertions)]
     {
@@ -445,6 +445,10 @@ fn migrate_to(c: &Connection, version: i64, path: Option<&Path>, target: i64) ->
         tx.execute_batch(include_str!("../migrations/036_hino_core_delegation_and_memory_candidates.sql"))
             .map_err(db_error)?;
     }
+    if version < 37 && target >= 37 {
+        tx.execute_batch(include_str!("../migrations/037_bot_automations.sql"))
+            .map_err(db_error)?;
+    }
     integrity(&tx)?;
     if version == 1 {
         let invalid: i64 = tx
@@ -474,7 +478,7 @@ mod tests {
         connection.execute("INSERT INTO settings(key,value) VALUES('stage-c-fixture','preserved')", []).unwrap();
         assert!(connection.prepare("SELECT id FROM mcp_servers").is_err());
         upgrade(&connection, None).unwrap();
-        assert_eq!(connection.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), 36);
+        assert_eq!(connection.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), 37);
         assert_eq!(connection.query_row("SELECT value FROM settings WHERE key='stage-c-fixture'", [], |row| row.get::<_, String>(0)).unwrap(), "preserved");
         assert_eq!(connection.query_row("SELECT count(*) FROM mcp_servers", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
     }
@@ -488,7 +492,7 @@ mod tests {
             INSERT INTO messages(id,conversation_id,turn_id,role,content,status,model_label,created_at)
             VALUES('legacy-message','legacy','legacy-turn','user','Untouched text','complete','Fixture','1');").unwrap();
         upgrade(&db, None).unwrap();
-        assert_eq!(db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), 36);
+        assert_eq!(db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), 37);
         assert_eq!(db.query_row("SELECT title || ':' || session_kind FROM conversations WHERE id='legacy'",
             [], |row| row.get::<_, String>(0)).unwrap(), "Retained:agent_task");
         assert_eq!(db.query_row("SELECT content FROM messages WHERE id='legacy-message'",
@@ -497,6 +501,22 @@ mod tests {
             assert_eq!(db.query_row(&format!("SELECT count(*) FROM {table}"), [],
                 |row| row.get::<_, i64>(0)).unwrap(), 0);
         }
+    }
+
+    #[test]
+    fn upgrade_036_preserves_delegations() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("../migrations/001_initial.sql")).unwrap();
+        migrate_to(&db, 1, None, 36).unwrap();
+        db.execute_batch("INSERT INTO conversations(id,title,updated_at,bot_id) VALUES('parent','Parent','1','hino');
+            INSERT INTO delegated_tasks(id,parent_conversation_id,title,prompt,created_at,updated_at)
+            VALUES('d','parent','Retained','Prompt','1','1');
+            INSERT INTO memory_candidates(id,source_task_id,content,created_at) VALUES('m','d','Fact','1');").unwrap();
+        upgrade(&db, None).unwrap();
+        assert_eq!(db.pragma_query_value(None,"user_version",|row| row.get::<_, i64>(0)).unwrap(), 37);
+        assert_eq!(db.query_row("SELECT d.title || ':' || m.content FROM delegated_tasks d
+            JOIN memory_candidates m ON m.source_task_id=d.id",[],|row| row.get::<_, String>(0)).unwrap(), "Retained:Fact");
+        assert_eq!(db.query_row("SELECT count(*) FROM bot_automations",[],|row| row.get::<_, i64>(0)).unwrap(), 0);
     }
 
     #[test]

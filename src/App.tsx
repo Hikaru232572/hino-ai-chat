@@ -605,6 +605,13 @@ export default function App() {
       <Settings
         open={settings}
         initialView={settingsView}
+        onOpenAutomationConversation={async (id) => {
+          if (!useChat.getState().conversations.some((entry) => entry.id === id)) await s.refresh();
+          const entry = useChat.getState().conversations.find((entry) => entry.id === id);
+          if (!entry) throw new Error(t(locale, "auto.openMissing"));
+          await openConversation(entry);
+          setSettings(false);
+        }}
         onClose={() => setSettings(false)}
       />
       <BotEditor

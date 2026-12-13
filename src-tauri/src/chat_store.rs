@@ -640,7 +640,8 @@ impl Db {
         tx.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![format!("last_conversation:{}",p.scope.id()),p.conversation]).map_err(|_|"本地数据库操作失败。")?;
         let model = (p.model != crate::claude::MODEL).then_some(p.model.as_str());
         if tx.execute("UPDATE conversations SET title=CASE WHEN NOT EXISTS(SELECT 1 FROM messages WHERE conversation_id=?1)
-            AND NOT EXISTS(SELECT 1 FROM delegated_tasks WHERE child_conversation_id=?1) THEN ?2 ELSE title END,model_entry_id=?3,updated_at=?4 WHERE id=?1",params![p.conversation,title,model,now()]).map_err(|_|"本地数据库操作失败。")?==0 {return Err("这段对话已删除。".into());}
+            AND NOT EXISTS(SELECT 1 FROM delegated_tasks WHERE child_conversation_id=?1)
+            AND NOT EXISTS(SELECT 1 FROM automation_runs WHERE conversation_id=?1) THEN ?2 ELSE title END,model_entry_id=?3,updated_at=?4 WHERE id=?1",params![p.conversation,title,model,now()]).map_err(|_|"本地数据库操作失败。")?==0 {return Err("这段对话已删除。".into());}
         let (assistant, turn, user) = if let Some(retry) = &retry {
             if retry.text != p.current || retry.attachment_ids != submission.ids {
                 return Err("原消息已变化，无法重试。".into());

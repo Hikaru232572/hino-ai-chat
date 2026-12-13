@@ -32,6 +32,8 @@ pub struct AppState {
     pub(crate) operation_plans: Mutex<std::collections::HashMap<String, crate::model_operations::PlanRecord>>,
     pub(crate) media_jobs: crate::media_jobs::MediaJobs,
     pub(crate) media_shutdown: CancellationToken,
+    pub(crate) automations: crate::automations::Runtime,
+    pub(crate) side_chats: Mutex<HashMap<String, CancellationToken>>,
     pub(crate) realtime: crate::realtime_operations::LiveRealtime,
     pub(crate) native_continuations: crate::interactive_operations::NativeContinuations,
     pub(crate) magpie: crate::magpie_state::MagpieState,
@@ -87,6 +89,8 @@ impl AppState {
             operation_plans: Mutex::new(std::collections::HashMap::new()),
             media_jobs: crate::media_jobs::MediaJobs::default(),
             media_shutdown: CancellationToken::new(),
+            side_chats: Default::default(),
+            automations: Default::default(),
             realtime: Default::default(),
             native_continuations: Default::default(),
             magpie: crate::magpie_state::MagpieState::default(),
@@ -580,6 +584,7 @@ pub(crate) async fn send_with_attachments(
         permission_mode,
         submission,
         legacy_attachment_agent,
+        CancellationToken::new(),
         &mut ChatEventTarget::Desktop(channel),
         |url, cancel| async move { crate::proxy::client_for_url(&url, &cancel).await },
     )
@@ -639,7 +644,19 @@ where
 {
     send_events_with_permissions(
         state, conversation, model, text, compatibility_binding,
-        Default::default(), Default::default(), false, &mut ChatEventTarget::Callback(emit), resolve,
+        Default::default(), Default::default(), false, CancellationToken::new(), &mut ChatEventTarget::Callback(emit), resolve,
+    ).await
+}
+
+pub(crate) async fn send_automation_events(
+    state: &AppState, conversation: &str, text: &str, cancel: CancellationToken,
+    emit: &mut (dyn FnMut(ChatEvent) -> Result<(), String> + Send),
+) -> Result<(), String> {
+    send_events_with_permissions(
+        state, conversation, crate::claude::MODEL, text, None,
+        crate::tool_permission::AgentPermissionMode::RequestApproval,
+        AttachmentSubmission::default(), false, cancel, &mut ChatEventTarget::Callback(emit),
+        |url, cancel| async move { crate::proxy::client_for_url(&url, &cancel).await },
     ).await
 }
 
@@ -652,6 +669,7 @@ async fn send_events_with_permissions<F, Fut>(
     permission_mode: crate::tool_permission::AgentPermissionMode,
     mut submission: AttachmentSubmission,
     legacy_attachment_agent: bool,
+    cancel: CancellationToken,
     target: &mut ChatEventTarget<'_>,
     resolve: F,
 ) -> Result<(), String>
@@ -675,7 +693,6 @@ where
         text
     };
     let tracks_commit = submission.tracks_commit();
-    let cancel = CancellationToken::new();
     state.begin_submission(&request, conversation, cancel.clone())?;
     let _guard = ActiveGuard {
         state,

@@ -36,6 +36,7 @@ impl Db {
         if path.is_some() {
             db.interrupt_workspace_undo_records()?;
             db.recover_delegated_tasks()?;
+            db.recover_automations()?;
             db.recover_attachment_files();
         }
         Ok(db)
@@ -478,7 +479,7 @@ impl Db {
             .map_err(err)?;
         Ok(rows)
     }
-    fn validate_agent_target(&self, id: &str) -> Result<(), String> {
+    pub(crate) fn validate_agent_target(&self, id: &str) -> Result<(), String> {
         let (provider, url, model): (String, String, String) = self.conn.query_row(
             "SELECT provider,base_url,model_id FROM agent_models WHERE id=?", [id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),

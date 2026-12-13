@@ -12,6 +12,7 @@ import type {
   Conversation,
   DelegatedTaskEntry,
   DelegatedChatEvent,
+  BackgroundChatEvent,
   MemoryCandidateEntry,
   Message,
   Provider,
@@ -121,6 +122,7 @@ export interface ChatState {
   delegatedTasks: Record<string, DelegatedTaskEntry[]>;
   memoryCandidates: MemoryCandidateEntry[];
   loadDelegation: (parentId: string) => Promise<void>;
+  receiveBackgroundChat: (payload: BackgroundChatEvent) => void;
   receiveDelegatedChat: (payload: DelegatedChatEvent) => void;
   reviewMemoryCandidate: (id: string, approve: boolean) => Promise<void>;
   loadCodexTasks: () => Promise<void>;

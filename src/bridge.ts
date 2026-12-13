@@ -24,6 +24,13 @@ import type {
   FilePreview,
   WorkspaceListing,
   WorkspaceUndoRecord,
+  WorkspaceFileDiff,
+  AutomationRun,
+  BackgroundChatEvent,
+  BotAutomation,
+  BotAutomationInput,
+  SideChatRequest,
+  SideChatEvent,
   WorkspaceRevertOutcome,
   MagpieStatus,
   ImportPreview,
@@ -223,6 +230,28 @@ export const bridge = {
     invoke<void>("open_artifact", { artifactId }),
   revealArtifactInFolder: (artifactId: string) =>
     invoke<void>("reveal_artifact_in_folder", { artifactId }),
+  sideChatAsk: (request: SideChatRequest, onEvent: (event: SideChatEvent) => void) => {
+    const channel = new Channel<SideChatEvent>();
+    channel.onmessage = onEvent;
+    return invoke<void>("side_chat_ask", { request, onEvent: channel });
+  },
+  stopSideChat: (requestId: string) => invoke<void>("stop_side_chat", { requestId }),
+  listAutomations: (botId?: string) => invoke<BotAutomation[]>("list_automations", { botId }),
+  saveAutomation: (input: BotAutomationInput) => invoke<BotAutomation>("save_automation", { input }),
+  toggleAutomation: (id: string, enabled: boolean) => invoke<BotAutomation>("toggle_automation", { id, enabled }),
+  deleteAutomation: (id: string) => invoke<void>("delete_automation", { id }),
+  runAutomationNow: (id: string) => invoke<BotAutomation>("run_automation_now", { id }),
+  listAutomationRuns: (automationId: string) => invoke<AutomationRun[]>("list_automation_runs", { automationId }),
+  listenAutomations: (callback: (id: string) => void) =>
+    listen<string>("automations_updated", ({ payload }) => callback(payload)),
+  listenAutomationChat: (callback: (event: BackgroundChatEvent) => void) =>
+    listen<BackgroundChatEvent>("automation_chat_event", ({ payload }) => callback(payload)),
+  listenAutomationError: (callback: (error: string) => void) =>
+    listen<string>("automation_error", ({ payload }) => callback(payload)),
+  readWorkspaceUndoDiff: (conversationId: string, runId: string, relPath: string) =>
+    invoke<WorkspaceFileDiff>("read_workspace_undo_diff", { conversationId, runId, relPath }),
+  revertWorkspaceFile: (conversationId: string, runId: string, relPath: string) =>
+    invoke<WorkspaceRevertOutcome>("revert_workspace_file", { conversationId, runId, relPath }),
   listWorkspaceUndoRecords: (conversationId: string) =>
     invoke<WorkspaceUndoRecord[]>("list_workspace_undo_records", { conversationId }),
   revertWorkspaceRun: (conversationId: string, runId: string) =>

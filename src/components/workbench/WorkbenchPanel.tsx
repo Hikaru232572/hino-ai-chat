@@ -332,7 +332,7 @@ export default function WorkbenchPanel({
                         >
                           <ArrowLeft size={14} /> 返回列表
                         </button>
-                        <ArtifactViewer target={target} />
+                        <ArtifactViewer target={target} conversationId={conversationId} />
                       </div>
                     ) : tab === "artifacts" ? (
                       artifacts.length === 0 ? (

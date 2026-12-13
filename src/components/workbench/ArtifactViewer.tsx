@@ -8,14 +8,30 @@ import {
   FolderOpen,
   ChevronLeft,
   ChevronRight,
+  MessageCircleQuestion,
 } from "lucide-react";
 import { bridge, desktop } from "../../bridge";
 import type { WorkbenchTarget } from "../../state/workbench";
 import type { FilePreview } from "../../types";
+import { t } from "../../i18n/messages";
+import { useLocale } from "../../state/locale";
+import SideChatPanel from "./SideChatPanel";
 
 const MarkdownMessage = lazy(() => import("../MarkdownMessage"));
 
-export default function ArtifactViewer({ target }: { target: WorkbenchTarget }) {
+export default function ArtifactViewer({ target, conversationId = null }: {
+  target: WorkbenchTarget;
+  conversationId?: string | null;
+}) {
+  const key = target.kind === "artifact" ? target.artifact.id
+    : target.kind === "workspaceFile" ? [target.conversationId, target.relPath].join("/")
+    : target.kind === "attachment" ? target.attachment.id : target.block.id;
+  return <PreviewViewer key={[conversationId, target.kind, key].join(":")} target={target} conversationId={conversationId} />;
+}
+
+function PreviewViewer({ target, conversationId }: { target: WorkbenchTarget; conversationId: string | null }) {
+  const locale = useLocale((state) => state.locale);
+  const [sideOpen, setSideOpen] = useState(false);
   const [preview, setPreview] = useState<FilePreview | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -76,18 +92,31 @@ export default function ArtifactViewer({ target }: { target: WorkbenchTarget }) 
     };
   }, [targetKey, page, sheet]);
 
+  const sideButton = (
+    <button type="button" className="icon-button" title={t(locale, "side.open")}
+      aria-label={t(locale, "side.open")} aria-expanded={sideOpen}
+      onClick={() => setSideOpen((open) => !open)}>
+      <MessageCircleQuestion size={14} aria-hidden />
+    </button>
+  );
   if (target.kind === "block") {
+    const title = String(target.block.payload.toolName ?? target.block.kind);
+    const text = JSON.stringify(target.block.payload, null, 2);
     return (
       <div className="wb-viewer">
         <div className="wb-viewer-header">
           <strong>
-            {String(target.block.payload.toolName ?? target.block.kind)}
+            {title}
           </strong>
-          <span className="wb-badge">{target.block.status}</span>
+          <div className="wb-viewer-toolbar">
+            <span className="wb-badge">{target.block.status}</span>
+            {sideButton}
+          </div>
         </div>
-        <pre className="wb-code-pre">
-          {JSON.stringify(target.block.payload, null, 2)}
-        </pre>
+        <pre className="wb-code-pre">{text}</pre>
+        {sideOpen && <SideChatPanel locale={locale} source={{
+          conversationId, sourceKind: "log_block", sourceTitle: title, sourceExcerpt: text,
+        }} onClose={() => setSideOpen(false)} />}
       </div>
     );
   }
@@ -133,6 +162,7 @@ export default function ArtifactViewer({ target }: { target: WorkbenchTarget }) 
           {title}
         </strong>
         <div className="wb-viewer-toolbar">
+          {sideButton}
           {preview?.kind === "html" && (
             <button
               type="button"
@@ -314,6 +344,11 @@ export default function ArtifactViewer({ target }: { target: WorkbenchTarget }) 
           )}
         </div>
       )}
+      {sideOpen && <SideChatPanel locale={locale} source={{
+        conversationId, sourceKind: target.kind === "workspaceFile" ? "workspace_file" : target.kind,
+        sourceTitle: title, sourceExcerpt: loading ? "" : textToCopy ?? (preview?.kind === "sheet"
+          ? preview.rows.map((row) => row.join("\t")).join("\n") : ""),
+      }} onClose={() => setSideOpen(false)} />}
     </div>
   );
 }

@@ -9,6 +9,7 @@ import {
   Plus,
   Puzzle,
   Cable,
+  CalendarClock,
   BookOpen,
   Server,
   Sparkles,
@@ -40,6 +41,7 @@ import ModelBudget, { BudgetDefaultsPanel } from "./ModelBudget";
 import PluginManager from "./PluginManager";
 import McpSettings from "./McpSettings";
 import SkillsSettings from "./SkillsSettings";
+import AutomationSettings from "./AutomationSettings";
 
 type SettingsView =
   | "appearance"
@@ -47,6 +49,7 @@ type SettingsView =
   | "agent"
   | "mcp"
   | "skills"
+  | "automations"
   | "import"
   | "plugins"
   | "memory";
@@ -86,10 +89,12 @@ export default function Settings({
   open,
   onClose,
   initialView = "appearance",
+  onOpenAutomationConversation,
 }: {
   open: boolean;
   onClose: () => void;
   initialView?: SettingsView;
+  onOpenAutomationConversation: (id: string) => Promise<void>;
 }) {
   const { providers, theme, setTheme, refresh } = useChat();
   const locale = useLocale((s) => s.locale);
@@ -234,6 +239,7 @@ export default function Settings({
                 {([
                   ["mcp", Cable, "settings.navMcp"],
                   ["skills", BookOpen, "settings.navSkills"],
+                  ["automations", CalendarClock, "auto.title"],
                 ] as const).map(([item, Icon, label]) => (
                   <button key={item} type="button"
                     className={`v2-rail-item ${view === item ? "is-active" : ""}`}
@@ -305,6 +311,7 @@ export default function Settings({
             <div className="v2-settings-stage">
               {view === "mcp" && <McpSettings />}
               {view === "skills" && <SkillsSettings />}
+              {view === "automations" && <AutomationSettings onOpen={onOpenAutomationConversation} />}
               {view === "appearance" && (
                 <section className="v2-settings-pane">
                   <div className="v2-pane-header">

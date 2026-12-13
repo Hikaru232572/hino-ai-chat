@@ -30,6 +30,28 @@ pub async fn revert_workspace_run(
 }
 
 #[tauri::command]
+pub async fn read_workspace_undo_diff(
+    app: AppHandle, conversation_id: String, run_id: String, rel_path: String,
+) -> Result<crate::workspace_undo::WorkspaceFileDiff, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let db = state.db.lock().map_err(|_| "本地数据库状态不可用。")?;
+        db.as_ref().map_err(Clone::clone)?.read_workspace_undo_diff(&conversation_id, &run_id, &rel_path)
+    }).await.map_err(|e| format!("读取工作区 Diff 失败：{e}"))?
+}
+
+#[tauri::command]
+pub async fn revert_workspace_file(
+    app: AppHandle, conversation_id: String, run_id: String, rel_path: String,
+) -> Result<crate::workspace_undo::RevertOutcome, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AppState>().with_model_selection(Some(&conversation_id), |db| {
+            db.revert_workspace_file(&conversation_id, &run_id, &rel_path)
+        })
+    }).await.map_err(|e| format!("工作区恢复任务失败：{e}"))?
+}
+
+#[tauri::command]
 pub fn budget_defaults(state: State<AppState>) -> Result<BudgetDefaults, String> {
     state.with_db(|db| db.budget_defaults())
 }

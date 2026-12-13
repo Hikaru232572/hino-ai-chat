@@ -875,6 +875,10 @@ export const useChat = create<ChatState>((set, get) => {
       }
     },
     receiveDelegatedChat: ({ task, event }) => {
+      get().receiveBackgroundChat({ task: { ...task, botId: "hino" }, event });
+      if (event.kind === "preparing") void get().loadDelegation(task.parentConversationId);
+    },
+    receiveBackgroundChat: ({ task, event }) => {
       const id = event.conversationId;
       if (event.kind === "preparing") {
         set((s) => {
@@ -882,10 +886,10 @@ export const useChat = create<ChatState>((set, get) => {
           const run = {
             operationId: event.requestId,
             requestId: event.requestId,
-            botId: "hino",
+            botId: task.botId,
             conversationId: id,
             cancelPending: false,
-            sourceKey: draftKey("hino", id),
+            sourceKey: draftKey(task.botId, id),
             submittedVersion: -1,
             delegated: true,
           };
@@ -893,12 +897,11 @@ export const useChat = create<ChatState>((set, get) => {
             activeRuns: { ...s.activeRuns, [id]: run },
             ...(s.current === id ? { active: run } : {}),
             conversations: s.conversations.some((row) => row.id === id) ? s.conversations : [{
-              id, title: task.title, botId: "hino", sessionKind: "agent_task",
+              id, title: task.title, botId: task.botId, sessionKind: "agent_task",
               agentModelId: task.agentModelId, modelEntryId: null, updatedAt: task.updatedAt,
             }, ...s.conversations],
           };
         });
-        void get().loadDelegation(task.parentConversationId);
       }
       get().receive(event);
       if (["finished", "failed", "blocked", "stopped", "privacy_cancelled"].includes(event.kind)) {

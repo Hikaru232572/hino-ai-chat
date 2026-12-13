@@ -71,12 +71,12 @@ fn schema27_with_attachment(root: &std::path::Path) -> std::path::PathBuf {
 fn schema27_copy_upgrades_to_current_with_verified_backup_and_restore() {
     let dir = tempfile::tempdir().unwrap();
     let path = schema27_with_attachment(dir.path());
-    // Open with the current build: upgrades 27 -> 36.
+    // Open with the current build: upgrades 27 -> 37.
     drop(Db::open(&path).unwrap());
     let c = Connection::open(&path).unwrap();
     assert_eq!(
         c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(),
-        36
+        37
     );
     // The attachment survived.
     let count: i64 = c
@@ -151,7 +151,7 @@ fn reopening_at_current_schema_is_cheap_and_data_stays() {
         .count();
     assert_eq!(backups, 1, "no duplicate backup on reopen at the same schema");
     let c = Connection::open(&path).unwrap();
-    assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 36);
+    assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 37);
 }
 
 #[test]

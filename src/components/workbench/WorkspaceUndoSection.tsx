@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { bridge } from "../../bridge";
 import { t } from "../../i18n/messages";
 import { useLocale, type AppLocale } from "../../state/locale";
-import type { WorkspaceRevertOutcome, WorkspaceUndoRecord } from "../../types";
+import type { WorkspaceFileDiff, WorkspaceRevertOutcome, WorkspaceUndoRecord } from "../../types";
 
 const changes = {
   created: ["+", "wb.undoCreated"],
@@ -15,17 +15,22 @@ export function WorkspaceUndoList({
   records,
   isRunning,
   revert,
+  readDiff,
+  revertFile,
 }: {
   locale: AppLocale;
   records: WorkspaceUndoRecord[];
   isRunning: boolean;
   revert: (runId: string) => Promise<WorkspaceRevertOutcome>;
+  readDiff?: (runId: string, path: string) => Promise<WorkspaceFileDiff>;
+  revertFile?: (runId: string, path: string) => Promise<WorkspaceRevertOutcome>;
 }) {
   const [confirm, setConfirm] = useState<string | null>(null);
   const [pending, setPending] = useState<string | null>(null);
   const [error, setError] = useState<{ runId: string; message: string } | null>(
     null,
   );
+  const [limit, setLimit] = useState(30);
   if (!records.length) return null;
 
   const undo = async (runId: string) => {
@@ -49,7 +54,7 @@ export function WorkspaceUndoList({
       <div className="wb-section-head">
         <h4>{t(locale, "wb.undoTitle")}</h4>
       </div>
-      {records.map((record) => {
+      {records.slice(0, limit).map((record) => {
         const { files, conflicts, omittedCount } = record.summary;
         const status =
           record.status === "reverted"
@@ -70,6 +75,9 @@ export function WorkspaceUndoList({
                   )}
                 </span>
                 <span className="wb-muted">{files.length}</span>
+                {record.createdAt && <time dateTime={record.createdAt}>
+                  {new Date(record.createdAt).toLocaleString(locale, { dateStyle: "short", timeStyle: "short" })}
+                </time>}
                 {status && (
                   <span className="wb-undo-status">{t(locale, status)}</span>
                 )}
@@ -89,10 +97,23 @@ export function WorkspaceUndoList({
                         >
                           {sign}
                         </span>
-                        <span>
+                        <div>
                           {file.relPath}
                           {file.note && <small>{file.note}</small>}
-                        </span>
+                          {file.reverted && <small>{t(locale, "diff.reverted")}</small>}
+                          {readDiff && <FileDiffControl locale={locale}
+                            read={() => readDiff(record.runId, file.relPath)}
+                            disabled={isRunning || !!pending}
+                            revert={revertFile && file.revertable && !file.reverted &&
+                              (record.status === "ready" || record.status === "conflict") ? async () => {
+                                setPending(record.runId);
+                                try {
+                                  return await revertFile(record.runId, file.relPath);
+                                } finally {
+                                  setPending(null);
+                                }
+                              } : undefined} />}
+                        </div>
                       </li>
                     );
                   })}
@@ -153,6 +174,8 @@ export function WorkspaceUndoList({
           </div>
         );
       })}
+      {records.length > limit && <button type="button" className="text-button"
+        onClick={() => setLimit((current) => current + 30)}>{t(locale, "diff.more")}</button>}
     </section>
   );
 }
@@ -176,7 +199,7 @@ export function WorkspaceUndoSection({
     void bridge.listWorkspaceUndoRecords(conversationId).then(
       (items) => {
         if (current) {
-          setRecords(items.slice(0, 5));
+          setRecords(items);
           setLoadError("");
         }
       },
@@ -191,17 +214,14 @@ export function WorkspaceUndoSection({
 
   const revert = async (runId: string) => {
     const outcome = await bridge.revertWorkspaceRun(conversationId, runId);
-    setRecords((current) =>
-      current.map((record) =>
-        record.runId === runId
-          ? {
-              ...record,
-              status: outcome.status,
-              summary: { ...record.summary, conflicts: outcome.conflicts },
-            }
-          : record,
-      ),
-    );
+    setRecords(await bridge.listWorkspaceUndoRecords(conversationId));
+    if (outcome.revertedFiles.length) await refreshFiles();
+    return outcome;
+  };
+
+  const revertFile = async (runId: string, path: string) => {
+    const outcome = await bridge.revertWorkspaceFile(conversationId, runId, path);
+    setRecords(await bridge.listWorkspaceUndoRecords(conversationId));
     if (outcome.revertedFiles.length) await refreshFiles();
     return outcome;
   };
@@ -214,11 +234,108 @@ export function WorkspaceUndoSection({
         </p>
       )}
       <WorkspaceUndoList
+        key={conversationId}
         locale={locale}
         records={records}
+        readDiff={(runId, path) => bridge.readWorkspaceUndoDiff(conversationId, runId, path)}
+        revertFile={revertFile}
         isRunning={isRunning}
         revert={revert}
       />
     </>
   );
+}
+
+export function WorkspaceDiffView({ locale, diff, disabled, canRevert, confirming, onConfirm, onRevert, onCancel }: {
+  locale: AppLocale;
+  diff: WorkspaceFileDiff;
+  disabled: boolean;
+  canRevert: boolean;
+  confirming: boolean;
+  onConfirm: () => void;
+  onRevert: () => void;
+  onCancel: () => void;
+}) {
+  return <div className="wb-diff">
+    {diff.reverted
+      ? <p className="wb-muted">{t(locale, "diff.reverted")}</p>
+      : !diff.currentMatchesAfter && <p className="form-error">{t(locale, "diff.conflict")}</p>}
+    {diff.isBinary
+      ? <p className="wb-muted">{t(locale, "diff.binary")}</p>
+      : <>
+        <p className="wb-muted">{t(locale, "diff.counts", { add: diff.addedLines, remove: diff.removedLines })}</p>
+        {diff.truncated && <p className="wb-muted">{t(locale, "diff.truncated")}</p>}
+        {diff.lines.length === 0 && <p className="wb-muted">{t(locale, "diff.empty")}</p>}
+        {diff.lines.length > 0 && <div className="wb-diff-scroll">
+          {diff.lines.map((line, index) => <div className="wb-diff-line" data-kind={line.kind} key={index}>
+            <span>{line.oldLine}</span><span>{line.newLine}</span>
+            <code>{line.kind === "add" ? "+" : line.kind === "remove" ? "−" : " "} {line.text}</code>
+          </div>)}
+        </div>}
+      </>}
+    {!diff.reverted && diff.currentMatchesAfter && canRevert && (confirming ? (
+      <div className="wb-undo-confirm">
+        <p>{t(locale, "diff.confirm")}</p>
+        <button className="text-button" type="button" onClick={onCancel}>{t(locale, "wb.undoCancel")}</button>
+        <button className="text-button" type="button" disabled={disabled} onClick={onRevert}>
+          {t(locale, "diff.confirmAction")}
+        </button>
+      </div>
+    ) : <button className="text-button" type="button" disabled={disabled} onClick={onConfirm}>
+      {t(locale, "diff.fileUndo")}
+    </button>)}
+  </div>;
+}
+
+function FileDiffControl({ locale, read, revert, disabled }: {
+  locale: AppLocale;
+  read: () => Promise<WorkspaceFileDiff>;
+  revert?: () => Promise<WorkspaceRevertOutcome>;
+  disabled: boolean;
+}) {
+  const [diff, setDiff] = useState<WorkspaceFileDiff | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [confirming, setConfirming] = useState(false);
+  const load = async () => {
+    setLoading(true);
+    setError("");
+    try {
+      setDiff(await read());
+    } catch (error) {
+      setDiff(null);
+      setError(String(error));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const undo = async () => {
+    if (!revert || disabled) return;
+    setConfirming(false);
+    try {
+      const outcome = await revert();
+      if (outcome.status === "conflict") {
+        setError(outcome.conflicts.map(({ reason }) => reason).join("\n"));
+        setDiff((current) => current && { ...current, currentMatchesAfter: false });
+      } else {
+        setDiff((current) => current && { ...current, reverted: true });
+      }
+    } catch (error) {
+      setError(String(error));
+    }
+  };
+
+  return <div className="wb-file-diff">
+    <button className="text-button" type="button" disabled={loading}
+      aria-expanded={!!diff} onClick={() => {
+        if (diff) { setDiff(null); setConfirming(false); }
+        else void load();
+      }}>{t(locale, diff ? "diff.close" : "diff.view")}</button>
+    {loading && <p role="status" className="wb-muted">{t(locale, "diff.loading")}</p>}
+    {error && <p className="form-error" role="alert">{error}</p>}
+    {diff && <WorkspaceDiffView locale={locale} diff={diff} disabled={disabled}
+      canRevert={!!revert} confirming={confirming}
+      onConfirm={() => setConfirming(true)} onCancel={() => setConfirming(false)} onRevert={() => void undo()} />}
+  </div>;
 }

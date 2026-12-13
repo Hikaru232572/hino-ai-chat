@@ -170,7 +170,7 @@ async fn workspace_listing_artifacts_and_path_traversal_guards_work() {
     let ver: i64 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 36);
+    assert_eq!(ver, 37);
 }
 
 #[test]

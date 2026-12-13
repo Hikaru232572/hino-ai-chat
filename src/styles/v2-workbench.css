@@ -4485,3 +4485,119 @@ fieldset.v2-extension-form {
 .v2-legacy-attachments {
   align-self: flex-start;
 }
+
+.wb-side-dock {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+}
+.wb-side-chat {
+  border: 1px solid var(--ink-08);
+  border-radius: 12px;
+  background: var(--bg-washi);
+  padding: 10px;
+  display: grid;
+  gap: 8px;
+}
+.wb-side-chat header,
+.wb-side-chat form,
+.v2-automation-heading,
+.v2-automation-card header,
+.v2-automation-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.wb-side-chat header strong {
+  overflow-wrap: anywhere;
+}
+.wb-side-chat form input {
+  flex: 1 1 140px;
+  min-width: 0;
+  color: var(--ink);
+  border: 1px solid var(--ink-08);
+  background: var(--bg-washi);
+  border-radius: 8px;
+  padding: 8px;
+}
+.wb-side-messages {
+  max-height: 210px;
+  overflow: auto;
+  display: grid;
+  gap: 6px;
+}
+.wb-side-messages p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 0;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: var(--ink-04);
+}
+.wb-side-messages [data-role="user"] {
+  background: var(--terracotta-soft);
+}
+.v2-automation {
+  display: grid;
+  gap: 12px;
+}
+.v2-automation-heading,
+.v2-automation-card header {
+  justify-content: space-between;
+}
+.v2-automation-form fieldset {
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+  border: 0;
+  display: grid;
+  gap: 9px;
+}
+.v2-automation-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.v2-automation-toggle input {
+  accent-color: var(--terracotta);
+}
+.v2-automation-run {
+  margin-top: 8px;
+  padding-inline-start: 8px;
+  border-inline-start: 1px solid var(--ink-08);
+}
+.wb-undo-record time {
+  color: var(--stone);
+  font-size: .75rem;
+}
+.wb-file-diff {
+  min-width: 0;
+}
+.wb-diff-scroll {
+  overflow: auto;
+  max-height: 280px;
+  border: 1px solid var(--ink-08);
+  border-radius: 7px;
+}
+.wb-diff-line {
+  display: grid;
+  grid-template-columns: 3.5ch 3.5ch minmax(max-content, 1fr);
+  gap: 6px;
+  padding: 2px 7px;
+  white-space: pre;
+  font-family: var(--font-mono);
+  font-size: .75rem;
+}
+.wb-diff-line > span {
+  text-align: end;
+  color: var(--stone);
+}
+.wb-diff-line[data-kind="add"] {
+  background: var(--diff-add-bg);
+  color: var(--diff-add-text);
+}
+.wb-diff-line[data-kind="remove"] {
+  background: var(--diff-del-bg);
+  color: var(--diff-del-text);
+}

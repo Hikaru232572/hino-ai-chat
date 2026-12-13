@@ -113,8 +113,11 @@ impl<'a> ChatModelClient<'a> {
     ) -> Result<Value, String> {
         let mut payload = json!({
             "model": self.model.model, "system": system, "messages": messages,
-            "tools": tools, "stream": true, "max_tokens": 4096
+            "stream": true, "max_tokens": 4096
         });
+        if !tools.is_empty() {
+            payload["tools"] = json!(tools);
+        }
         if Self::openai(self.model) {
             return openai_bridge::request(&payload, self.model.profile.capabilities.vision);
         }

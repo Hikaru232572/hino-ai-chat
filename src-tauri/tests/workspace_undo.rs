@@ -397,6 +397,16 @@ async fn link_to_an_external_directory_cannot_be_snapshotted_or_restored_through
     std::os::unix::fs::symlink(&outside, &parent).unwrap();
 
     assert!(undo.capture_pre_write("alias/file.txt").is_err());
+    assert!(fixture
+        .db
+        .read_workspace_undo_diff(&fixture.conversation, &run, "alias/file.txt")
+        .is_err());
+    let single = fixture
+        .db
+        .revert_workspace_file(&fixture.conversation, &run, "alias/file.txt")
+        .unwrap();
+    assert_eq!(single.status, UndoStatus::Conflict);
+    assert_eq!(single.conflicts[0].rel_path, "alias/file.txt");
     let outcome = fixture
         .db
         .revert_workspace_run(&fixture.conversation, &run)
@@ -458,4 +468,171 @@ async fn files_ignored_at_baseline_cannot_be_deleted_as_new_files() {
     assert_eq!(outcome.status, UndoStatus::Conflict);
     assert_eq!(outcome.conflicts[0].rel_path, "cache/existing.txt");
     assert_eq!(fixture.read("cache/existing.txt"), "user bytes");
+}
+
+#[tokio::test]
+async fn diff_uses_historical_before_and_after_images_across_runs() {
+    let fixture = Fixture::new();
+    fixture.put("file.txt", "first\nshared\n");
+    let (a, mut first) = fixture.begin_at(&fixture.workspace()).await;
+    first.capture_pre_write("file.txt").unwrap();
+    fixture.put("file.txt", "second\nshared\n");
+    fixture.finish(&a, &mut first).await;
+    let (b, mut second) = fixture.begin_at(&fixture.workspace()).await;
+    second.capture_pre_write("file.txt").unwrap();
+    fixture.put("file.txt", "third\nshared\nadded\n");
+    fixture.finish(&b, &mut second).await;
+
+    let older = fixture
+        .db
+        .read_workspace_undo_diff(&fixture.conversation, &a, "file.txt")
+        .unwrap();
+    assert!(!older.current_matches_after);
+    assert_eq!((older.added_lines, older.removed_lines), (1, 1));
+    assert_eq!(
+        older
+            .lines
+            .iter()
+            .map(|line| (line.kind, line.text.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("remove", "first"),
+            ("add", "second"),
+            ("context", "shared")
+        ]
+    );
+    let newer = fixture
+        .db
+        .read_workspace_undo_diff(&fixture.conversation, &b, "file.txt")
+        .unwrap();
+    assert!(newer.current_matches_after);
+    assert_eq!((newer.added_lines, newer.removed_lines), (2, 1));
+    assert_eq!(newer.lines.last().unwrap().new_line, Some(3));
+}
+
+#[tokio::test]
+async fn single_file_rollback_is_independent_and_releases_the_run_after_the_last_file() {
+    let fixture = Fixture::new();
+    fixture.put("a.txt", "A old");
+    fixture.put("b.txt", "B old");
+    let (run, mut session) = fixture.begin_at(&fixture.workspace()).await;
+    session.capture_pre_write("a.txt").unwrap();
+    session.capture_pre_write("b.txt").unwrap();
+    fixture.put("a.txt", "A new");
+    fixture.put("b.txt", "B new");
+    fixture.finish(&run, &mut session).await;
+
+    fixture.put("a.txt", "user override");
+    let diff = fixture
+        .db
+        .read_workspace_undo_diff(&fixture.conversation, &run, "a.txt")
+        .unwrap();
+    assert!(!diff.current_matches_after);
+    let conflict = fixture
+        .db
+        .revert_workspace_file(&fixture.conversation, &run, "a.txt")
+        .unwrap();
+    assert_eq!(conflict.status, UndoStatus::Conflict);
+    assert_eq!(conflict.conflicts[0].rel_path, "a.txt");
+    assert_eq!(fixture.read("a.txt"), "user override");
+
+    fixture.put("a.txt", "A new");
+    let a = fixture
+        .db
+        .revert_workspace_file(&fixture.conversation, &run, "a.txt")
+        .unwrap();
+    assert_eq!(a.status, UndoStatus::Ready);
+    assert_eq!(a.reverted_files, ["a.txt"]);
+    assert_eq!(fixture.read("a.txt"), "A old");
+    assert_eq!(fixture.read("b.txt"), "B new");
+    let records = fixture
+        .db
+        .list_workspace_undo_records(&fixture.conversation)
+        .unwrap();
+    assert!(records[0].summary.files[0].reverted);
+    assert!(!records[0].summary.files[1].reverted);
+    let b = fixture
+        .db
+        .revert_workspace_file(&fixture.conversation, &run, "b.txt")
+        .unwrap();
+    assert_eq!(b.status, UndoStatus::Reverted);
+    assert_eq!(fixture.read("b.txt"), "B old");
+}
+
+#[tokio::test]
+async fn diff_reports_binary_truncated_and_legacy_records_with_real_data() {
+    let fixture = Fixture::new();
+    fixture.put("legacy.txt", "old\n");
+    fixture.put("big.txt", &"keep\n".repeat(4100));
+    let (run, mut session) = fixture.begin_at(&fixture.workspace()).await;
+    session.capture_pre_write("binary.dat").unwrap();
+    session.capture_pre_write("legacy.txt").unwrap();
+    session.capture_pre_write("big.txt").unwrap();
+    fs::write(fixture.workspace().join("binary.dat"), b"\x00\xfe").unwrap();
+    fixture.put("legacy.txt", "new\n");
+    fixture.put("big.txt", &format!("changed\n{}", "keep\n".repeat(4099)));
+    fixture.finish(&run, &mut session).await;
+
+    let binary = fixture
+        .db
+        .read_workspace_undo_diff(&fixture.conversation, &run, "binary.dat")
+        .unwrap();
+    assert!(binary.is_binary && binary.lines.is_empty());
+    let big = fixture
+        .db
+        .read_workspace_undo_diff(&fixture.conversation, &run, "big.txt")
+        .unwrap();
+    assert!(big.truncated && !big.is_binary);
+    assert_eq!((big.added_lines, big.removed_lines), (1, 1));
+
+    let raw = rusqlite::Connection::open(fixture.dir.path().join("chat.sqlite")).unwrap();
+    let summary: String = raw
+        .query_row(
+            "SELECT summary_json FROM workspace_undo_records WHERE run_id=?",
+            [&run],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut summary: serde_json::Value = serde_json::from_str(&summary).unwrap();
+    for file in summary["files"].as_array_mut().unwrap() {
+        let props = file.as_object_mut().unwrap();
+        props.remove("postSnapshotFile");
+        props.remove("reverted");
+    }
+    raw.execute(
+        "UPDATE workspace_undo_records SET summary_json=? WHERE run_id=?",
+        rusqlite::params![summary.to_string(), run],
+    )
+    .unwrap();
+    assert!(
+        fixture
+            .db
+            .read_workspace_undo_diff(&fixture.conversation, &run, "legacy.txt")
+            .unwrap()
+            .current_matches_after
+    );
+    fixture.put("legacy.txt", "user edit");
+    assert!(fixture
+        .db
+        .read_workspace_undo_diff(&fixture.conversation, &run, "legacy.txt")
+        .is_err());
+    assert_eq!(
+        fixture
+            .db
+            .revert_workspace_file(&fixture.conversation, &run, "legacy.txt")
+            .unwrap()
+            .status,
+        UndoStatus::Conflict
+    );
+    fixture.put("legacy.txt", "new\n");
+    fixture
+        .db
+        .revert_workspace_file(&fixture.conversation, &run, "legacy.txt")
+        .unwrap();
+    assert_eq!(fixture.read("legacy.txt"), "old\n");
+    fixture
+        .db
+        .revert_workspace_run(&fixture.conversation, &run)
+        .unwrap();
+    assert!(!fixture.workspace().join("binary.dat").exists());
 }

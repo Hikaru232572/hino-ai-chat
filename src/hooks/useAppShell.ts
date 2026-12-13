@@ -239,6 +239,8 @@ export function useDelegationSync(parentId: string | null) {
     };
     const listeners = [
       bridge.listenDelegatedChat((event) => useChat.getState().receiveDelegatedChat(event)),
+      bridge.listenAutomationChat((event) => useChat.getState().receiveBackgroundChat(event)),
+      bridge.listenAutomationError((error) => useChat.setState({ error })),
       bridge.listenDelegatedTasks((id) => void useChat.getState().loadDelegation(id)),
       bridge.listenMemoryCandidates((bot) => { if (bot === "hino") loadCurrent(); }),
     ];

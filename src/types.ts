@@ -412,6 +412,64 @@ export interface WorkspaceFileEntry {
   mimeType: string;
   modifiedAt?: string | null;
 }
+export interface SideChatMessage {
+  role: "user" | "assistant";
+  content: string;
+}
+export interface SideChatRequest {
+  requestId: string;
+  conversationId: string | null;
+  sourceKind: "artifact" | "workspace_file" | "attachment" | "log_block";
+  sourceTitle: string;
+  sourceExcerpt: string;
+  history: SideChatMessage[];
+  question: string;
+}
+export type SideChatEvent = { requestId: string } & (
+  | { kind: "delta"; delta: string }
+  | { kind: "finished" | "stopped" }
+  | { kind: "failed"; error: string }
+);
+
+export type AutomationSchedule = "once" | "interval" | "daily";
+export type AutomationStatus = "idle" | "running" | "complete" | "failed" | "stopped";
+export interface BotAutomationInput {
+  id?: string;
+  botId: string;
+  name: string;
+  prompt: string;
+  scheduleKind: AutomationSchedule;
+  scheduleValue: string;
+  workspace?: string | null;
+  agentModelId?: string | null;
+  enabled?: boolean;
+}
+export interface BotAutomation extends BotAutomationInput {
+  id: string;
+  enabled: boolean;
+  nextRunAt: string | null;
+  lastRunAt: string | null;
+  lastStatus: AutomationStatus;
+  lastError: string | null;
+  lastConversationId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+export interface AutomationRun {
+  id: string;
+  automationId: string;
+  conversationId: string | null;
+  status: Exclude<AutomationStatus, "idle">;
+  summaryText: string;
+  error: string | null;
+  startedAt: string;
+  completedAt: string | null;
+}
+export interface BackgroundChatEvent {
+  task: { title: string; botId: string; agentModelId?: string | null; updatedAt: string };
+  event: ChatEvent;
+}
+
 export type WorkspaceUndoMode = "git" | "snapshot";
 export type WorkspaceUndoStatus = "recording" | "ready" | "reverted" | "conflict" | "unavailable";
 export interface WorkspaceUndoConflict {
@@ -435,6 +493,9 @@ export interface WorkspaceUndoRecord {
       beforeHash: string | null;
       afterHash: string | null;
       preSnapshotFile: string | null;
+      postSnapshotFile?: string | null;
+      postSnapshotNote?: string | null;
+      reverted?: boolean;
       revertable: boolean;
       note: string | null;
     }[];
@@ -446,9 +507,21 @@ export interface WorkspaceUndoRecord {
   updatedAt: string;
 }
 export interface WorkspaceRevertOutcome {
-  status: "reverted" | "conflict";
+  status: "ready" | "reverted" | "conflict";
   revertedFiles: string[];
   conflicts: WorkspaceUndoConflict[];
+}
+export interface WorkspaceFileDiff {
+  runId: string;
+  relPath: string;
+  changeKind: "created" | "modified" | "deleted";
+  isBinary: boolean;
+  truncated: boolean;
+  currentMatchesAfter: boolean;
+  reverted: boolean;
+  addedLines: number;
+  removedLines: number;
+  lines: { kind: "context" | "add" | "remove"; oldLine: number | null; newLine: number | null; text: string }[];
 }
 export interface WorkspaceListing {
   rootLabel: string;

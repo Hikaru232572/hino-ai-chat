@@ -33,6 +33,8 @@ mod commands;
 pub mod context;
 pub mod db;
 pub mod hino_core;
+pub mod side_chat;
+pub mod automations;
 pub mod dispatch;
 pub mod external_mcp;
 pub mod memory;
@@ -169,12 +171,20 @@ pub fn run() {
                 state.with_db(|db| db.recover_reminders()).map_err(std::io::Error::other)?;
             }
             codex_jobs::start(app.handle().clone());
+            automations::start(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<chat::AppState>();
                 state.codex.stopped.cancel();
+                if let Err(error) = state.automations.stop() {
+                    eprintln!("Automation shutdown: {error}");
+                }
+                match state.side_chats.lock() {
+                    Ok(runs) => runs.values().for_each(tokio_util::sync::CancellationToken::cancel),
+                    Err(error) => eprintln!("Side Chat shutdown: {error}"),
+                }
                 api.prevent_close();
                 state.cancel_all();
                 let w = window.clone();
@@ -184,7 +194,7 @@ pub fn run() {
                         eprintln!("Browser shutdown: {error}");
                     }
                     loop {
-                        if !state.has_active_runs()
+                        if !state.has_active_runs() && state.automations.is_idle()
                             && state.codex.active.lock().map(|a| a.is_none()).unwrap_or(false)
                         {
                             if let Err(error) = w.destroy() {
@@ -305,8 +315,18 @@ pub fn run() {
             artifacts::open_artifact,
             artifacts::reveal_artifact_in_folder,
             artifacts::list_workspace_files,
+            automations::list_automations,
+            automations::save_automation,
+            automations::toggle_automation,
+            automations::delete_automation,
+            automations::run_automation_now,
+            automations::list_automation_runs,
+            side_chat::side_chat_ask,
+            side_chat::stop_side_chat,
             commands::list_workspace_undo_records,
             commands::revert_workspace_run,
+            commands::read_workspace_undo_diff,
+            commands::revert_workspace_file,
             artifacts::read_workspace_file_preview,
             artifacts::open_workspace_file,
             interactive_operations::interactive_model_routes,

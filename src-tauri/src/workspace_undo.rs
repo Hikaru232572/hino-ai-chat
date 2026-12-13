@@ -53,6 +53,12 @@ pub struct UndoFileEntry {
     pub before_hash: Option<String>,
     pub after_hash: Option<String>,
     pub pre_snapshot_file: Option<String>,
+    #[serde(default)]
+    pub post_snapshot_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_snapshot_note: Option<String>,
+    #[serde(default)]
+    pub reverted: bool,
     pub revertable: bool,
     pub note: Option<String>,
 }
@@ -720,7 +726,7 @@ impl WorkspaceUndoSession {
                     if hash_bytes(&data) != *hash {
                         return Err(format!("{rel}：文件在创建快照期间发生变化。"));
                     }
-                    baseline.snapshot = Some(self.store_snapshot(&data, permissions)?);
+                    baseline.snapshot = Some(self.store_snapshot("pre", &data, permissions)?);
                 }
             }
         }
@@ -738,9 +744,14 @@ impl WorkspaceUndoSession {
         }
     }
 
-    fn store_snapshot(&mut self, data: &[u8], permissions: &Permissions) -> Result<String, String> {
+    fn store_snapshot(
+        &mut self,
+        side: &str,
+        data: &[u8],
+        permissions: &Permissions,
+    ) -> Result<String, String> {
         let name = crate::models::id();
-        let rel = format!("{}/pre/{name}", self.run_id);
+        let rel = format!("{}/{side}/{name}", self.run_id);
         let (path, _) = checked_target(&self.storage, &rel)?;
         let parent = path.parent().ok_or("快照目录路径无效。")?;
         fs::create_dir_all(parent).map_err(|e| file_error(parent, e))?;
@@ -861,7 +872,7 @@ impl WorkspaceUndoSession {
                     if let Some(reason) = self.limit_note(*bytes) {
                         note = Some(reason.into());
                     } else if let Some(data) = self.clean_blob(&rel, hash).await? {
-                        snapshot = Some(self.store_snapshot(&data, permissions)?);
+                        snapshot = Some(self.store_snapshot("pre", &data, permissions)?);
                     } else {
                         note = Some("Git 对象无法重建任务开始前的文件字节。".into());
                     }
@@ -874,9 +885,44 @@ impl WorkspaceUndoSession {
                 before_hash: before.disk.hash().map(str::to_owned),
                 after_hash: after.hash().map(str::to_owned),
                 pre_snapshot_file: snapshot,
+                post_snapshot_file: None,
+                post_snapshot_note: None,
+                reverted: false,
                 revertable: note.is_none(),
                 note,
             });
+        }
+        // Preserve the existing restoration budget for all pre-images before
+        // spending any remaining capacity on historical comparison.
+        for file in summary
+            .files
+            .iter_mut()
+            .filter(|file| file.revertable && file.after_hash.is_some())
+        {
+            let expected = file
+                .after_hash
+                .as_deref()
+                .ok_or("变更记录缺少变更后的哈希。")?;
+            let DiskState::File {
+                hash,
+                bytes,
+                permissions,
+            } = disk_state(&self.root, &file.rel_path)?
+            else {
+                return Err(format!("{}：创建变更后快照前文件已变化。", file.rel_path));
+            };
+            if hash != expected {
+                return Err(format!("{}：创建变更后快照前文件已变化。", file.rel_path));
+            }
+            if let Some(note) = self.limit_note(bytes) {
+                file.post_snapshot_note = Some(note.into());
+                continue;
+            }
+            let data = snapshot_data(&self.root, &file.rel_path, FILE_LIMIT)?;
+            if hash_bytes(&data) != expected {
+                return Err(format!("{}：创建变更后快照期间文件已变化。", file.rel_path));
+            }
+            file.post_snapshot_file = Some(self.store_snapshot("post", &data, &permissions)?);
         }
         Ok(summary)
     }
@@ -1032,20 +1078,77 @@ impl Db {
         conversation: &str,
         run: &str,
     ) -> Result<RevertOutcome, String> {
-        let mut record = self.conn.query_row(&format!(
-            "SELECT {RECORD_COLUMNS} FROM workspace_undo_records WHERE conversation_id=? AND run_id=?",
-        ), params![conversation, run], read_record).optional().map_err(db_error)?
-            .ok_or("当前会话没有这条撤销记录。")?;
+        let mut record = self.workspace_undo_record(conversation, run)?;
         if record.status != UndoStatus::Ready {
             return Err("这条记录当前不可撤销。".into());
         }
-
-        let saved_root = Path::new(&record.workspace_root);
-        let root = dunce::canonicalize(saved_root).map_err(|e| file_error(saved_root, e))?;
-        if root != saved_root {
-            return Err("工作区根目录已变化。".into());
-        }
+        let root = self.idle_undo_root(&record)?;
         let storage = self.workspace_undo_dir()?;
+
+        // Preflight all outstanding targets before changing any files.
+        let mut conflicts = Vec::new();
+        let mut restore = Vec::new();
+        for (index, file) in record
+            .summary
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| !file.reverted)
+        {
+            match preflight(&root, &storage, run, file) {
+                Ok(snapshot) => restore.push((index, snapshot)),
+                Err(reason) => conflicts.push(RevertConflict {
+                    rel_path: file.rel_path.clone(),
+                    reason,
+                }),
+            }
+        }
+        let mut reverted_files = Vec::new();
+        if conflicts.is_empty() {
+            for (index, snapshot) in restore {
+                let file = &mut record.summary.files[index];
+                match restore_file(&root, file, snapshot) {
+                    Ok(()) => {
+                        file.reverted = true;
+                        reverted_files.push(file.rel_path.clone());
+                    }
+                    Err(reason) => {
+                        conflicts.push(RevertConflict {
+                            rel_path: file.rel_path.clone(),
+                            reason,
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+        let (status, next) = if conflicts.is_empty() {
+            (UndoStatus::Reverted, "reverted")
+        } else {
+            (UndoStatus::Conflict, "conflict")
+        };
+        record.summary.conflicts.clone_from(&conflicts);
+        self.set_undo_status(run, "ready", next, &record.summary)?;
+        Ok(RevertOutcome {
+            status,
+            reverted_files,
+            conflicts,
+        })
+    }
+
+    fn workspace_undo_record(
+        &self,
+        conversation: &str,
+        run: &str,
+    ) -> Result<WorkspaceUndoRecord, String> {
+        self.conn.query_row(&format!(
+            "SELECT {RECORD_COLUMNS} FROM workspace_undo_records WHERE conversation_id=? AND run_id=?",
+        ), params![conversation, run], read_record).optional().map_err(db_error)?
+            .ok_or("当前会话没有这条撤销记录。".into())
+    }
+
+    fn idle_undo_root(&self, record: &WorkspaceUndoRecord) -> Result<PathBuf, String> {
+        let root = undo_root(record)?;
         let root_paths = self
             .conn
             .prepare("SELECT workspace_root FROM workspace_undo_records WHERE status='recording'")
@@ -1061,51 +1164,145 @@ impl Db {
             return Err("这个工作区仍有任务正在运行。".into());
         }
 
-        // Phase 1: read all targets and verify all required snapshots.
-        let mut conflicts = Vec::new();
-        let mut restore = Vec::new();
-        for file in &record.summary.files {
-            let result = preflight(&root, &storage, run, file);
-            match result {
-                Ok(snapshot) => restore.push((file, snapshot)),
-                Err(reason) => conflicts.push(RevertConflict {
-                    rel_path: file.rel_path.clone(),
-                    reason,
-                }),
-            }
-        }
+        Ok(root)
+    }
 
-        // Phase 2: quarantine each old file, verify its contents once more,
-        // then install the original bytes with a no-clobber rename.
-        let mut reverted_files = Vec::new();
-        if conflicts.is_empty() {
-            for (file, snapshot) in restore {
-                match restore_file(&root, file, snapshot) {
-                    Ok(()) => reverted_files.push(file.rel_path.clone()),
-                    Err(reason) => {
-                        conflicts.push(RevertConflict {
-                            rel_path: file.rel_path.clone(),
-                            reason,
-                        });
-                        break;
-                    }
-                }
-            }
-        }
-        let status = if conflicts.is_empty() {
-            self.set_undo_status(run, "ready", "reverted", &record.summary)?;
-            UndoStatus::Reverted
-        } else {
-            record.summary.conflicts.clone_from(&conflicts);
-            self.set_undo_status(run, "ready", "conflict", &record.summary)?;
-            UndoStatus::Conflict
+    pub fn revert_workspace_file(
+        &self,
+        conversation: &str,
+        run: &str,
+        rel: &str,
+    ) -> Result<RevertOutcome, String> {
+        let mut record = self.workspace_undo_record(conversation, run)?;
+        let previous = match record.status {
+            UndoStatus::Ready => "ready",
+            UndoStatus::Conflict => "conflict",
+            _ => return Err("这条记录当前不可撤销。".into()),
         };
+        let root = self.idle_undo_root(&record)?;
+        let storage = self.workspace_undo_dir()?;
+        let entry = record
+            .summary
+            .files
+            .iter_mut()
+            .find(|entry| entry.rel_path == rel)
+            .ok_or("此轮没有该文件的撤销记录。")?;
+        if entry.reverted {
+            return Err("此文件已回滚。".into());
+        }
+        let result = preflight(&root, &storage, run, entry)
+            .and_then(|snapshot| restore_file(&root, entry, snapshot));
+        record
+            .summary
+            .conflicts
+            .retain(|conflict| conflict.rel_path != rel);
+        if let Err(reason) = result {
+            let conflict = RevertConflict {
+                rel_path: rel.into(),
+                reason,
+            };
+            record.summary.conflicts.push(conflict.clone());
+            // Keep the run usable for other files after a single-file conflict.
+            self.set_undo_status(run, previous, previous, &record.summary)?;
+            return Ok(RevertOutcome {
+                status: UndoStatus::Conflict,
+                reverted_files: vec![],
+                conflicts: vec![conflict],
+            });
+        }
+        entry.reverted = true;
+        let (status, next) = if record
+            .summary
+            .files
+            .iter()
+            .all(|file| !file.revertable || file.reverted)
+        {
+            (UndoStatus::Reverted, "reverted")
+        } else {
+            (UndoStatus::Ready, "ready")
+        };
+        self.set_undo_status(run, previous, next, &record.summary)?;
         Ok(RevertOutcome {
             status,
-            reverted_files,
-            conflicts,
+            reverted_files: vec![rel.into()],
+            conflicts: record.summary.conflicts,
         })
     }
+
+    pub fn read_workspace_undo_diff(
+        &self,
+        conversation: &str,
+        run: &str,
+        rel: &str,
+    ) -> Result<WorkspaceFileDiff, String> {
+        let record = self.workspace_undo_record(conversation, run)?;
+        let entry = record
+            .summary
+            .files
+            .iter()
+            .find(|entry| entry.rel_path == rel)
+            .ok_or("此轮没有该文件的变更记录。")?;
+        if !entry.revertable {
+            return Err(entry.note.clone().ok_or("缺少原始文件记录。")?);
+        }
+        let root = undo_root(&record)?;
+        let storage = self.workspace_undo_dir()?;
+        let matches = disk_state(&root, rel)?.matches(entry.after_hash.as_deref());
+        let before = match entry.before_hash.as_deref() {
+            Some(hash) => {
+                read_verified_snapshot(
+                    &storage,
+                    run,
+                    "pre",
+                    entry
+                        .pre_snapshot_file
+                        .as_deref()
+                        .ok_or("缺少变更前快照。")?,
+                    hash,
+                )?
+                .data
+            }
+            None if entry.change_kind == "created" => Vec::new(),
+            None => return Err("缺少变更前哈希。".into()),
+        };
+        let after = match (
+            entry.after_hash.as_deref(),
+            entry.post_snapshot_file.as_deref(),
+        ) {
+            (Some(hash), Some(name)) => {
+                read_verified_snapshot(&storage, run, "post", name, hash)?.data
+            }
+            (Some(hash), None) if matches => {
+                let data = snapshot_data(&root, rel, FILE_LIMIT)?;
+                if hash_bytes(&data) != hash {
+                    return Err("读取历史 Diff 时工作区文件已变化。".into());
+                }
+                data
+            }
+            (Some(_), None) => {
+                let message = "历史记录缺少变更后快照，且当前文件与该轮哈希不一致。";
+                return Err(match &entry.post_snapshot_note {
+                    Some(note) => format!("{message} {note}"),
+                    None => message.into(),
+                });
+            }
+            (None, _) if entry.change_kind == "deleted" => Vec::new(),
+            (None, _) => return Err("缺少变更后哈希。".into()),
+        };
+        let mut diff = diff_bytes(run, entry, matches, &before, &after);
+        diff.reverted |= record.status == UndoStatus::Reverted;
+        Ok(diff)
+    }
+}
+
+fn undo_root(record: &WorkspaceUndoRecord) -> Result<PathBuf, String> {
+    let saved = Path::new(&record.workspace_root);
+    let root = dunce::canonicalize(saved).map_err(|e| file_error(saved, e))?;
+    if root != saved {
+        return Err("工作区根目录已变化。".into());
+    }
+    check_root(&root)?;
+    Ok(root)
 }
 
 struct Snapshot {
@@ -1132,16 +1329,29 @@ fn preflight(
         .pre_snapshot_file
         .as_deref()
         .ok_or("撤销记录缺少原始文件快照。")?;
-    let rel = format!("{run}/pre/{name}");
+    read_verified_snapshot(storage, run, "pre", name, expected).map(Some)
+}
+
+fn read_verified_snapshot(
+    storage: &Path,
+    run: &str,
+    side: &str,
+    name: &str,
+    expected: &str,
+) -> Result<Snapshot, String> {
+    if uuid::Uuid::parse_str(name).is_err() {
+        return Err("快照标识无效。".into());
+    }
+    let rel = format!("{run}/{side}/{name}");
     let (path, _) = checked_target(storage, &rel)?;
     let data = snapshot_data(storage, &rel, FILE_LIMIT)?;
-    if hash_bytes(&data) != *expected {
-        return Err("原始快照的哈希校验失败。".into());
+    if hash_bytes(&data) != expected {
+        return Err(format!("{side} 快照的哈希校验失败。"));
     }
     let permissions = fs::metadata(&path)
         .map_err(|e| file_error(&path, e))?
         .permissions();
-    Ok(Some(Snapshot { data, permissions }))
+    Ok(Snapshot { data, permissions })
 }
 
 fn restore_file(
@@ -1209,4 +1419,127 @@ fn restore_file(
     }
     staging.close().map_err(|e| file_error(parent, e))?;
     Ok(())
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceFileDiff {
+    pub run_id: String,
+    pub rel_path: String,
+    pub change_kind: String,
+    pub is_binary: bool,
+    pub truncated: bool,
+    pub current_matches_after: bool,
+    pub reverted: bool,
+    pub added_lines: usize,
+    pub removed_lines: usize,
+    pub lines: Vec<DiffLine>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffLine {
+    pub kind: &'static str,
+    pub old_line: Option<usize>,
+    pub new_line: Option<usize>,
+    pub text: String,
+}
+
+fn diff_bytes(
+    run: &str,
+    entry: &UndoFileEntry,
+    matches: bool,
+    before: &[u8],
+    after: &[u8],
+) -> WorkspaceFileDiff {
+    let mut diff = WorkspaceFileDiff {
+        run_id: run.into(),
+        rel_path: entry.rel_path.clone(),
+        change_kind: entry.change_kind.clone(),
+        is_binary: false,
+        truncated: false,
+        current_matches_after: matches,
+        reverted: entry.reverted,
+        added_lines: 0,
+        removed_lines: 0,
+        lines: Vec::new(),
+    };
+    let (Ok(before), Ok(after)) = (std::str::from_utf8(before), std::str::from_utf8(after)) else {
+        diff.is_binary = true;
+        return diff;
+    };
+    if before.contains('\0') || after.contains('\0') {
+        diff.is_binary = true;
+        return diff;
+    }
+    let (old, old_cut) = diff_input(before);
+    let (new, new_cut) = diff_input(after);
+    diff.truncated = old_cut || new_cut;
+    let stride = new.len() + 1;
+    let mut lcs = vec![0u16; (old.len() + 1) * stride];
+    for i in (0..old.len()).rev() {
+        for j in (0..new.len()).rev() {
+            lcs[i * stride + j] = if old[i] == new[j] {
+                1 + lcs[(i + 1) * stride + j + 1]
+            } else {
+                lcs[(i + 1) * stride + j].max(lcs[i * stride + j + 1])
+            };
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    let mut lines = Vec::with_capacity(old.len() + new.len());
+    let mut changes = Vec::new();
+    while i < old.len() || j < new.len() {
+        let (kind, from, to, text) = if i < old.len() && j < new.len() && old[i] == new[j] {
+            i += 1;
+            j += 1;
+            ("context", Some(i), Some(j), old[i - 1])
+        } else if i < old.len()
+            && (j == new.len() || lcs[(i + 1) * stride + j] >= lcs[i * stride + j + 1])
+        {
+            i += 1;
+            diff.removed_lines += 1;
+            ("remove", Some(i), None, old[i - 1])
+        } else {
+            j += 1;
+            diff.added_lines += 1;
+            ("add", None, Some(j), new[j - 1])
+        };
+        if kind != "context" {
+            changes.push(lines.len());
+        }
+        lines.push(DiffLine {
+            kind,
+            old_line: from,
+            new_line: to,
+            text: text.trim_end_matches(['\r', '\n']).into(),
+        });
+    }
+    let mut visible = vec![false; lines.len()];
+    for index in changes {
+        let end = (index + 4).min(visible.len());
+        visible[index.saturating_sub(3)..end].fill(true);
+    }
+    diff.lines = lines
+        .into_iter()
+        .zip(visible)
+        .filter_map(|(line, visible)| visible.then_some(line))
+        .collect();
+    diff
+}
+
+fn diff_input(text: &str) -> (Vec<&str>, bool) {
+    const LIMIT: usize = 256 * 1024;
+    const LINES: usize = 4000;
+    let prefix = &text[..text.floor_char_boundary(LIMIT)];
+    let mut iter = prefix.split_inclusive('\n');
+    let mut lines: Vec<_> = iter.by_ref().take(LINES).collect();
+    let line_cut = iter.next().is_some();
+    if prefix.len() < text.len()
+        && !line_cut
+        && lines.last().is_some_and(|line| !line.ends_with('\n'))
+    {
+        lines.pop();
+    }
+    (lines, line_cut || prefix.len() < text.len())
 }
