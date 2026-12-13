@@ -52,6 +52,9 @@ pub(crate) struct Pending {
 /// Returns a session-scoped allow rule key for tools eligible for "remember for this session".
 /// Interactive questions, plans, billing media tasks, and destructive operations never auto-allow.
 pub(crate) fn session_rule_key(action: &serde_json::Value) -> Option<String> {
+    if action["require_each_time"].as_bool() == Some(true) {
+        return None;
+    }
     match action["kind"].as_str()? {
         "native_tool" => {
             let tool = action["tool_name"].as_str()?.trim();

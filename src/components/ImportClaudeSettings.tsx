@@ -1,9 +1,15 @@
 import { useState } from "react";
 import { Download, FolderSearch } from "lucide-react";
 import { bridge, desktop } from "../bridge";
-import type { ImportPreview, ImportReport } from "../types";
+import type { ImportPreview, ImportReport, SkillPreview } from "../types";
+import { SkillSourceReview } from "./SkillsSettings";
+import { useLocale } from "../state/locale";
+import { t } from "../i18n/messages";
 
 export default function ImportClaudeSettings() {
+  const locale = useLocale((state) => state.locale);
+  const [skillReviews, setSkillReviews] = useState<Record<string, string>>({});
+  const [skillPreview, setSkillPreview] = useState<{ source: string; preview: SkillPreview } | null>(null);
   const [source, setSource] = useState("");
   const [preview, setPreview] = useState<ImportPreview | null>(null);
   const [selected, setSelected] = useState<Record<string, boolean>>({});
@@ -22,6 +28,8 @@ export default function ImportClaudeSettings() {
         throw new Error("请在桌面应用中导入本机 Claude Code 配置。");
       const result = await bridge.previewClaudeImport(source.trim() || null);
       setPreview(result);
+      setSkillReviews({});
+      setSkillPreview(null);
       setSelected(
         Object.fromEntries(
           result.categories.map((category) => [
@@ -52,6 +60,7 @@ export default function ImportClaudeSettings() {
         await bridge.importClaudeExtensions(source.trim() || null, {
           categories,
           overwrite,
+          skillReviews,
         }),
       );
     } catch (e) {
@@ -65,6 +74,10 @@ export default function ImportClaudeSettings() {
     (sum, category) => sum + category.items.length,
     0,
   );
+
+  const skillsToReview = selected.skills
+    ? preview?.categories.find((category) => category.id === "skills")?.items ?? []
+    : [];
 
   return (
     <section className="v2-settings-pane">
@@ -88,6 +101,8 @@ export default function ImportClaudeSettings() {
             onChange={(e) => {
               setSource(e.target.value);
               setPreview(null);
+              setSkillPreview(null);
+              setSkillReviews({});
               setReport(null);
             }}
             placeholder="C:\Users\你\.claude"
@@ -117,7 +132,7 @@ export default function ImportClaudeSettings() {
             <button
               type="button"
               className="v2-pill-cta"
-              disabled={busy}
+              disabled={busy || skillsToReview.some((item) => (!item.conflict || overwrite) && !skillReviews[item.source])}
               onClick={() => void run()}
             >
               <Download size={13.5} />
@@ -167,6 +182,33 @@ export default function ImportClaudeSettings() {
               </label>
             ))}
           </div>
+
+          {skillsToReview.filter((item) => !item.conflict || overwrite).map((item) => (
+            <div className="v2-extension-actions" key={item.source}>
+              <button type="button" className="v2-btn-ghost" disabled={busy} onClick={async () => {
+                setBusy(true);
+                setError("");
+                setSkillPreview(null);
+                try {
+                  setSkillPreview({ source: item.source, preview: await bridge.previewSkillSource(item.source) });
+                } catch (error) {
+                  setError(String(error));
+                } finally {
+                  setBusy(false);
+                }
+              }}>{t(locale, "extensions.read")} · {item.name}</button>
+              {skillReviews[item.source] && <span>{t(locale, "extensions.confirmReview")}</span>}
+            </div>
+          ))}
+          {skillPreview && (
+            <section className="v2-extension-form" aria-label={t(locale, "extensions.preview")}>
+              <SkillSourceReview preview={skillPreview.preview} locale={locale} />
+              <button type="button" className="v2-btn-ghost" onClick={() => {
+                setSkillReviews((reviews) => ({ ...reviews, [skillPreview.source]: skillPreview.preview.reviewToken }));
+                setSkillPreview(null);
+              }}>{t(locale, "extensions.confirmReview")}</button>
+            </section>
+          )}
 
           <div className="import-options">
             <label className="v2-approval-remember">

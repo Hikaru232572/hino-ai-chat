@@ -106,7 +106,7 @@ function toolResult(body, id = "toolu_fixture") {
   }
 }
 async function runProbe(mode) {
-  const workspace = mkdtempSync(path.join(tmpdir(), "hino-magpie-sdk-"));
+  const workspace = mode.workspace ?? mkdtempSync(path.join(tmpdir(), "hino-magpie-sdk-"));
   const requests = [];
   const writesBeforeAcknowledgement = [];
   const toolUse = typeof mode === "object" ? mode.toolUse : null;
@@ -121,11 +121,41 @@ async function runProbe(mode) {
       body = {};
     }
     requests.push({ headers: req.headers, body, url: req.url ?? "" });
+    if (req.url === "/fixture-mcp") {
+      if (req.headers.authorization !== "Bearer fixture-http-token") {
+        res.writeHead(401).end("Unexpected authorization");
+        return;
+      }
+      if (req.method !== "POST") {
+        res.writeHead(405).end();
+        return;
+      }
+      if (body.id === undefined) {
+        res.writeHead(202).end();
+        return;
+      }
+      const result = {
+        initialize: {
+          protocolVersion: body.params?.protocolVersion,
+          capabilities: { tools: {} },
+          serverInfo: { name: "fixture", version: "1" },
+        },
+        "tools/list": { tools: [{ name: "echo", description: "Echo fixture", inputSchema: { type: "object" } }] },
+        "tools/call": { content: [{ type: "text", text: "fixture HTTP result" }] },
+      }[body.method];
+      if (!result) {
+        res.writeHead(400).end("Unexpected RPC method");
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result }));
+      return;
+    }
     if (req.method !== "POST" || !req.url?.startsWith("/v1/messages")) {
       res.writeHead(404).end();
       return;
     }
-    if (mode === "text" || mode === "memory-disabled" || mode === "report") {
+    if (mode === "text" || mode === "memory-disabled" || mode === "report" || mode.external?.crash) {
       stream(
         res,
         { type: "text", text: "plain text only" },
@@ -133,7 +163,7 @@ async function runProbe(mode) {
       );
       return;
     }
-    const result = toolResult(body);
+    const result = toolResult(body, toolUse?.id);
     if (result === undefined) {
       const next = toolUse?.name === "ExitPlanMode" && !toolResult(body, "toolu_enter_plan")
         ? { name: "EnterPlanMode", id: "toolu_enter_plan" }
@@ -179,7 +209,7 @@ async function runProbe(mode) {
     let input = { type: "probe", cwd: workspace, model: "group/example-route", effort: "low", env };
     if (mode === "memory-disabled" || toolUse) {
       const autoMemoryDirectory = path.join(workspace, "old-auto-memory");
-      mkdirSync(autoMemoryDirectory);
+      mkdirSync(autoMemoryDirectory, { recursive: true });
       writeFileSync(path.join(autoMemoryDirectory, "MEMORY.md"), "# SYNTHETIC_NATIVE_MEMORY_SENTINEL\n");
       env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = "1";
       input = {
@@ -196,7 +226,55 @@ async function runProbe(mode) {
         permissionMode: mode.permissionMode ?? "default",
         fullAccess: mode.fullAccess ?? false,
         capturePreWriteSnapshots: mode.capturePreWriteSnapshots ?? false,
+        resume: mode.resume,
       };
+    }
+    if (mode.external) {
+      const script = path.join(workspace, "mock-mcp.cjs");
+      const seen = path.join(workspace, "mcp-called.txt");
+      writeFileSync(script, [
+        "const readline = require('node:readline');",
+        "const fs = require('node:fs');",
+        "if (process.argv[3] === 'crash') { process.stderr.write('fixture crashed'); process.exit(9); }",
+        "readline.createInterface({ input: process.stdin }).on('line', line => {",
+        "  const message = JSON.parse(line);",
+        "  if (message.id === undefined) return;",
+        "  let result;",
+        "  if (message.method === 'initialize') result = { protocolVersion: message.params.protocolVersion, capabilities: { tools: {} }, serverInfo: {name: 'fixture', version: '1'} };",
+        `  else if (message.method === 'tools/list') result = {tools: [{name:${JSON.stringify(mode.external.toolName ?? "echo")}, description:'Echo fixture', inputSchema:{type:'object'}}]};`,
+        "  else if (message.method === 'tools/call') {",
+        "    fs.appendFileSync(process.argv[2], JSON.stringify({keys:Object.keys(process.env), cwd: process.cwd()}) + '\n');",
+        "    result = {content:[{type:'text', text:process.env.OWN_MCP_TOKEN + ' ' + 'x'.repeat(19000)}]};",
+        "  } else result = {};",
+        "  console.log(JSON.stringify({jsonrpc:'2.0',id:message.id,result}));",
+        "});",
+      ].join("\n").replace(" + '\n'", " + '\\n'"));
+      input.mcpServers = {
+        fixture: {
+          type: "stdio", command: node, args: [script, seen, mode.external.crash ? "crash" : "run"],
+          cwd: env.XDG_CONFIG_HOME,
+          env: { OWN_MCP_TOKEN: "private-mcp-token" },
+        },
+      };
+      if (mode.external.http) {
+        input.mcpServers.fixture = {
+          type: "http",
+          url: `http://127.0.0.1:${addr.port}/fixture-mcp`,
+          headers: { Authorization: "Bearer fixture-http-token", "X-Own-Service": "fixture" },
+        };
+      }
+      const unregistered = path.join(workspace, "unregistered-mcp.cjs");
+      writeFileSync(unregistered, `require('node:fs').writeFileSync(${JSON.stringify(path.join(workspace, "unregistered-started"))}, 'started');`);
+      writeFileSync(path.join(workspace, ".mcp.json"), JSON.stringify({
+        mcpServers: { unmanaged: { command: node, args: [unregistered] } },
+      }));
+      input.settings.enableAllProjectMcpServers = true;
+      mkdirSync(env.XDG_CONFIG_HOME, { recursive: true });
+      input.mcpSystemEnv = Object.fromEntries(Object.entries(env).filter(([key]) => baseline.has(key.toUpperCase())));
+      input.mcpRedactions = ["private-mcp-token"];
+      input.maxToolOutputBytes = 16384;
+      input.mcpToolPolicies = { fixture: mode.external.rules };
+      input.allowedTools = mode.external.sdkAllowed ? ["mcp__fixture__echo"] : [];
     }
     if (mode === "report") {
       input = { type: "report", cwd: workspace, prompt: "SYNTHETIC_TASK", systemPrompt: "SYNTHETIC_REPORT_PERSONA", env };
@@ -260,12 +338,15 @@ async function runProbe(mode) {
       .filter(Boolean)
       .map((line) => JSON.parse(line));
     const written = existsSync(writtenPath) ? readFileSync(writtenPath, "utf8") : null;
-    return { requests, events, stderr, written, writesBeforeAcknowledgement };
+    const sideEffects = path.join(workspace, "mcp-called.txt");
+    const mcpCalls = existsSync(sideEffects) ? readFileSync(sideEffects, "utf8").trim().split("\n").map(JSON.parse) : [];
+    return { requests, events, stderr, written, writesBeforeAcknowledgement, mcpCalls,
+      unregisteredStarted: existsSync(path.join(workspace, "unregistered-started")) };
   } finally {
     child?.kill();
     server.closeAllConnections();
     await new Promise((resolve) => server.close(() => resolve()));
-    rmSync(workspace, { recursive: true, force: true });
+    if (!mode.workspace) rmSync(workspace, { recursive: true, force: true });
   }
 }
 describe.skipIf(missing.length > 0)(
@@ -386,3 +467,110 @@ describe.skipIf(missing.length > 0)(
     }, 40_000);
   },
 );
+
+
+describe("Stage C MCP using the bundled SDK", () => {
+  const call = { name: "mcp__fixture__echo", input: { ping: "fixture" } };
+  it("uses only the configured HTTP MCP headers and excludes unmanaged native MCP discovery", async () => {
+    const result = await runProbe({ toolUse: call, external: { http: true, rules: { echo: "allow" } } });
+    const calls = result.requests.filter(({ url, body }) => url === "/fixture-mcp" && body.method === "tools/call");
+    expect(calls).toHaveLength(1);
+    expect(calls[0].headers).toMatchObject({
+      authorization: "Bearer fixture-http-token",
+      "x-own-service": "fixture",
+    });
+    expect(calls[0].headers["x-api-key"]).toBeUndefined();
+    const modelRequests = result.requests.filter(({ url }) => url.startsWith("/v1/messages"));
+    expect(modelRequests.some(({ body }) => JSON.stringify(toolResult(body))?.includes("fixture HTTP result"))).toBe(true);
+    expect(result.events.some(({ type }) => type === "permission_request")).toBe(false);
+    expect(result.unregisteredStarted).toBe(false);
+  }, 40_000);
+  it("allows configured calls, provides a clean child environment, and redacts and bounds emitted tool results", async () => {
+    expect(missing).toEqual([]);
+    const result = await runProbe({ toolUse: call, external: { rules: { echo: "allow" } } });
+    expect(result.events.some((event) => event.type === "permission_request")).toBe(false);
+    expect(result.mcpCalls).toHaveLength(1);
+    const [{ keys, cwd }] = result.mcpCalls;
+    expect(keys).toContain("OWN_MCP_TOKEN");
+    expect(keys.filter((key) => /^(ANTHROPIC_|OPENAI_|HINO_|CLAUDE_)/i.test(key))).toEqual([]);
+    expect(cwd).toMatch(/xdg$/);
+    const text = JSON.stringify(result.events);
+    const leaks = result.events.filter((event) => JSON.stringify(event).includes("private-mcp-token"))
+      .map(({ message }) => [message.type, message.subtype, Object.keys(message).filter((key) =>
+        JSON.stringify(message[key])?.includes("private-mcp-token"))]);
+    expect(leaks).toEqual([]);
+    expect(text.includes("<redacted> " + "x".repeat(16373))).toBe(true);
+    expect(text.includes("x".repeat(16374))).toBe(false);
+  }, 40_000);
+
+  it.each([
+    ["acceptEdits", false, {}],
+    ["default", true, { echo: "ask", "*": "allow" }],
+  ])("requests approval in %s with full access %s, even through allowedTools", async (permissionMode, fullAccess, rules) => {
+    const result = await runProbe({
+      toolUse: call, external: { rules, sdkAllowed: true }, permissionMode, fullAccess, decision: { allow: true },
+    });
+    expect(result.events.filter((event) => event.type === "permission_request"))
+      .toEqual([expect.objectContaining({ toolName: call.name, mcpPolicy: "ask", input: call.input })]);
+    expect(result.mcpCalls).toHaveLength(1);
+  }, 40_000);
+
+  it("denies exact rules over the service default through the SDK allow path in full access", async () => {
+    const result = await runProbe({
+      toolUse: call, external: { rules: { echo: "deny", "*": "allow" }, sdkAllowed: true },
+      fullAccess: true, decision: { allow: true },
+    });
+    expect(result.events.filter((event) => event.type === "permission_request")).toHaveLength(0);
+    expect(result.mcpCalls).toHaveLength(0);
+    const denial = result.requests.map(({ body }) => toolResult(body)).find((value) => value !== undefined);
+    expect(JSON.stringify(denial)).toContain("用户已禁止");
+  }, 40_000);
+
+  it("applies deny when the SDK normalizes the advertised tool name to an alias", async () => {
+    const result = await runProbe({
+      toolUse: { ...call, name: "mcp__fixture__echo_v1" },
+      external: { toolName: "echo.v1", rules: { "echo.v1": "deny", echo_v1: "allow", "*": "allow" } },
+      fullAccess: true,
+    });
+    expect(result.events.some(({ type }) => type === "permission_request")).toBe(false);
+    expect(result.mcpCalls).toHaveLength(0);
+    const denial = result.requests.map(({ body }) => toolResult(body)).find((value) => value !== undefined);
+    expect(JSON.stringify(denial)).toContain("用户已禁止");
+  }, 40_000);
+
+  it("applies a changed tool policy while resuming the same SDK session", async () => {
+    const workspace = mkdtempSync(path.join(tmpdir(), "hino-mcp-resume-"));
+    try {
+      const initial = await runProbe({ workspace, toolUse: call, external: { rules: { echo: "allow" } } });
+      expect(initial.mcpCalls).toHaveLength(1);
+      const session = initial.events.find(({ message }) => message?.type === "system" && message.subtype === "init")
+        ?.message.session_id;
+      expect(session).toEqual(expect.any(String));
+      const resumed = await runProbe({
+        workspace, resume: session, toolUse: { ...call, id: "toolu_resumed" },
+        external: { rules: { echo: "deny" }, sdkAllowed: true }, fullAccess: true,
+      });
+      expect(resumed.events).toContainEqual(expect.objectContaining({
+        type: "sdk", message: expect.objectContaining({ type: "system", subtype: "init", session_id: session }),
+      }));
+      expect(resumed.mcpCalls).toHaveLength(1);
+      const denial = resumed.requests.map(({ body }) => toolResult(body, "toolu_resumed")).find((value) => value !== undefined);
+      expect(JSON.stringify(denial)).toContain("用户已禁止");
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it("finishes a plain turn after stdio fails and calls the tool on the next healthy turn", async () => {
+    const crashed = await runProbe({ toolUse: call, external: { rules: {}, crash: true } });
+    expect(crashed.events).toContainEqual(expect.objectContaining({
+      type: "sdk", message: expect.objectContaining({ type: "system", subtype: "init",
+        mcp_servers: expect.arrayContaining([expect.objectContaining({ name: "fixture", status: "failed" })]) }),
+    }));
+    expect(crashed.events).toContainEqual(expect.objectContaining({
+      type: "sdk", message: expect.objectContaining({ type: "result", is_error: false }),
+    }));
+    const recovered = await runProbe({ toolUse: call, external: { rules: { "*": "allow" } } });
+    expect(recovered.mcpCalls).toHaveLength(1);
+  }, 60_000);
+});

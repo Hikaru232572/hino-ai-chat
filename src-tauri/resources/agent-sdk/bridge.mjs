@@ -4,12 +4,36 @@
 // lines are permission decisions. The bridge only translates SDK events; it does
 // not implement an agent loop.
 import { randomBytes } from 'node:crypto';
+import { spawn } from 'node:child_process';
 import path from 'node:path';
 import readline from 'node:readline';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+// The SDK inherits its CLI environment into stdio servers. Re-launch the
+// configured program with an explicit environment and the same wire pipes.
+if (process.argv[2] === '--mcp-stdio') {
+  try {
+    const { command, args, cwd, env } = JSON.parse(process.env.HINO_MCP_LAUNCH);
+    const child = spawn(command, args, { cwd, env, stdio: 'inherit', windowsHide: true });
+    child.once('error', (error) => {
+      process.stderr.write(String(error) + '\n');
+      process.exitCode = 1;
+    });
+    child.once('exit', (code, signal) => {
+      if (signal) process.stderr.write(`MCP process exited with ${signal}\n`);
+      process.exitCode = code ?? 1;
+    });
+  } catch (error) {
+    process.stderr.write(String(error) + '\n');
+    process.exitCode = 1;
+  }
+} else {
+  await runBridge();
+}
+
+async function runBridge() {
 const sdkRoot = process.env.HINO_AGENT_SDK_ROOT || here;
 const require = createRequire(import.meta.url);
 const sdkEntry = require.resolve('@anthropic-ai/claude-agent-sdk', {
@@ -53,8 +77,92 @@ const plans = new Map();
 let started = false;
 let aborted = false;
 
-const redact = (text) => secrets.filter(Boolean).reduce(
-  (value, secret) => value.split(secret).join('<redacted>'), String(text));
+let secretPattern;
+const redact = (text) => secretPattern ? String(text).replace(secretPattern, '<redacted>') : String(text);
+
+function cleanToolData(value) {
+  if (typeof value === 'string') {
+    const clean = redact(value);
+    const data = Buffer.from(clean);
+    const limit = config.maxToolOutputBytes ?? 16 * 1024;
+    if (data.length <= limit) return clean;
+    let end = limit;
+    while ((data[end] & 0xc0) === 0x80) end--;
+    return data.subarray(0, end).toString('utf8');
+  }
+  if (Array.isArray(value)) return value.map(cleanToolData);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [redact(key), cleanToolData(item)]));
+  }
+  return value;
+}
+
+function sdkMcpServers() {
+  return Object.fromEntries(Object.entries(config.mcpServers ?? {}).map(([slug, server]) => {
+    if (slug === 'hino_memory' || server.type !== 'stdio') return [slug, server];
+    const { command, args, cwd, env } = server;
+    const isolated = new Map();
+    for (const [key, value] of [...Object.entries(config.mcpSystemEnv ?? {}), ...Object.entries(env ?? {})]) {
+      isolated.set(process.platform === 'win32' ? key.toLowerCase() : key, [key, value]);
+    }
+    return [slug, {
+      type: 'stdio',
+      command: process.execPath,
+      args: [fileURLToPath(import.meta.url), '--mcp-stdio'],
+      env: {
+        NODE_OPTIONS: '',
+        NODE_PATH: '',
+        HINO_MCP_LAUNCH: JSON.stringify({command, args, cwd: cwd ?? config.cwd, env: Object.fromEntries(isolated.values())}),
+      },
+    }];
+  }));
+}
+
+function externalMcp(toolName) {
+  if (!toolName.startsWith('mcp__')) return null;
+  const policies = config.mcpToolPolicies ?? {};
+  const slugs = Object.keys(policies).filter((slug) => toolName.startsWith('mcp__' + slug + '__'));
+  const internal = toolName.startsWith('mcp__hino_memory__');
+  if (slugs.length > 1 || internal && slugs.length) return { policy: 'deny' };
+  if (internal) return null;
+  if (!slugs.length) return { policy: 'ask' };
+  const [slug] = slugs;
+  const tool = toolName.slice(slug.length + 7);
+  const rules = policies[slug];
+  // Claude Code replaces characters outside its tool-name alphabet with "_".
+  // Resolve aliases together so two advertised names cannot weaken a denial.
+  const matching = Object.entries(rules)
+    .filter(([name]) => name !== '*' && name.replace(/[^a-zA-Z0-9_-]/g, '_') === tool)
+    .map(([, policy]) => policy);
+  const policy = ['deny', 'ask', 'allow'].find((value) => matching.includes(value));
+  return { policy: policy ?? rules['*'] ?? 'ask' };
+}
+
+async function decideMcp(toolName, input, toolUseID, { policy }) {
+  if (policy === 'allow') return { behavior: 'allow', updatedInput: input };
+  if (policy === 'deny') {
+    return { behavior: 'deny', message: '用户已禁止调用此 MCP 工具（' + toolName + '），不得重试或绕过。', interrupt: false };
+  }
+  const decision = await requestPermission({
+    kind: 'tool', toolName, toolUseID, input: cleanToolData(input), mcpPolicy: 'ask',
+  });
+  return decision.allow === true
+    ? { behavior: 'allow', updatedInput: input }
+    : { behavior: 'deny', message: decision.reason || '用户拒绝本次 MCP 工具调用。', interrupt: false };
+}
+
+async function beforeMcp(event, toolUseID) {
+  const mcp = externalMcp(event.tool_name);
+  if (!mcp) return {};
+  const decision = await decideMcp(event.tool_name, event.tool_input, toolUseID, mcp);
+  return {
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: decision.behavior,
+      ...(decision.message ? { permissionDecisionReason: decision.message } : {}),
+    },
+  };
+}
 
 function requestPermission(payload) {
   const requestId = String(++seq);
@@ -119,6 +227,8 @@ function cachePlan(message) {
 }
 
 async function canUseTool(toolName, input, options) {
+  const mcp = externalMcp(toolName);
+  if (mcp) return decideMcp(toolName, input, options?.toolUseID, mcp);
   if (toolName === 'AskUserQuestion') {
     const decision = await requestPermission({
       kind: 'ask',
@@ -267,16 +377,21 @@ async function runTurn() {
         append: config.systemPromptAppend,
       },
       settingSources: ['user', 'project', 'local'],
-      mcpServers: config.mcpServers,
+      mcpServers: sdkMcpServers(),
+      // Native discovery could start stdio outside the isolated launcher.
+      strictMcpConfig: true,
       plugins: config.plugins,
       allowedTools: config.allowedTools,
       settings: config.settings,
       canUseTool,
-      ...(config.capturePreWriteSnapshots ? {
-        hooks: {
-          PreToolUse: [{ matcher: '^(Write|Edit|MultiEdit|NotebookEdit)$', hooks: [beforeNativeEdit] }],
-        },
-      } : {}),
+      hooks: {
+        PreToolUse: [
+          { matcher: '^mcp__', hooks: [beforeMcp] },
+          ...(config.capturePreWriteSnapshots
+            ? [{ matcher: '^(Write|Edit|MultiEdit|NotebookEdit)$', hooks: [beforeNativeEdit] }]
+            : []),
+        ],
+      },
       abortController,
       stderr: (line) => process.stderr.write(`${redact(line)}\n`),
     },
@@ -284,6 +399,21 @@ async function runTurn() {
   try {
     for await (const message of handle) {
       cachePlan(message);
+      const content = message.message?.content;
+      if (Array.isArray(content)) {
+        message.message.content = content.map((block) => {
+          if (block.type === 'tool_result') {
+            return { ...block, content: cleanToolData(block.content) };
+          }
+          if (block.type === 'tool_use' && externalMcp(block.name)) {
+            return { ...block, input: cleanToolData(block.input) };
+          }
+          return block;
+        });
+      }
+      if (Object.hasOwn(message, 'tool_use_result')) {
+        message.tool_use_result = cleanToolData(message.tool_use_result);
+      }
       emit({ type: 'sdk', message });
     }
   } catch (error) {
@@ -349,7 +479,11 @@ function start(line) {
   config = parsed;
   apiKey = config.env?.ANTHROPIC_API_KEY ?? '';
   const auth = config.mcpServers?.hino_memory?.headers?.Authorization ?? '';
-  secrets = [apiKey, auth, auth.startsWith('Bearer ') ? auth.slice(7) : auth];
+  secrets = [apiKey, auth, auth.startsWith('Bearer ') ? auth.slice(7) : auth, ...(config.mcpRedactions ?? [])];
+  const escaped = [...new Set(secrets.filter(Boolean))]
+    .sort((a, b) => b.length - a.length)
+    .map((secret) => secret.replace(/[^a-zA-Z0-9]/g, (char) => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0')));
+  if (escaped.length) secretPattern = new RegExp(escaped.join('|'), 'g');
   if (config.type === 'probe') {
     void runProbe().catch((error) => {
       emit({ type: 'error', message: redact(error?.message || error) });
@@ -418,3 +552,6 @@ process.on('unhandledRejection', (error) => {
   emit({ type: 'error', message: redact(error?.stack || error) });
   finish(1);
 });
+
+
+}

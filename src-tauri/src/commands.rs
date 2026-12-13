@@ -203,13 +203,19 @@ pub fn get_agent_workspace(
 }
 #[tauri::command]
 pub async fn choose_workspace_directory(app: AppHandle) -> Result<Option<String>, String> {
+    choose_local_directory(app, "选择执行目录").await
+}
+
+async fn choose_local_directory(app: AppHandle, title: &str) -> Result<Option<String>, String> {
     let (send, receive) = tokio::sync::oneshot::channel();
-    let mut dialog = app.dialog().file().set_title("选择执行目录");
+    let mut dialog = app.dialog().file().set_title(title);
     if let Some(window) = app.get_webview_window("main") {
         dialog = dialog.set_parent(&window);
     }
     dialog.pick_folder(move |folder| {
-        let _ = send.send(folder);
+        if send.send(folder).is_err() {
+            eprintln!("Folder picker result arrived after the request closed.");
+        }
     });
     let folder = receive.await.map_err(|_| "文件夹选择窗口已关闭。")?;
     folder
@@ -657,4 +663,81 @@ mod tests {
             Some(1_048_576)
         );
     }
+}
+
+
+#[tauri::command]
+pub fn list_mcp_servers(state: State<'_, AppState>) -> Result<Vec<crate::mcp_registry::McpServerEntry>, String> {
+    state.with_db(|db| {
+        let root = crate::claude_sdk::config_root(db)?;
+        if let Err(error) = crate::claude_import::migrate_imported_mcp(db, &root) {
+            eprintln!("MCP migration: {error}");
+        }
+        db.list_mcp_servers()
+    })
+}
+
+#[tauri::command]
+pub fn save_mcp_server(state: State<'_, AppState>, input: crate::mcp_registry::McpServerInput) -> Result<crate::mcp_registry::McpServerEntry, String> {
+    state.with_db(|db| db.save_mcp_server(input))
+}
+
+#[tauri::command]
+pub fn delete_mcp_server(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.with_db(|db| db.delete_mcp_server(&id))
+}
+
+#[tauri::command]
+pub fn set_mcp_tool_policy(state: State<'_, AppState>, id: String, tool: String, policy: Option<crate::mcp_registry::ToolPolicy>) -> Result<crate::mcp_registry::McpServerEntry, String> {
+    state.with_db(|db| db.set_mcp_tool_policy(&id, tool, policy))
+}
+
+#[tauri::command]
+pub async fn test_mcp_server(state: State<'_, AppState>, id: String) -> Result<crate::mcp_registry::McpTestReport, String> {
+    let server = state.with_db(|db| db.mcp_probe_config(&id))?;
+    let report = server.probe().await;
+    state.with_db(|db| db.store_mcp_probe(&server, &report))?;
+    Ok(report)
+}
+
+use crate::skills_manager::{SkillEntry, SkillPreview, SkillsManager};
+use std::path::Path;
+
+fn skills<T>(state: State<'_, AppState>, action: impl FnOnce(SkillsManager<'_>) -> Result<T, String>) -> Result<T, String> {
+    state.with_db(|db| action(SkillsManager::new(&crate::claude_sdk::config_root(db)?)))
+}
+
+#[tauri::command]
+pub fn list_skills(state: State<'_, AppState>) -> Result<Vec<SkillEntry>, String> {
+    skills(state, |manager| manager.list_skills())
+}
+
+#[tauri::command]
+pub fn preview_skill_source(state: State<'_, AppState>, source_path: String) -> Result<SkillPreview, String> {
+    skills(state, |manager| manager.preview_skill_source(Path::new(&source_path)))
+}
+
+#[tauri::command]
+pub fn read_installed_skill(state: State<'_, AppState>, skill_id: String) -> Result<SkillPreview, String> {
+    skills(state, |manager| manager.read_installed_skill(&skill_id))
+}
+
+#[tauri::command]
+pub fn install_skill(state: State<'_, AppState>, source_path: String, enable: bool, overwrite: bool, review_token: String) -> Result<SkillEntry, String> {
+    skills(state, |manager| manager.install_skill(Path::new(&source_path), enable, overwrite, &review_token))
+}
+
+#[tauri::command]
+pub fn set_skill_enabled(state: State<'_, AppState>, skill_id: String, enabled: bool, review_token: Option<String>) -> Result<SkillEntry, String> {
+    skills(state, |manager| manager.set_skill_enabled(&skill_id, enabled, review_token.as_deref()))
+}
+
+#[tauri::command]
+pub fn delete_skill(state: State<'_, AppState>, skill_id: String) -> Result<(), String> {
+    skills(state, |manager| manager.delete_skill(&skill_id))
+}
+
+#[tauri::command]
+pub async fn choose_skill_directory(app: AppHandle) -> Result<Option<String>, String> {
+    choose_local_directory(app, "Skills").await
 }

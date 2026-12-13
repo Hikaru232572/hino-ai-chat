@@ -4253,3 +4253,100 @@
 .wb-undo-confirm button + button {
   margin-inline-start: 0.65rem;
 }
+
+
+/* Local extensions */
+.v2-extension-actions,
+.v2-extension-chip,
+.v2-extension-row {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+}
+.v2-extension-actions {
+  flex-wrap: wrap;
+}
+.v2-extension-chip {
+  gap: 0.3rem;
+}
+.v2-extension-row {
+  justify-content: space-between;
+}
+.v2-extension-row > span:first-child {
+  flex: 1;
+}
+.v2-extension-row select {
+  width: auto;
+  max-width: 53%;
+}
+.v2-extension-row small {
+  display: block;
+  margin-top: 0.2rem;
+  color: var(--ink-80);
+}
+.v2-extension-dot {
+  flex: none;
+  width: 0.45rem;
+  height: 0.45rem;
+  border-radius: 50%;
+  background: var(--stone);
+}
+.v2-extension-dot.ok {
+  background: var(--ink-80);
+}
+.v2-extension-dot.error {
+  background: var(--terracotta);
+}
+.v2-extension-form,
+.v2-extension-details[open],
+.v2-extension-status {
+  display: grid;
+  gap: 0.75rem;
+  min-width: 0;
+}
+fieldset.v2-extension-form {
+  border: 0;
+  margin: 0;
+  padding: 0;
+}
+.v2-extension-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(13rem, 100%), 1fr));
+  gap: 0.75rem;
+}
+.v2-extension-details summary {
+  cursor: pointer;
+  color: var(--ink-80);
+}
+.v2-extension-details[open] summary {
+  margin-bottom: 0.65rem;
+}
+.v2-extension-status {
+  border-block-start: 1px solid var(--hairline);
+  padding-block-start: 0.75rem;
+  color: var(--ink-80);
+}
+.v2-extension-form code,
+.v2-extension-status pre {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.v2-skill-source,
+.v2-skill-files {
+  overflow: auto;
+  background: var(--bg-washi);
+  border: 1px solid var(--hairline);
+  border-radius: 0.55rem;
+  margin: 0;
+  font-family: var(--font-mono);
+}
+.v2-skill-source {
+  max-height: 22rem;
+  padding: 0.8rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.v2-skill-files {
+  max-height: 8rem;
+  padding: 0.55rem 1.7rem;
+}

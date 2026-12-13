@@ -82,10 +82,11 @@ pub(crate) fn config_fingerprint(
 }
 
 pub(crate) fn turn_config_fingerprint(
-    root: &str, model: &crate::agent_models::RuntimeModel,
+    root: &str, model: &crate::agent_models::RuntimeModel, external_mcp: &Value,
 ) -> Result<String, String> {
     let base = config_fingerprint(root, model)?;
-    Ok(crate::memory::content_digest(&format!("{base}\0conversation-only")))
+    let binding = crate::memory::content_digest(&external_mcp.to_string());
+    Ok(crate::memory::content_digest(&format!("{base}\0conversation-only\0{binding}")))
 }
 
 fn excluded(key: &std::ffi::OsStr) -> bool {
@@ -357,7 +358,18 @@ fn turn_secrets(key: &str, config: &Value) -> Result<Vec<String>, String> {
 }
 
 pub(crate) fn redact(text: &str, secrets: &[String]) -> String {
-    secrets.iter().filter(|s| !s.is_empty()).fold(text.to_string(), |text, secret| text.replace(secret, "<redacted>"))
+    let mut rest = text;
+    let mut clean = String::new();
+    while let Some((start, len)) = secrets.iter().filter(|s| !s.is_empty())
+        .filter_map(|secret| rest.find(secret).map(|start| (start, secret.len())))
+        .min_by_key(|(start, len)| (*start, std::cmp::Reverse(*len)))
+    {
+        clean.push_str(&rest[..start]);
+        clean.push_str("<redacted>");
+        rest = &rest[start + len..];
+    }
+    clean.push_str(rest);
+    clean
 }
 
 async fn write_line(
@@ -595,10 +607,41 @@ async fn dispatch_bridge(
     undo: &mut crate::workspace_undo::WorkspaceUndoSession,
 ) -> Result<String, String> {
     let capture_pre_write = undo.mode() == crate::workspace_undo::UndoMode::Snapshot;
-    let root = state.with_db(|db| config_root(&db))?;
-    prepare_config_root(&root, workspace)?;
+    let (root, external, migration) = state.with_db(|db| {
+        let root = config_root(db)?;
+        let migration = crate::claude_import::migrate_imported_mcp(db, &root);
+        prepare_config_root(&root, workspace)?;
+        Ok((root, db.enabled_mcp_runtime_configs()?, migration))
+    })?;
+    if let Err(error) = migration {
+        on_event(DispatchEvent::Activity(&error))?;
+    }
     let root_text = root.to_string_lossy().into_owned();
-    let fingerprint = turn_config_fingerprint(&root_text, model)?;
+    let mut external_configs = serde_json::Map::new();
+    let mut tool_policies = serde_json::Map::new();
+    for server in &external {
+        use crate::mcp_registry::Transport;
+        let entry = &server.entry;
+        let config = match entry.transport {
+            Transport::Stdio => {
+                let mut config = json!({
+                    "type":"stdio","command":entry.command,"args":entry.args,"env":server.secrets.env
+                });
+                if !entry.cwd.is_empty() {
+                    config["cwd"] = json!(entry.cwd);
+                }
+                config
+            }
+            Transport::Http => json!({
+                "type": if entry.legacy_sse { "sse" } else { "http" },
+                "url": entry.url, "headers": server.secrets.headers,
+            }),
+        };
+        external_configs.insert(entry.slug.clone(), config);
+        tool_policies.insert(entry.slug.clone(), json!(entry.tool_policies));
+    }
+    let mut external_configs = Value::Object(external_configs);
+    let fingerprint = turn_config_fingerprint(&root_text, model, &external_configs)?;
     if state.with_db(|db| db.agent_config_changed(prepared, &fingerprint))? {
         on_event(DispatchEvent::ContextReset)?;
     }
@@ -623,6 +666,14 @@ async fn dispatch_bridge(
     let mut attachments = crate::attachment_agent::AttachmentTurn::new();
     let mut secrets = turn_secrets(&model.api_key, &bridge.config)?;
     secrets.push(local.1.to_string());
+    secrets.extend(external.iter().flat_map(|server| server.redactions()));
+    if external_configs["hino_memory"].is_null() {
+        external_configs["hino_memory"] = bridge.config["mcpServers"]["hino_memory"].clone();
+    } else {
+        return Err("MCP registry contains the reserved hino_memory name.".into());
+    }
+    let stdio_env: std::collections::BTreeMap<_, _> = crate::mcp_registry::SYSTEM_ENV.iter()
+        .filter_map(|key| std::env::var(key).ok().map(|value| (*key, value))).collect();
     let permission_mode = mode.sdk_mode();
     let config = json!({
         "type": "start",
@@ -639,7 +690,11 @@ async fn dispatch_bridge(
             .collect::<std::collections::HashMap<_, _>>(),
         "systemPromptAppend": system_prompt,
         "settings": settings,
-        "mcpServers": bridge.config["mcpServers"],
+        "mcpServers": external_configs,
+        "mcpToolPolicies": tool_policies,
+        "mcpSystemEnv": stdio_env,
+        "mcpRedactions": secrets,
+        "maxToolOutputBytes": crate::claude::MAX_BLOCK_TEXT_BYTES,
         "plugins": crate::claude_import::local_plugins(&root)?.iter()
             .map(|path| json!({"type": "local", "path": plain_path(path.clone())}))
             .collect::<Vec<_>>(),
@@ -801,6 +856,9 @@ async fn dispatch_bridge(
                         crate::stream_progress::StreamTick::Pause("approval"),
                     );
                     let mut request = permission_event(&value)?;
+                    if value["mcpPolicy"] == "ask" {
+                        request.action["require_each_time"] = json!(true);
+                    }
                     let kind = request.action["kind"].as_str().unwrap_or("").to_string();
                     let perm_tool_name = request.action["tool_name"].as_str().map(str::to_owned);
                     let perm_title = match kind.as_str() {
@@ -883,6 +941,19 @@ async fn dispatch_bridge(
                             return Err("Agent 使用的会话标识与已登记边界不符。".into());
                         }
                         registered = Some(session);
+                        for server in &external {
+                            let slug = &server.entry.slug;
+                            let status = message["mcp_servers"].as_array()
+                                .and_then(|servers| servers.iter().find(|server| server["name"].as_str() == Some(slug)))
+                                .and_then(|server| server["status"].as_str());
+                            match status {
+                                Some("connected") => {}
+                                Some(status) => on_event(DispatchEvent::Activity(
+                                    &redact(&format!("MCP {slug}: {status}"), &secrets)
+                                ))?,
+                                None => on_event(DispatchEvent::Activity(&format!("MCP {slug}: absent from SDK initialization")))?,
+                            }
+                        }
                     }
                     let activity = crate::claude::tool_activity(message);
                     let part = output.push(message.clone()).map_err(|e| redact(&e, &secrets))?;
@@ -898,13 +969,13 @@ async fn dispatch_bridge(
                         state.with_db(|db| {
                             db.validate_context(prepared).map_err(|e| e.to_string())
                         })?;
-                        on_event(DispatchEvent::Text(&part))?;
+                        on_event(DispatchEvent::Text(&redact(&part, &secrets)))?;
                     }
                     if let Some(activity) = activity {
                         state.with_db(|db| {
                             db.validate_context(prepared).map_err(|e| e.to_string())
                         })?;
-                        on_event(DispatchEvent::Activity(&activity))?;
+                        on_event(DispatchEvent::Activity(&redact(&activity, &secrets)))?;
                     }
                     if let Some(t) = tracker.as_mut() {
                         let (blocks, artifacts) = state.with_db(|db| {

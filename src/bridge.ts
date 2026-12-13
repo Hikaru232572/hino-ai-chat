@@ -29,6 +29,12 @@ import type {
   ImportPreview,
   ImportSelection,
   ImportReport,
+  McpServer,
+  McpServerInput,
+  McpTestReport,
+  McpPolicy,
+  SkillEntry,
+  SkillPreview,
   Snapshot,
   Theme,
   AgentPermissionMode,
@@ -250,6 +256,22 @@ export const bridge = {
     invoke<import("./types").AgentModelVerificationReport>("verify_agent_model_matrix", { modelId, probeVision }),
   testAgentModel: (modelId: string) =>
     invoke<string>("test_agent_model", { modelId }),
+  listMcpServers: () => invoke<McpServer[]>("list_mcp_servers"),
+  saveMcpServer: (input: McpServerInput) => invoke<McpServer>("save_mcp_server", { input }),
+  testMcpServer: (id: string) => invoke<McpTestReport>("test_mcp_server", { id }),
+  deleteMcpServer: (id: string) => invoke<void>("delete_mcp_server", { id }),
+  setMcpToolPolicy: (id: string, tool: string, policy: McpPolicy | null) =>
+    invoke<McpServer>("set_mcp_tool_policy", { id, tool, policy }),
+  listSkills: () => invoke<SkillEntry[]>("list_skills"),
+  previewSkillSource: (sourcePath: string) =>
+    invoke<SkillPreview>("preview_skill_source", { sourcePath }),
+  readInstalledSkill: (skillId: string) => invoke<SkillPreview>("read_installed_skill", { skillId }),
+  installSkill: (sourcePath: string, enable: boolean, overwrite: boolean, reviewToken: string) =>
+    invoke<SkillEntry>("install_skill", { sourcePath, enable, overwrite, reviewToken }),
+  setSkillEnabled: (skillId: string, enabled: boolean, reviewToken: string | null = null) =>
+    invoke<SkillEntry>("set_skill_enabled", { skillId, enabled, reviewToken }),
+  deleteSkill: (skillId: string) => invoke<void>("delete_skill", { skillId }),
+  chooseSkillDirectory: () => invoke<string | null>("choose_skill_directory"),
   previewClaudeImport: (source: string | null) =>
     invoke<ImportPreview>("preview_claude_import", { source }),
   importClaudeExtensions: (source: string | null, selection: ImportSelection) =>

@@ -8,6 +8,8 @@ import {
   Moon,
   Plus,
   Puzzle,
+  Cable,
+  BookOpen,
   Server,
   Sparkles,
   Sun,
@@ -36,11 +38,15 @@ import BaiShouSettings from "./BaiShouSettings";
 import ImportClaudeSettings from "./ImportClaudeSettings";
 import ModelBudget, { BudgetDefaultsPanel } from "./ModelBudget";
 import PluginManager from "./PluginManager";
+import McpSettings from "./McpSettings";
+import SkillsSettings from "./SkillsSettings";
 
 type SettingsView =
   | "appearance"
   | "providers"
   | "agent"
+  | "mcp"
+  | "skills"
   | "import"
   | "plugins"
   | "memory";
@@ -225,6 +231,19 @@ export default function Settings({
 
               <div className="v2-rail-group">
                 <span className="mono-label v2-rail-label">ECOSYSTEM</span>
+                {([
+                  ["mcp", Cable, "settings.navMcp"],
+                  ["skills", BookOpen, "settings.navSkills"],
+                ] as const).map(([item, Icon, label]) => (
+                  <button key={item} type="button"
+                    className={`v2-rail-item ${view === item ? "is-active" : ""}`}
+                    aria-current={view === item ? "page" : undefined}
+                    onClick={() => setView(item)}
+                  >
+                    <Icon size={15} />
+                    <span>{t(locale, label)}</span>
+                  </button>
+                ))}
                 <button
                   type="button"
                   className={`v2-rail-item ${view === "plugins" ? "is-active" : ""}`}
@@ -284,6 +303,8 @@ export default function Settings({
             </aside>
 
             <div className="v2-settings-stage">
+              {view === "mcp" && <McpSettings />}
+              {view === "skills" && <SkillsSettings />}
               {view === "appearance" && (
                 <section className="v2-settings-pane">
                   <div className="v2-pane-header">

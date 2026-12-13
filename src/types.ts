@@ -249,6 +249,7 @@ export interface ImportPreview {
 export interface ImportSelection {
   categories: string[];
   overwrite: boolean;
+  skillReviews?: Record<string, string>;
 }
 export interface ImportResult {
   category: string;
@@ -496,6 +497,7 @@ export type ToolPermissionAction =
       kind: "native_tool";
       tool_name: string;
       shell_outside_undo_scope?: boolean;
+      require_each_time?: boolean;
       input: Record<string, unknown>;
       tool_use_id?: string;
     }
@@ -736,4 +738,62 @@ export type BaiShouMemoryStoreResult =
 export interface BaiShouMemoryDeleteResult {
   deleted: true;
   memoryId: string;
+}
+
+
+export type McpPolicy = "allow" | "ask" | "deny";
+export type McpStatus = "untested" | "ok" | "error";
+export type McpTransport = "stdio" | "http";
+export interface McpTool {
+  name: string;
+  description: string;
+}
+export interface McpServer {
+  id: string;
+  slug: string;
+  name: string;
+  transport: McpTransport;
+  enabled: boolean;
+  command: string;
+  args: string[];
+  cwd: string;
+  url: string;
+  envKeys: string[];
+  headerKeys: string[];
+  legacySse?: boolean;
+  toolPolicies: Record<string, McpPolicy>;
+  cachedTools: McpTool[];
+  lastStatus: McpStatus;
+  lastError: string | null;
+  lastTestedAt: string | null;
+}
+export type McpServerInput = Pick<McpServer, "slug" | "name" | "transport" | "enabled" | "command" | "args" | "cwd" | "url"> & {
+  id?: string;
+  setEnv?: Record<string, string>;
+  removeEnvKeys?: string[];
+  setHeaders?: Record<string, string>;
+  removeHeaderKeys?: string[];
+};
+export interface McpTestReport {
+  status: "ok" | "error";
+  error: string | null;
+  tools: McpTool[];
+  testedAt: string;
+}
+export interface SkillEntry {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  source: string;
+  fileCount: number;
+  byteSize: number;
+  updatedAt: string;
+}
+export interface SkillPreview extends SkillEntry {
+  sourcePath: string;
+  markdown: string;
+  files: string[];
+  conflict: boolean;
+  reviewToken: string;
 }

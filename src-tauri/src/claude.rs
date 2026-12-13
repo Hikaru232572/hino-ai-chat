@@ -529,7 +529,7 @@ pub(crate) fn tool_activity(event: &Value) -> Option<String> {
     }
 }
 
-const MAX_BLOCK_TEXT_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_BLOCK_TEXT_BYTES: usize = 16 * 1024;
 const MAX_THINKING_BYTES: usize = 64 * 1024;
 const THINKING_FLUSH_INTERVAL: Duration = Duration::from_millis(350);
 
@@ -563,7 +563,7 @@ fn redact_json_value(value: &Value, secrets: &[String], max_str_bytes: usize) ->
         ),
         Value::Object(map) => Value::Object(
             map.iter()
-                .map(|(k, v)| (k.clone(), redact_json_value(v, secrets, max_str_bytes)))
+                .map(|(k, v)| (crate::claude_sdk::redact(k, secrets), redact_json_value(v, secrets, max_str_bytes)))
                 .collect(),
         ),
         other => other.clone(),

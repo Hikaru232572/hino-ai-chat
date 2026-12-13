@@ -288,6 +288,7 @@ export default function ToolPermissionCard() {
         )}
 
         {((action.kind === "native_tool" &&
+          !action.require_each_time &&
           !["Bash", "PowerShell", "powershell", "bash"].includes(
             action.tool_name,
           )) ||

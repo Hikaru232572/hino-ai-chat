@@ -17,6 +17,8 @@ pub mod claude_sdk;
 mod claude_files;
 mod claude_import;
 pub mod memory_mcp;
+pub mod mcp_registry;
+pub mod skills_manager;
 pub mod native;
 mod tool_permission;
 mod weather;
@@ -225,6 +227,18 @@ pub fn run() {
             commands::delete_conversation,
             commands::get_agent_workspace,
             commands::choose_workspace_directory,
+            commands::list_mcp_servers,
+            commands::save_mcp_server,
+            commands::test_mcp_server,
+            commands::delete_mcp_server,
+            commands::set_mcp_tool_policy,
+            commands::list_skills,
+            commands::preview_skill_source,
+            commands::read_installed_skill,
+            commands::install_skill,
+            commands::set_skill_enabled,
+            commands::delete_skill,
+            commands::choose_skill_directory,
             commands::set_agent_workspace,
             commands::save_provider,
             commands::delete_provider,

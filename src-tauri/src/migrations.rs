@@ -4,7 +4,7 @@ use rusqlite::{types::ValueRef, Connection, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-pub(crate) const CURRENT_SCHEMA: i64 = 34;
+pub(crate) const CURRENT_SCHEMA: i64 = 35;
 fn db_error(error: rusqlite::Error) -> String {
     #[cfg(debug_assertions)]
     {
@@ -437,6 +437,10 @@ fn migrate_to(c: &Connection, version: i64, path: Option<&Path>, target: i64) ->
         tx.prepare("SELECT b.memory_mode,c.session_kind,u.summary_json FROM bots b, conversations c, workspace_undo_records u LIMIT 0")
             .map_err(db_error)?;
     }
+    if version < 35 && target >= 35 {
+        tx.execute_batch(include_str!("../migrations/035_mcp_servers_and_tool_policies.sql"))
+            .map_err(db_error)?;
+    }
     integrity(&tx)?;
     if version == 1 {
         let invalid: i64 = tx
@@ -458,6 +462,18 @@ fn migrate_to(c: &Connection, version: i64, path: Option<&Path>, target: i64) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn upgrade_034_adds_mcp_registry_without_changing_existing_data() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(include_str!("../migrations/001_initial.sql")).unwrap();
+        migrate_to(&connection, 1, None, 34).unwrap();
+        connection.execute("INSERT INTO settings(key,value) VALUES('stage-c-fixture','preserved')", []).unwrap();
+        assert!(connection.prepare("SELECT id FROM mcp_servers").is_err());
+        upgrade(&connection, None).unwrap();
+        assert_eq!(connection.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), 35);
+        assert_eq!(connection.query_row("SELECT value FROM settings WHERE key='stage-c-fixture'", [], |row| row.get::<_, String>(0)).unwrap(), "preserved");
+        assert_eq!(connection.query_row("SELECT count(*) FROM mcp_servers", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+    }
     #[test]
     fn upgrade_032_preserves_old_model() {
         let c = Connection::open_in_memory().unwrap();

@@ -60,6 +60,8 @@ pub struct ImportSkip {
 pub struct ImportSelection {
     categories: Vec<String>,
     overwrite: bool,
+    #[serde(default)]
+    skill_reviews: std::collections::BTreeMap<String, String>,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -204,44 +206,46 @@ fn setting_items(source: &Path, root: &Path) -> (Vec<ImportItem>, Vec<ImportSkip
     (items, skipped)
 }
 
-fn mcp_items(source: &Path, root: &Path) -> (Vec<ImportItem>, Vec<ImportSkip>) {
+fn mcp_items(source: &Path, existing: &[crate::mcp_registry::McpServerEntry]) -> (Vec<ImportItem>, Vec<ImportSkip>) {
     let source_file = source
         .parent()
         .map(|home| home.join(".claude.json"))
         .unwrap_or_else(|| source.join(".claude.json"));
-    let Some(config) = source_file
-        .is_file()
-        .then(|| read_json(&source_file).ok())
-        .flatten()
-    else {
-        return (Vec::new(), Vec::new());
+    let config = match fs::symlink_metadata(&source_file) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return (vec![], vec![]),
+        Err(error) => return (vec![], vec![skip_from_path(&source_file, &error.to_string())]),
+        Ok(metadata) if metadata.file_type().is_symlink() || is_reparse(&metadata) => {
+            return (vec![], vec![skip_from_path(&source_file, "链接/重解析点，未读取")]);
+        }
+        Ok(_) => match read_json(&source_file) {
+            Ok(config) => config,
+            Err(error) => return (vec![], vec![skip_from_path(&source_file, &error)]),
+        },
     };
     let Some(servers) = config.get("mcpServers").and_then(Value::as_object) else {
         return (Vec::new(), Vec::new());
     };
-    let target_file = root.join(".claude.json");
-    let existing = target_file
-        .is_file()
-        .then(|| read_json(&target_file).ok())
-        .flatten();
-    let items = servers
-        .keys()
-        .map(|name| ImportItem {
-            name: name.clone(),
-            source: source_file.to_string_lossy().into_owned(),
-            target: target_file.to_string_lossy().into_owned(),
-            conflict: existing
-                .as_ref()
-                .and_then(|value| value.pointer("/mcpServers"))
-                .and_then(Value::as_object)
-                .is_some_and(|servers| servers.contains_key(name)),
-            kind: "merge".into(),
-        })
-        .collect();
-    let skipped = vec![skip_from_path(
+    let mut skipped = vec![skip_from_path(
         &source_file,
         "只读取 mcpServers，不复制登录态、项目记录等其余字段",
     )];
+    let items = servers.iter().filter_map(|(name, config)| {
+        let supported = match config.get("type") {
+            None => true,
+            Some(value) => matches!(value.as_str(), Some("stdio" | "http" | "sse")),
+        };
+        if !supported {
+            skipped.push(skip_from_path(&source_file, &format!("MCP {name} 的传输方式无法导入注册表（支持 stdio / HTTP / SSE）")));
+            return None;
+        }
+        Some(ImportItem {
+            name: name.clone(),
+            source: source_file.to_string_lossy().into_owned(),
+            target: "mcp_servers".into(),
+            conflict: existing.iter().any(|server| server.slug == *name),
+            kind: "merge".into(),
+        })
+    }).collect();
     (items, skipped)
 }
 
@@ -551,7 +555,7 @@ pub(crate) fn preview(db: &crate::db::Db, source: Option<&str>) -> Result<Import
     for (id, label) in CATEGORIES {
         let (items, more_skips) = match *id {
             "settings" => setting_items(&source, &root),
-            "mcp" => mcp_items(&source, &root),
+            "mcp" => mcp_items(&source, &db.list_mcp_servers()?),
             "plugins" => {
                 let mut items = Vec::new();
                 let mut skips = Vec::new();
@@ -774,60 +778,116 @@ fn write_settings(
 }
 
 fn write_mcp(
+    db: &crate::db::Db,
     source: &Path,
-    dest: &Path,
     overwrite: bool,
     results: &mut Vec<ImportResult>,
     skipped: &mut Vec<ImportSkip>,
 ) -> Result<(), String> {
-    let source_file = source
-        .parent()
-        .map(|home| home.join(".claude.json"))
-        .unwrap_or_else(|| source.join(".claude.json"));
-    if !source_file.is_file() {
-        return Ok(());
+    let source_file = source.parent().ok_or("Claude 配置源缺少父目录。")?.join(".claude.json");
+    match fs::symlink_metadata(&source_file) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("{}: {error}", source_file.display())),
+        Ok(metadata) if metadata.file_type().is_symlink() || is_reparse(&metadata) => {
+            return Err(format!("MCP 导入源是链接或重解析点：{}", source_file.display()));
+        }
+        Ok(_) => {}
     }
     let incoming = read_json(&source_file)?;
-    let Some(servers) = incoming.get("mcpServers").and_then(Value::as_object) else {
-        return Ok(());
-    };
-    let mut existing = if dest.is_file() {
-        read_json(dest)?
-    } else {
-        Value::Object(Map::new())
-    };
-    let object = existing
-        .as_object_mut()
-        .ok_or("Hino 配置根 .claude.json 不是 JSON 对象。")?;
-    let target_servers = object
-        .entry("mcpServers")
-        .or_insert_with(|| Value::Object(Map::new()));
-    if !target_servers.is_object() {
-        return Err("Hino 配置根 mcpServers 不是 JSON 对象。".into());
-    }
-    let target_servers = target_servers.as_object_mut().expect("checked object");
+    let Some(servers) = incoming.get("mcpServers") else { return Ok(()) };
+    let servers = servers.as_object().ok_or("Claude mcpServers 不是 JSON 对象。")?;
+    import_mcp_entries(db, &source_file, servers, overwrite, results, skipped)
+}
+
+fn import_mcp_entries(
+    db: &crate::db::Db,
+    source_file: &Path,
+    servers: &Map<String, Value>,
+    overwrite: bool,
+    results: &mut Vec<ImportResult>,
+    skipped: &mut Vec<ImportSkip>,
+) -> Result<(), String> {
+    let existing = db.list_mcp_servers()?;
     for (name, config) in servers {
-        let conflict = target_servers.contains_key(name);
-        if conflict && !overwrite {
-            skipped.push(skip_from_path(
-                &dest,
-                &format!("同名 MCP 服务 {name} 已存在，未覆盖"),
-            ));
+        let old = existing.iter().find(|entry| entry.slug == *name);
+        if old.is_some() && !overwrite {
+            skipped.push(skip_from_path(source_file, &format!("同名 MCP 服务 {name} 已存在，未覆盖")));
             continue;
         }
-        target_servers.insert(name.clone(), config.clone());
+        let mut fields = config.as_object().ok_or("Claude MCP 服务配置不是 JSON 对象。")?.clone();
+        let transport = match fields.remove("type") {
+            Some(value) => value,
+            None => Value::String("stdio".into()),
+        };
+        if !matches!(transport.as_str(), Some("stdio" | "http" | "sse")) {
+            skipped.push(skip_from_path(source_file, &format!("MCP {name} 的传输方式无法导入注册表（支持 stdio / HTTP / SSE）")));
+            continue;
+        }
+        fields.insert("id".into(), serde_json::json!(old.map(|server| &server.id)));
+        fields.insert("slug".into(), serde_json::json!(name));
+        fields.insert("name".into(), serde_json::json!(name));
+        let legacy_sse = transport == "sse";
+        fields.insert("transport".into(), if legacy_sse { Value::String("http".into()) } else { transport });
+        fields.insert("enabled".into(), serde_json::json!(old.is_none_or(|server| server.enabled)));
+        if let Some(env) = fields.remove("env") {
+            fields.insert("setEnv".into(), env);
+        }
+        if let Some(headers) = fields.remove("headers") {
+            fields.insert("setHeaders".into(), headers);
+        }
+        fields.retain(|key, _| ["id", "slug", "name", "transport", "enabled", "command", "args", "cwd", "url",
+            "setEnv", "setHeaders"].contains(&key.as_str()));
+        let mut input: crate::mcp_registry::McpServerInput = serde_json::from_value(Value::Object(fields))
+            .map_err(|error| format!("MCP {name} 的配置格式无效（行 {}，列 {}）。", error.line(), error.column()))?;
+        input.legacy_sse = Some(legacy_sse);
+        let saved = db.save_mcp_server(input)?;
         results.push(ImportResult {
             category: "mcp".into(),
             name: name.clone(),
-            action: if conflict { "overwritten" } else { "imported" }.into(),
-            target: dest.to_string_lossy().into_owned(),
+            action: if old.is_some() { "overwritten" } else { "imported" }.into(),
+            target: saved.id,
         });
     }
-    fs::write(
-        dest,
-        serde_json::to_vec_pretty(&existing).map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| format!("无法写入 {}：{error}", dest.display()))
+    Ok(())
+}
+
+pub(crate) fn migrate_imported_mcp(db: &crate::db::Db, root: &Path) -> Result<(), String> {
+    use std::io::Write;
+    let path = root.join(".claude.json");
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+        Ok(metadata) if metadata.file_type().is_symlink() || is_reparse(&metadata) => {
+            return Err(format!("MCP 配置文件是链接或重解析点：{}", path.display()));
+        }
+        Ok(_) => {}
+    }
+    let mut config = read_json(&path)?;
+    let Some(servers) = config.get("mcpServers") else { return Ok(()) };
+    let servers = servers.as_object().ok_or("Hino mcpServers 不是 JSON 对象。")?;
+    let mut imported = Vec::new();
+    let mut skipped = Vec::new();
+    let result = import_mcp_entries(db, &path, servers, false, &mut imported, &mut skipped);
+    let registered = db.list_mcp_servers()?;
+    let pending: Map<String, Value> = servers.iter()
+        .filter(|(slug, _)| !registered.iter().any(|server| server.slug == **slug))
+        .map(|(slug, server)| (slug.clone(), server.clone()))
+        .collect();
+    if pending.len() != servers.len() {
+        config["mcpServers"] = Value::Object(pending);
+        let mut next = tempfile::NamedTempFile::new_in(root)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        next.write_all(&serde_json::to_vec_pretty(&config).map_err(|error| error.to_string())?)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        next.as_file().sync_all().map_err(|error| format!("{}: {error}", path.display()))?;
+        next.persist(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    }
+    result?;
+    let pending = config["mcpServers"].as_object().ok_or("Hino mcpServers 不是 JSON 对象。")?;
+    if !pending.is_empty() {
+        return Err(format!("以下旧 MCP 配置无法迁入加密注册表：{}", pending.keys().cloned().collect::<Vec<_>>().join(", ")));
+    }
+    Ok(())
 }
 
 fn inventory(root: &Path) -> WrittenInventory {
@@ -907,11 +967,34 @@ pub(crate) fn import(
     fs::create_dir_all(&root).map_err(|error| format!("无法创建配置目录：{error}"))?;
     let mut results = Vec::new();
     let mut skipped = Vec::new();
+    let skills = crate::skills_manager::SkillsManager::new(&root);
     for (id, _) in CATEGORIES {
         if !selection.categories.iter().any(|selected| selected == id) {
             continue;
         }
         match *id {
+            "skills" => {
+                let items = directory_items(id, &source, &root, &mut skipped);
+                let mut reviewed = Vec::new();
+                for item in items {
+                    let preview = skills.preview_skill_source(Path::new(&item.source))?;
+                    if preview.conflict && !selection.overwrite {
+                        skipped.push(skip_from_path(Path::new(&item.source), "同名 Skill 已存在，未覆盖"));
+                        continue;
+                    }
+                    let receipt = selection.skill_reviews.get(&item.source)
+                        .filter(|receipt| *receipt == &preview.review_token)
+                        .ok_or_else(|| format!("请先审阅完整 Skill 原文：{}", item.source))?;
+                    reviewed.push((item, preview.conflict, receipt));
+                }
+                for (item, conflict, receipt) in reviewed {
+                    skills.install_skill(Path::new(&item.source), true, selection.overwrite, receipt)?;
+                    results.push(ImportResult {
+                        category: "skills".into(), name: item.name, target: item.target,
+                        action: if conflict { "overwritten" } else { "imported" }.into(),
+                    });
+                }
+            }
             "settings" => write_settings(
                 &source,
                 &root.join("settings.json"),
@@ -919,13 +1002,7 @@ pub(crate) fn import(
                 &mut results,
                 &mut skipped,
             )?,
-            "mcp" => write_mcp(
-                &source,
-                &root.join(".claude.json"),
-                selection.overwrite,
-                &mut results,
-                &mut skipped,
-            )?,
+            "mcp" => write_mcp(db, &source, selection.overwrite, &mut results, &mut skipped)?,
             "claudeMd" => {
                 let file = source.join("CLAUDE.md");
                 let dest = root.join("CLAUDE.md");
@@ -1032,7 +1109,7 @@ pub(crate) fn import(
     Ok(ImportReport {
         imported: results,
         skipped,
-        written: inventory(&root),
+        written: WrittenInventory { mcp: db.list_mcp_servers()?.len(), ..inventory(&root) },
     })
 }
 
@@ -1118,6 +1195,13 @@ mod tests {
                     "plugins".into(),
                 ],
                 overwrite: false,
+                skill_reviews: {
+                    let source = source.join("skills").join("demo");
+                    let root = config_root(&db).unwrap();
+                    let preview = crate::skills_manager::SkillsManager::new(&root)
+                        .preview_skill_source(&source).unwrap();
+                    [(source.to_string_lossy().into_owned(), preview.review_token)].into()
+                },
             },
         )
         .unwrap();
@@ -1133,14 +1217,41 @@ mod tests {
         for key in ["env", "apiKeyHelper", "model"] {
             assert!(target_settings.get(key).is_none(), "leaked {key}");
         }
-        let target_config: Value =
-            serde_json::from_str(&fs::read_to_string(root.join(".claude.json")).unwrap()).unwrap();
-        assert!(target_config.pointer("/mcpServers/fixture").is_some());
-        assert!(target_config.get("projects").is_none());
+        let servers = db.list_mcp_servers().unwrap();
+        assert_eq!(servers[0].slug, "fixture");
+        assert_eq!(servers[0].env_keys, ["TOKEN"]);
+        assert!(!root.join(".claude.json").exists());
+        assert!(!serde_json::to_string(&servers).unwrap().contains("secret"));
         assert_eq!(
             source_before,
             fs::read_to_string(source.join("settings.json")).unwrap()
         );
+    }
+
+    #[test]
+    fn old_user_mcp_moves_to_dpapi_registry_and_preserves_other_native_config() {
+        let (_temp, db) = fixture();
+        let root = config_root(&db).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join(".claude.json");
+        fs::write(&path, r#"{
+            "hasCompletedOnboarding":true,
+            "mcpServers":{
+                "old-stdio":{"command":"node","env":{"TOKEN":"fixture-stdio"}},
+                "old-sse":{"type":"sse","url":"https://example.test/sse","headers":{"Authorization":"Bearer fixture-sse"}}
+            }
+        }"#).unwrap();
+        migrate_imported_mcp(&db, &root).unwrap();
+        migrate_imported_mcp(&db, &root).unwrap();
+        let config = read_json(&path).unwrap();
+        assert_eq!(config["hasCompletedOnboarding"], true);
+        assert_eq!(config["mcpServers"], serde_json::json!({}));
+        let servers = db.enabled_mcp_runtime_configs().unwrap();
+        assert_eq!(servers.len(), 2);
+        assert!(servers.iter().any(|server| server.entry.slug == "old-stdio"
+            && server.secrets.env["TOKEN"] == "fixture-stdio"));
+        assert!(servers.iter().any(|server| server.entry.legacy_sse
+            && server.secrets.headers["authorization"] == "Bearer fixture-sse"));
     }
 
     #[test]
@@ -1162,7 +1273,7 @@ mod tests {
             plugins.insert(format!("{name}@fixture"), serde_json::json!([{"scope":"user","installPath":payload}]));
             plugins.insert("outside@fixture".into(), serde_json::json!([{"scope":"user","installPath":temp.path()}]));
             fs::write(source.join("plugins/installed_plugins.json"), serde_json::to_vec(&serde_json::json!({"version":2,"plugins":plugins})).unwrap()).unwrap();
-            let report = import(&db, Some(&source.to_string_lossy()), ImportSelection { categories:vec!["plugins".into()], overwrite:false }).unwrap();
+            let report = import(&db, Some(&source.to_string_lossy()), ImportSelection { categories:vec!["plugins".into()], overwrite:false, skill_reviews: Default::default() }).unwrap();
             assert!(report.skipped.iter().any(|s| s.reason.contains("选定源目录之外")));
         }
         let root = db.claude_config_root().unwrap();
@@ -1200,6 +1311,7 @@ mod tests {
             ImportSelection {
                 categories: vec!["plugins".into()],
                 overwrite: false,
+                skill_reviews: Default::default(),
             },
         )
         .unwrap();
