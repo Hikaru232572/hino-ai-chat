@@ -21,7 +21,9 @@
   --font-mono:
     "Cascadia Mono", "IBM Plex Mono", Consolas, ui-monospace, monospace;
 
-  /* V2 Washi Light Palette + Frosted Glass Layers */
+  /* V2 Washi Light Palette + 3-Tier Architectural Surface Hierarchy */
+  --bg-shell: #efece5;
+  --bg-stage: #faf8f4;
   --bg-washi: #f7f5f0;
   --bg-washi-85: rgba(247, 245, 240, 0.84);
   --bg-glass: rgba(255, 254, 250, 0.78);
@@ -88,11 +90,13 @@
 }
 
 :root[data-theme="dark"] {
-  /* V2 Warm Charcoal Dark Palette + Smoked Glass */
+  /* V2 Warm Charcoal Dark Palette + 3-Tier Architectural Surface Hierarchy */
+  --bg-shell: #11100f;
+  --bg-stage: #191816;
   --bg-washi: #171614;
   --bg-washi-85: rgba(23, 22, 20, 0.84);
   --bg-glass: rgba(33, 32, 29, 0.78);
-  --bg-card: #21201d;
+  --bg-card: #22201d;
   --bg-card-90: rgba(33, 32, 29, 0.92);
   --bg-stone: #2a2824;
   --bg-term: #1c1b18;

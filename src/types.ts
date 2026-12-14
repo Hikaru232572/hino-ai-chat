@@ -959,3 +959,45 @@ export interface SkillPreview extends SkillEntry {
   conflict: boolean;
   reviewToken: string;
 }
+export interface SdkUpdateStatus {
+  bundledVersion: string;
+  activeVersion: string;
+  activeSource: "bundled" | "override" | string;
+  installedOverrides: string[];
+  latestVersion: string | null;
+  hasUpdate: boolean;
+  lastCheckedAt: string | null;
+  lastFallbackReason: string | null;
+}
+export interface SdkUpdateProgress {
+  stage: "checking" | "downloading" | "verifying" | "ready" | "failed" | string;
+  percent: number;
+  message: string;
+  version: string | null;
+}
+export interface AppUpdateConfig {
+  githubRepo: string;
+  mirrorPrefix: string;
+  autoCheckOnStart: boolean;
+}
+export interface AppUpdateCheckResult {
+  state: "unconfigured" | "upToDate" | "updateAvailable" | string;
+  currentVersion: string;
+  latestVersion: string | null;
+  releaseName: string | null;
+  releaseNotes: string | null;
+  publishedAt: string | null;
+  releaseUrl: string | null;
+  assetName: string | null;
+  assetUrl: string | null;
+  assetSize: number | null;
+  sha256: string | null;
+  checkedAt: string | null;
+}
+export interface AppUpdateDownloadProgress {
+  stage: "downloading" | "verifying" | "launching" | "failed" | string;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  percent: number;
+  message: string;
+}

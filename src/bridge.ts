@@ -47,6 +47,11 @@ import type {
   McpPolicy,
   SkillEntry,
   SkillPreview,
+  SdkUpdateStatus,
+  SdkUpdateProgress,
+  AppUpdateConfig,
+  AppUpdateCheckResult,
+  AppUpdateDownloadProgress,
   Snapshot,
   Theme,
   AgentPermissionMode,
@@ -461,4 +466,39 @@ export const bridge = {
   onBrowserFrame: (callback: (frame: BrowserFrame | null) => void) =>
     listen<BrowserFrame | null>("browser:frame", ({ payload }) => callback(payload)),
   onBrowserArtifact: (callback: () => void) => listen<Artifact>("browser:artifact", callback),
+  getSdkUpdateStatus: () =>
+    desktop ? invoke<SdkUpdateStatus>("get_sdk_update_status") : Promise.resolve(null),
+  checkSdkUpdate: () =>
+    desktop ? invoke<SdkUpdateStatus>("check_sdk_update") : Promise.resolve(null),
+  installSdkUpdate: (onEvent: (progress: SdkUpdateProgress) => void) => {
+    const onProgress = new Channel<SdkUpdateProgress>();
+    onProgress.onmessage = onEvent;
+    return invoke<SdkUpdateStatus>("install_sdk_update", { onProgress });
+  },
+  rollbackSdkToBundled: () =>
+    desktop ? invoke<SdkUpdateStatus>("rollback_sdk_to_bundled") : Promise.resolve(null),
+  getAppUpdateConfig: () =>
+    desktop ? invoke<AppUpdateConfig>("get_app_update_config") : Promise.resolve(null),
+  saveAppUpdateConfig: (input: AppUpdateConfig) =>
+    invoke<AppUpdateConfig>("save_app_update_config", { input }),
+  checkAppUpdate: () =>
+    desktop ? invoke<AppUpdateCheckResult>("check_app_update") : Promise.resolve(null),
+  downloadAndInstallAppUpdate: (
+    params: {
+      assetUrl: string;
+      assetName: string;
+      expectedSha256: string | null;
+      version: string;
+    },
+    onEvent: (progress: AppUpdateDownloadProgress) => void,
+  ) => {
+    const onProgress = new Channel<AppUpdateDownloadProgress>();
+    onProgress.onmessage = onEvent;
+    return invoke<string>("download_and_install_app_update", {
+      ...params,
+      onProgress,
+    });
+  },
+  openExternalUrl: (url: string) =>
+    desktop ? invoke<void>("open_external_url", { url }) : Promise.resolve(),
 };

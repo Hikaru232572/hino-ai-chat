@@ -46,7 +46,6 @@ import {
   retryableAttachmentTurn,
 } from "./state/attachments";
 import { draftKey, useChat } from "./state/chat";
-import { useAmbientAtmosphere } from "./state/ambientAtmosphere";
 import { t } from "./i18n/messages";
 import { applyDocumentLocale, useLocale } from "./state/locale";
 import { useWorkbench } from "./state/workbench";
@@ -87,7 +86,6 @@ function readInitialSidebarWidth(): number {
 export default function App() {
   const s = useChat();
   const locale = useLocale((st) => st.locale);
-  const canvasTexture = useAmbientAtmosphere((st) => st.texture);
   useEffect(() => {
     applyDocumentLocale(locale);
   }, [locale]);
@@ -542,7 +540,7 @@ export default function App() {
         />
 
         <main
-          className={`v2-center-stage main-panel ${messages.length ? "has-messages" : "is-empty"} ${!appearance.activeAppearance ? `texture-${canvasTexture}` : ""}`}
+          className={`v2-center-stage main-panel ${messages.length ? "has-messages" : "is-empty"}`}
           inert={sidebarOverlay}
         >
           {!desktop && (

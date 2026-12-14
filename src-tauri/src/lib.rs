@@ -15,6 +15,8 @@ pub mod magpie_state;
 pub mod magpie;
 pub mod claude;
 pub mod claude_sdk;
+pub mod sdk_updater;
+pub mod app_updater;
 mod claude_files;
 mod claude_import;
 pub mod memory_mcp;
@@ -352,6 +354,15 @@ pub fn run() {
             memory::history_commands::history_source,
             memory::history_commands::memory_remote_authorization,
             memory::history_commands::set_memory_chat_authorization,
+            commands::get_sdk_update_status,
+            commands::check_sdk_update,
+            commands::install_sdk_update,
+            commands::rollback_sdk_to_bundled,
+            commands::get_app_update_config,
+            commands::save_app_update_config,
+            commands::check_app_update,
+            commands::download_and_install_app_update,
+            commands::open_external_url,
         ])
         .build(context)
         .expect("hino AI Chat could not start");

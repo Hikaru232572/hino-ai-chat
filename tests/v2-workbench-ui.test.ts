@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import ContextNotice from "../src/components/ContextNotice";
 import MagpieSettings from "../src/components/MagpieSettings";
+import UpdateSettings from "../src/components/UpdateSettings";
 import ComposerUsageWidgets, {
   formatCompactTokens,
   formatExactTokens,
@@ -486,7 +487,7 @@ describe("V2 Editorial Workbench UI components", () => {
     expect(html).not.toContain("magpie-card");
   });
 
-  it("switches composer warm rim glow and canvas texture modes cleanly", () => {
+  it("switches composer warm rim glow modes cleanly", () => {
     useAmbientAtmosphere.getState().setMode("amber");
     expect(useAmbientAtmosphere.getState().mode).toBe("amber");
     useAmbientAtmosphere.getState().setMode("sunset");
@@ -494,13 +495,48 @@ describe("V2 Editorial Workbench UI components", () => {
     useAmbientAtmosphere.getState().setMode("off");
     expect(useAmbientAtmosphere.getState().mode).toBe("off");
     useAmbientAtmosphere.getState().setMode("amber");
+  });
 
-    useAmbientAtmosphere.getState().setTexture("washi");
-    expect(useAmbientAtmosphere.getState().texture).toBe("washi");
-    useAmbientAtmosphere.getState().setTexture("grain");
-    expect(useAmbientAtmosphere.getState().texture).toBe("grain");
-    useAmbientAtmosphere.getState().setTexture("none");
-    expect(useAmbientAtmosphere.getState().texture).toBe("none");
-    useAmbientAtmosphere.getState().setTexture("washi");
+  it("renders UpdateSettings for SDK override/rollback and GitHub Releases update states", () => {
+    const html = renderToStaticMarkup(
+      createElement(UpdateSettings, {
+        initialSdkStatus: {
+          bundledVersion: "0.3.317",
+          activeVersion: "0.3.320",
+          activeSource: "override",
+          installedOverrides: ["0.3.320"],
+          latestVersion: "0.3.325",
+          hasUpdate: true,
+          lastCheckedAt: "2026-12-14T08:00:00Z",
+          lastFallbackReason: null,
+        },
+        initialAppConfig: {
+          githubRepo: "hikaru/hino-ai-chat",
+          mirrorPrefix: "",
+          autoCheckOnStart: true,
+        },
+        initialAppCheck: {
+          state: "updateAvailable",
+          currentVersion: "0.4.0",
+          latestVersion: "0.5.0",
+          releaseName: "Hino V2.1",
+          releaseNotes: "Polish and updater support",
+          publishedAt: "2026-12-20T00:00:00Z",
+          releaseUrl: "https://github.com/hikaru/hino-ai-chat/releases/tag/v0.5.0",
+          assetName: "hino AI Chat_0.5.0_x64-setup.exe",
+          assetUrl: "https://github.com/hikaru/hino-ai-chat/releases/download/v0.5.0/setup.exe",
+          assetSize: 380 * 1024 * 1024,
+          sha256: null,
+          checkedAt: "2026-12-20T01:00:00Z",
+        },
+      }),
+    );
+    expect(html).toContain("版本与更新中心");
+    expect(html).toContain("已热更新");
+    expect(html).toContain("下载体检并更新");
+    expect(html).toContain("恢复出厂稳定版");
+    expect(html).toContain("发现新版本");
+    expect(html).toContain("下载并无损升级");
+    expect(html).toContain("hikaru/hino-ai-chat");
   });
 });

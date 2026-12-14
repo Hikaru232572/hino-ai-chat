@@ -43,6 +43,23 @@ export interface MessageListProps {
   onRetryTurn: (userId: string) => void;
 }
 
+function formatWelcomeEyebrow(locale: "zh-CN" | "ja" | "en", now: Date): string {
+  const month = now.getMonth() + 1;
+  const day = now.getDate();
+  const weekday = now.getDay();
+  if (locale === "ja") {
+    const days = ["日曜日", "月曜日", "火曜日", "水曜日", "木曜日", "金曜日", "土曜日"];
+    return `${month}月${day}日 · ${days[weekday]}`;
+  }
+  if (locale === "en") {
+    const months = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
+    const days = ["SUNDAY", "MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY"];
+    return `${months[now.getMonth()]} ${day} · ${days[weekday]}`;
+  }
+  const days = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
+  return `${month}月${day}日 · ${days[weekday]}`;
+}
+
 export default function MessageList({
   scrollerRef,
   messages,
@@ -78,6 +95,7 @@ export default function MessageList({
     greetingSeed,
     displayName,
   );
+  const dateEyebrow = formatWelcomeEyebrow(locale, new Date());
   const nameIsLatin = /^[A-Za-z0-9\s._'-]+$/.test(greeting.name);
   const isHino = currentBotId === "hino";
 
@@ -96,13 +114,23 @@ export default function MessageList({
             <div className="v2-welcome-stage">
               <div className="v2-welcome-orb-wrap">
                 {isHino ? (
-                  <LivingOrb size="welcome" active={isRunning} />
+                  <>
+                    <LivingOrb size="welcome" active={isRunning} />
+                    <span className="v2-welcome-orb-shadow" aria-hidden="true" />
+                  </>
                 ) : currentBot ? (
                   <BotAvatar bot={currentBot} large />
                 ) : (
-                  <LivingOrb size="welcome" active={isRunning} />
+                  <>
+                    <LivingOrb size="welcome" active={isRunning} />
+                    <span className="v2-welcome-orb-shadow" aria-hidden="true" />
+                  </>
                 )}
               </div>
+
+              <span className="mono-label v2-welcome-eyebrow">
+                {dateEyebrow}
+              </span>
 
               <h1 className="v2-welcome-title prompt-serif">
                 {isHino ? (

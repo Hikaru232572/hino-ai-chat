@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import {
+  ArrowUpCircle,
   Brain,
   Check,
   Download,
@@ -34,7 +35,6 @@ import {
 } from "../state/orbAppearance";
 import {
   useAmbientAtmosphere,
-  type CanvasTextureMode,
   type ComposerGlowMode,
 } from "../state/ambientAtmosphere";
 import { transitionTheme } from "../utils/themeTransition";
@@ -48,6 +48,7 @@ import PluginManager from "./PluginManager";
 import McpSettings from "./McpSettings";
 import SkillsSettings from "./SkillsSettings";
 import AutomationSettings from "./AutomationSettings";
+import UpdateSettings from "./UpdateSettings";
 
 type SettingsView =
   | "appearance"
@@ -58,6 +59,7 @@ type SettingsView =
   | "automations"
   | "import"
   | "plugins"
+  | "updates"
   | "memory";
 
 const blank = (): ProviderInput => ({
@@ -118,8 +120,6 @@ export default function Settings({
   const setDoubleClickCycle = useOrbAppearance((s) => s.setDoubleClickCycle);
   const ambientMode = useAmbientAtmosphere((s) => s.mode);
   const setAmbientMode = useAmbientAtmosphere((s) => s.setMode);
-  const canvasTexture = useAmbientAtmosphere((s) => s.texture);
-  const setCanvasTexture = useAmbientAtmosphere((s) => s.setTexture);
   const [view, setView] = useState<SettingsView>(initialView);
   const [input, setInput] = useState<ProviderInput>(blank);
   const [error, setError] = useState("");
@@ -301,6 +301,15 @@ export default function Settings({
                   <Download size={15} />
                   <span>{t(locale, "settings.navImport")}</span>
                 </button>
+                <button
+                  type="button"
+                  className={`v2-rail-item ${view === "updates" ? "is-active" : ""}`}
+                  aria-current={view === "updates" ? "page" : undefined}
+                  onClick={() => setView("updates")}
+                >
+                  <ArrowUpCircle size={15} />
+                  <span>{t(locale, "settings.navUpdates")}</span>
+                </button>
               </div>
 
               {(providers.length > 0 || view === "providers") && (
@@ -345,6 +354,7 @@ export default function Settings({
               {view === "mcp" && <McpSettings />}
               {view === "skills" && <SkillsSettings />}
               {view === "automations" && <AutomationSettings onOpen={onOpenAutomationConversation} />}
+              {view === "updates" && <UpdateSettings />}
               {view === "appearance" && (
                 <section className="v2-settings-pane">
                   <div className="v2-pane-header">
@@ -406,7 +416,7 @@ export default function Settings({
                     })}
                   </div>
 
-                  {/* Composer Rim Glow & Canvas Texture Controls */}
+                  {/* Composer Rim Glow Control */}
                   <div className="v2-form-card v2-core-model-card">
                     <div className="v2-core-model-row">
                       <div className="v2-core-model-copy">
@@ -433,35 +443,6 @@ export default function Settings({
                             onClick={() => setAmbientMode(modeKey)}
                           >
                             {modeLabel}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                    <div className="v2-core-model-row v2-setting-divider">
-                      <div className="v2-core-model-copy">
-                        <strong>{t(locale, "settings.textureLabel")}</strong>
-                        <small>{t(locale, "settings.textureSub")}</small>
-                      </div>
-                      <div
-                        className="v2-segmented v2-ambient-segmented"
-                        role="group"
-                        aria-label={t(locale, "settings.textureLabel")}
-                      >
-                        {(
-                          [
-                            ["washi", t(locale, "settings.textureDots")],
-                            ["grain", t(locale, "settings.textureWashi")],
-                            ["none", t(locale, "settings.textureNone")],
-                          ] as [CanvasTextureMode, string][]
-                        ).map(([texKey, texLabel]) => (
-                          <button
-                            key={texKey}
-                            type="button"
-                            className={`v2-seg-btn ${canvasTexture === texKey ? "is-active" : ""}`}
-                            aria-pressed={canvasTexture === texKey}
-                            onClick={() => setCanvasTexture(texKey)}
-                          >
-                            {texLabel}
                           </button>
                         ))}
                       </div>

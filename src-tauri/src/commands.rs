@@ -866,3 +866,93 @@ pub fn delete_skill(state: State<'_, AppState>, skill_id: String) -> Result<(), 
 pub async fn choose_skill_directory(app: AppHandle) -> Result<Option<String>, String> {
     choose_local_directory(app, "Skills").await
 }
+
+#[tauri::command]
+pub fn get_sdk_update_status(
+    state: State<'_, AppState>,
+) -> Result<crate::sdk_updater::SdkUpdateStatus, String> {
+    state.with_db(crate::sdk_updater::sdk_update_status)
+}
+
+#[tauri::command]
+pub async fn check_sdk_update(
+    state: State<'_, AppState>,
+) -> Result<crate::sdk_updater::SdkUpdateStatus, String> {
+    crate::sdk_updater::check_sdk_update(&state).await
+}
+
+#[tauri::command]
+pub async fn install_sdk_update(
+    state: State<'_, AppState>,
+    on_progress: Channel<crate::sdk_updater::SdkUpdateProgress>,
+) -> Result<crate::sdk_updater::SdkUpdateStatus, String> {
+    crate::sdk_updater::install_sdk_update(&state, move |progress| {
+        let _ = on_progress.send(progress);
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn rollback_sdk_to_bundled(
+    state: State<'_, AppState>,
+) -> Result<crate::sdk_updater::SdkUpdateStatus, String> {
+    crate::sdk_updater::rollback_sdk_to_bundled(&state)
+}
+
+#[tauri::command]
+pub fn get_app_update_config(
+    state: State<'_, AppState>,
+) -> Result<crate::app_updater::AppUpdateConfig, String> {
+    state.with_db(crate::app_updater::load_app_update_config)
+}
+
+#[tauri::command]
+pub fn save_app_update_config(
+    state: State<'_, AppState>,
+    input: crate::app_updater::AppUpdateConfig,
+) -> Result<crate::app_updater::AppUpdateConfig, String> {
+    state.with_db(|db| crate::app_updater::save_app_update_config(db, input))
+}
+
+#[tauri::command]
+pub async fn check_app_update(
+    state: State<'_, AppState>,
+) -> Result<crate::app_updater::AppUpdateCheckResult, String> {
+    crate::app_updater::check_app_update(&state).await
+}
+
+#[tauri::command]
+pub async fn download_and_install_app_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    asset_url: String,
+    asset_name: String,
+    expected_sha256: Option<String>,
+    version: String,
+    on_progress: Channel<crate::app_updater::AppUpdateDownloadProgress>,
+) -> Result<String, String> {
+    crate::app_updater::download_and_install_app_update(
+        &app,
+        &state,
+        asset_url,
+        asset_name,
+        expected_sha256,
+        version,
+        move |progress| {
+            let _ = on_progress.send(progress);
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+pub fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let parsed = url::Url::parse(url.trim()).map_err(|_| "无效的链接地址。".to_string())?;
+    if parsed.scheme() != "https" {
+        return Err("仅允许打开 HTTPS 链接。".into());
+    }
+    app.opener()
+        .open_url(parsed.as_str(), None::<&str>)
+        .map_err(|e| format!("无法在浏览器打开链接：{e}"))
+}
