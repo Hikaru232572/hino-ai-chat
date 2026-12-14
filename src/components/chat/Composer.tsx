@@ -5,6 +5,7 @@ import {
   ArrowUp,
   Check,
   ChevronDown,
+  FolderOpen,
   Plus,
   Settings as SettingsIcon,
   Square,
@@ -13,6 +14,7 @@ import {
 import { desktop } from "../../bridge";
 import type { DraftAttachment } from "../../state/attachments";
 import { draftKey, useChat } from "../../state/chat";
+import { useAmbientAtmosphere } from "../../state/ambientAtmosphere";
 import { t } from "../../i18n/messages";
 import { useLocale } from "../../state/locale";
 import { shouldSend } from "../../state/reducer";
@@ -21,6 +23,7 @@ import type {
   AgentPermissionMode,
   Bot,
   MagpieStatus,
+  SessionKind,
 } from "../../types";
 import {
   AttachmentAction,
@@ -33,6 +36,7 @@ import CodexTaskList from "../CodexTaskList";
 import ContextNotice from "../ContextNotice";
 import { modelEfforts } from "../magpie";
 import ReminderList from "../ReminderList";
+import ComposerUsageWidgets from "./ComposerUsageWidgets";
 import ToolPermissionCard from "./ToolPermissionCard";
 
 const PERMISSION_MODES: {
@@ -64,6 +68,7 @@ export function composerModel(
 
 export interface ComposerProps {
   inputRef: RefObject<HTMLTextAreaElement | null>;
+  sessionKind?: SessionKind;
   hasMessages: boolean;
   atBottom: boolean;
   onScrollBottom: () => void;
@@ -94,6 +99,7 @@ export interface ComposerProps {
 
 export default function Composer({
   inputRef,
+  sessionKind = "agent_task",
   hasMessages,
   atBottom,
   onScrollBottom,
@@ -123,6 +129,7 @@ export default function Composer({
 }: ComposerProps) {
   const s = useChat();
   const locale = useLocale((st) => st.locale);
+  const glowMode = useAmbientAtmosphere((st) => st.mode);
   const currentActive = s.current
     ? (s.activeRuns[s.current] ??
       (s.active?.conversationId === s.current ? s.active : null))
@@ -146,6 +153,15 @@ export default function Composer({
   const currentPerm =
     PERMISSION_MODES.find((m) => m.value === (currentActive?.delegated ? "requestApproval" : s.agentPermissionMode)) ??
     PERMISSION_MODES[0];
+  const workspaceLabel = s.workspace
+    ? (s.workspace.split(/[\\/]/).filter(Boolean).pop() ?? s.workspace)
+    : t(locale, "topbar.defaultWorkspace");
+  const workspaceTitle = t(locale, "topbar.workspaceTitle", {
+    dir: s.workspace ?? workspaceLabel,
+  });
+  const showPermissionControl = sessionKind !== "hino_personal";
+  const showWorkspaceControl = sessionKind === "agent_task";
+  const currentUsage = s.current ? s.conversationUsages[s.current] : undefined;
 
   return (
     <div className={`v2-composer-dock ${!hasMessages ? "is-empty" : ""}`}>
@@ -187,14 +203,17 @@ export default function Composer({
           />
         </div>
 
-        <form
-          className={`v2-capsule ${dragActive ? "drop-active" : ""}`}
-          data-native-file-drop="composer"
-          onSubmit={(e) => {
-            e.preventDefault();
-            onSubmit();
-          }}
+        <div
+          className={`v2-capsule-frame glow-${glowMode} ${currentActive ? "is-running" : ""}`}
         >
+          <form
+            className={`v2-capsule ${dragActive ? "drop-active" : ""}`}
+            data-native-file-drop="composer"
+            onSubmit={(e) => {
+              e.preventDefault();
+              onSubmit();
+            }}
+          >
           {dragActive && (
             <span className="v2-drop-label" role="status">
               松开以添加图片或文件附件
@@ -471,57 +490,78 @@ export default function Composer({
                 </Dropdown.Portal>
               </Dropdown.Root>
 
-              <Dropdown.Root>
-                <Dropdown.Trigger
-                  className="v2-capsule-pill"
-                  aria-label="Agent 权限模式"
-                  title={`权限模式：${currentPerm.label}`}
-                  disabled={modeSwitchBusy}
-                >
-                  <span
-                    className={`v2-perm-dot mode-${s.agentPermissionMode}`}
-                    aria-hidden="true"
-                  />
-                  <span className="v2-pill-mono">{currentPerm.short}</span>
-                </Dropdown.Trigger>
-                <Dropdown.Portal>
-                  <Dropdown.Content
-                    className="model-dropdown permission-dropdown"
-                    side="top"
-                    sideOffset={10}
-                    align="start"
+              {showPermissionControl && (
+                <Dropdown.Root>
+                  <Dropdown.Trigger
+                    className="v2-capsule-pill"
+                    aria-label="Agent 权限模式"
+                    title={`权限模式：${currentPerm.label}`}
+                    disabled={modeSwitchBusy}
                   >
-                    <Dropdown.Label className="dropdown-label">
-                      执行权限模式
-                    </Dropdown.Label>
-                    {PERMISSION_MODES.map((mode) => (
-                      <Dropdown.Item
-                        key={mode.value}
-                        className="dropdown-item permission-option"
-                        disabled={modeSwitchBusy}
-                        onSelect={() =>
-                          void s.setAgentPermissionMode(mode.value)
-                        }
-                      >
-                        <span>
-                          {mode.label} <small>({mode.short})</small>
-                        </span>
-                        {s.agentPermissionMode === mode.value && (
-                          <Check size={15} />
-                        )}
-                      </Dropdown.Item>
-                    ))}
-                    <Dropdown.Separator className="dropdown-separator" />
-                    <div className="permission-note">
-                      Ask（请求批准）按原生规则逐项询问；Assist（帮我批准）自动放行工作目录编辑与常规文件操作；Auto（完全访问）由当前
-                      Windows 用户自主执行。
-                    </div>
-                  </Dropdown.Content>
-                </Dropdown.Portal>
-              </Dropdown.Root>
+                    <span
+                      className={`v2-perm-dot mode-${s.agentPermissionMode}`}
+                      aria-hidden="true"
+                    />
+                    <span className="v2-pill-mono">{currentPerm.short}</span>
+                  </Dropdown.Trigger>
+                  <Dropdown.Portal>
+                    <Dropdown.Content
+                      className="model-dropdown permission-dropdown"
+                      side="top"
+                      sideOffset={10}
+                      align="start"
+                    >
+                      <Dropdown.Label className="dropdown-label">
+                        执行权限模式
+                      </Dropdown.Label>
+                      {PERMISSION_MODES.map((mode) => (
+                        <Dropdown.Item
+                          key={mode.value}
+                          className="dropdown-item permission-option"
+                          disabled={modeSwitchBusy}
+                          onSelect={() =>
+                            void s.setAgentPermissionMode(mode.value)
+                          }
+                        >
+                          <span>
+                            {mode.label} <small>({mode.short})</small>
+                          </span>
+                          {s.agentPermissionMode === mode.value && (
+                            <Check size={15} />
+                          )}
+                        </Dropdown.Item>
+                      ))}
+                      <Dropdown.Separator className="dropdown-separator" />
+                      <div className="permission-note">
+                        Ask（请求批准）按原生规则逐项询问；Assist（帮我批准）自动放行工作目录编辑与常规文件操作；Auto（完全访问）由当前
+                        Windows 用户自主执行。
+                      </div>
+                    </Dropdown.Content>
+                  </Dropdown.Portal>
+                </Dropdown.Root>
+              )}
+
+              {showWorkspaceControl && (
+                <button
+                  type="button"
+                  className="v2-capsule-pill v2-capsule-workspace"
+                  title={workspaceTitle}
+                  aria-label={workspaceTitle}
+                  disabled={!!currentActive || s.workspaceBusy}
+                  onClick={onOpenWorkspace}
+                >
+                  <FolderOpen size={12.5} className="v2-pill-icon" />
+                  <span className="v2-pill-mono">{workspaceLabel}</span>
+                </button>
+              )}
             </div>
 
             <div className="v2-capsule-actions">
+              <ComposerUsageWidgets
+                locale={locale}
+                usage={currentUsage}
+                visible={hasMessages || !!currentUsage}
+              />
               {currentActive ? (
                 <button
                   type="button"
@@ -548,7 +588,8 @@ export default function Composer({
               )}
             </div>
           </div>
-        </form>
+          </form>
+        </div>
       </div>
     </div>
   );

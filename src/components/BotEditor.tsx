@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
-import { ImagePlus, Trash2, X } from "lucide-react";
+import { FolderOpen, ImagePlus, Trash2, X } from "lucide-react";
 import { pngDataUrl, prepareAvatar } from "../avatar";
-import { bridge } from "../bridge";
+import { bridge, desktop } from "../bridge";
 import { useChat } from "../state/chat";
 import type { AvatarChange, Bot } from "../types";
 import BotAvatar from "./BotAvatar";
@@ -43,6 +43,8 @@ export default function BotEditor({
   const [memoryMode, setMemoryMode] = useState<NonNullable<Bot["memoryMode"]>>("session_only");
   const [name, setName] = useState("");
   const [persona, setPersona] = useState("");
+  const [workspace, setWorkspace] = useState("");
+  const [choosingWorkspace, setChoosingWorkspace] = useState(false);
   const [avatar, setAvatar] = useState<AvatarChange>({ kind: "keep" });
   const [preview, setPreview] = useState<string | null>(null);
   const [error, setError] = useState("");
@@ -64,6 +66,8 @@ export default function BotEditor({
       setMemoryMode(bot?.memoryMode ?? "session_only");
       setName(bot?.name ?? "");
       setPersona(bot?.persona ?? "");
+      setWorkspace(bot?.workspace ?? "");
+      setChoosingWorkspace(false);
       setAvatar({ kind: "keep" });
       setPreview(null);
       setError("");
@@ -95,9 +99,23 @@ export default function BotEditor({
   };
 
   const close = () => {
-    if (!busy) {
+    if (!busy && !choosingWorkspace) {
       imageVersion.current++;
       onClose();
+    }
+  };
+
+  const browseWorkspace = async () => {
+    if (busy || choosingWorkspace) return;
+    setChoosingWorkspace(true);
+    setError("");
+    try {
+      const selected = await bridge.chooseWorkspaceDirectory();
+      if (selected !== null) setWorkspace(selected);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setChoosingWorkspace(false);
     }
   };
 
@@ -109,6 +127,11 @@ export default function BotEditor({
       const saved = await useChat
         .getState()
         .saveBot({ id: bot?.id, name, persona, avatar, memoryMode });
+      const trimmedWorkspace = workspace.trim() || null;
+      const previousWorkspace = bot?.workspace ?? null;
+      if (trimmedWorkspace !== previousWorkspace) {
+        await useChat.getState().setBotWorkspace(saved.id, trimmedWorkspace);
+      }
       if (!bot && useChat.getState().navVersion === navigation)
         await useChat.getState().enterBot(saved.id);
       onClose();
@@ -249,8 +272,47 @@ export default function BotEditor({
               </label>
 
               {bot?.id !== "hino" && (
-                <BotMemorySwitch locale={locale} enabled={memoryMode === "baishou"}
-                  disabled={busy} onChange={setMemoryMode} />
+                <>
+                  <div className="v2-field">
+                    <span>{t(locale, "bot.workspaceLabel")}</span>
+                    <div className="v2-ws-input-row">
+                      <input
+                        className="v2-mono-input"
+                        value={workspace}
+                        onChange={(e) => setWorkspace(e.target.value)}
+                        disabled={busy || choosingWorkspace}
+                        placeholder={t(locale, "bot.workspacePlaceholder")}
+                      />
+                      {desktop && (
+                        <button
+                          type="button"
+                          className="v2-btn-ghost"
+                          disabled={busy || choosingWorkspace}
+                          onClick={() => void browseWorkspace()}
+                        >
+                          <FolderOpen size={13.5} />
+                          <span>{t(locale, "bot.workspaceBrowse")}</span>
+                        </button>
+                      )}
+                      {workspace.trim() && (
+                        <button
+                          type="button"
+                          className="v2-btn-ghost"
+                          disabled={busy || choosingWorkspace}
+                          onClick={() => setWorkspace("")}
+                        >
+                          {t(locale, "bot.workspaceClear")}
+                        </button>
+                      )}
+                    </div>
+                    <small className="v2-field-hint">
+                      {t(locale, "bot.workspaceHint")}
+                    </small>
+                  </div>
+
+                  <BotMemorySwitch locale={locale} enabled={memoryMode === "baishou"}
+                    disabled={busy} onChange={setMemoryMode} />
+                </>
               )}
 
               {error && (

@@ -1,4 +1,10 @@
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 import {
   AlertCircle,
   PanelRightClose,
@@ -40,6 +46,7 @@ import {
   retryableAttachmentTurn,
 } from "./state/attachments";
 import { draftKey, useChat } from "./state/chat";
+import { useAmbientAtmosphere } from "./state/ambientAtmosphere";
 import { t } from "./i18n/messages";
 import { applyDocumentLocale, useLocale } from "./state/locale";
 import { useWorkbench } from "./state/workbench";
@@ -48,9 +55,39 @@ import type { AttachmentLocation, Conversation, Message } from "./types";
 
 type SettingsView = "appearance" | "agent" | "providers" | "plugins" | "memory";
 
+const SIDEBAR_WIDTH_KEY = "hino.sidebar.width.v1";
+const SIDEBAR_DEFAULT_WIDTH = 280;
+const SIDEBAR_MIN_WIDTH = 220;
+const SIDEBAR_MAX_WIDTH = 440;
+
+function clampSidebarWidth(value: number, maxAvailable?: number): number {
+  const cap =
+    typeof maxAvailable === "number" && maxAvailable > 0
+      ? Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, Math.round(maxAvailable * 0.42)))
+      : SIDEBAR_MAX_WIDTH;
+  return Math.round(Math.max(SIDEBAR_MIN_WIDTH, Math.min(cap, value)));
+}
+
+function readInitialSidebarWidth(): number {
+  try {
+    const raw =
+      typeof localStorage !== "undefined"
+        ? localStorage.getItem(SIDEBAR_WIDTH_KEY)
+        : null;
+    if (raw) {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed)) return clampSidebarWidth(parsed);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return SIDEBAR_DEFAULT_WIDTH;
+}
+
 export default function App() {
   const s = useChat();
   const locale = useLocale((st) => st.locale);
+  const canvasTexture = useAmbientAtmosphere((st) => st.texture);
   useEffect(() => {
     applyDocumentLocale(locale);
   }, [locale]);
@@ -63,6 +100,8 @@ export default function App() {
   const [collapsed, setCollapsed] = useState(
     () => window.matchMedia("(max-width: 900px)").matches,
   );
+  const [sidebarWidth, setSidebarWidth] = useState<number>(readInitialSidebarWidth);
+  const [sidebarResizing, setSidebarResizing] = useState(false);
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [atBottom, setAtBottom] = useState(true);
   const [copied, setCopied] = useState<string | null>(null);
@@ -319,6 +358,42 @@ export default function App() {
     }
   };
 
+  const updateSidebarWidth = (next: number) => {
+    const containerWidth = workspaceBodyRef.current?.getBoundingClientRect().width;
+    const clamped = clampSidebarWidth(next, containerWidth);
+    setSidebarWidth(clamped);
+    try {
+      localStorage.setItem(SIDEBAR_WIDTH_KEY, String(clamped));
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const startSidebarResize = (event: ReactPointerEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    const container = workspaceBodyRef.current;
+    if (!container) return;
+    setSidebarResizing(true);
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+    const onMove = (e: PointerEvent) => {
+      const rect = container.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      updateSidebarWidth(e.clientX - rect.left);
+    };
+    const onUp = () => {
+      setSidebarResizing(false);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  };
+
   const pluginStyle = appearance.activeAppearance
     ? ({
         "--plugin-panel-alpha": `${appearance.activeAppearance.panelAlpha}%`,
@@ -331,9 +406,6 @@ export default function App() {
       className={`v2-app-shell app-shell ${desktop ? "native-shell" : ""} ${collapsed ? "sidebar-collapsed" : ""} ${appearance.activeAppearance ? "has-plugin-appearance" : ""}`}
       style={pluginStyle}
     >
-      {!appearance.activeAppearance && (
-        <div className="v2-ambient-glow" aria-hidden="true" />
-      )}
       <PluginBackground
         pluginAppearance={appearance.pluginAppearance}
         activeAppearance={appearance.activeAppearance}
@@ -350,14 +422,11 @@ export default function App() {
         currentBot={currentBot}
         currentBotId={s.currentBotId}
         deletingBots={s.deletingBots}
-        workspace={s.workspace}
-        hasConversation={!!s.current}
         sessionKind={sessionKind}
         onToggleSidebar={() => setCollapsed((v) => !v)}
         onSelectBot={(id) => void s.enterBot(id)}
         onEditBot={(id) => setBotEditor(id)}
         onCreateBot={() => setBotEditor("new")}
-        onOpenWorkspace={() => setWorkspaceOpen(true)}
         onOpenPalette={() => setPaletteOpen(true)}
         onOpenMemory={openMemory}
         rightSlot={
@@ -395,12 +464,16 @@ export default function App() {
 
         <Sidebar
           collapsed={collapsed}
+          width={sidebarWidth}
+          resizing={sidebarResizing}
           closeButtonRef={sidebarCloseButton}
           bots={s.bots}
           currentBotId={s.currentBotId}
+          sessionKind={sessionKind}
           deletingBots={s.deletingBots}
           conversations={conversations}
           allConversations={s.conversations}
+          projectFolders={s.projectFolders}
           currentConversationId={s.current}
           activeConversationIds={activeConversationIds}
           pendingPermissionConversationIds={pendingPermissionConversationIds}
@@ -409,10 +482,16 @@ export default function App() {
           onSelectBot={(id) => void s.enterBot(id)}
           onEditBot={(id) => setBotEditor(id)}
           onCreateBot={() => setBotEditor("new")}
-          onNewChat={() => {
-            void s.newChat();
+          onNewChat={(workspace) => {
+            void s.newChat("agent_task", { workspace: workspace ?? null });
             input.current?.focus();
           }}
+          onNewBotChat={(botId) => {
+            void s.newChat("bot_personal", { botId });
+            input.current?.focus();
+          }}
+          onAddProjectFolder={() => void s.addProjectFolder()}
+          onRemoveProjectFolder={(path) => void s.removeProjectFolder(path)}
           onOpenSearch={() => {
             setSearchOpen(true);
             setCollapsed(window.matchMedia("(max-width: 900px)").matches);
@@ -436,8 +515,34 @@ export default function App() {
           }
         />
 
+        <div
+          className={`v2-sidebar-resizer ${collapsed ? "is-hidden" : ""} ${sidebarResizing ? "is-dragging" : ""}`}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整左侧栏宽度"
+          aria-valuemin={SIDEBAR_MIN_WIDTH}
+          aria-valuemax={SIDEBAR_MAX_WIDTH}
+          aria-valuenow={sidebarWidth}
+          tabIndex={collapsed ? -1 : 0}
+          title="拖拽调整侧栏宽度（双击恢复默认）"
+          onPointerDown={startSidebarResize}
+          onDoubleClick={() => updateSidebarWidth(SIDEBAR_DEFAULT_WIDTH)}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowLeft") {
+              e.preventDefault();
+              updateSidebarWidth(sidebarWidth - 16);
+            } else if (e.key === "ArrowRight") {
+              e.preventDefault();
+              updateSidebarWidth(sidebarWidth + 16);
+            } else if (e.key === "Home") {
+              e.preventDefault();
+              updateSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
+            }
+          }}
+        />
+
         <main
-          className={`v2-center-stage main-panel ${messages.length ? "has-messages" : "is-empty"}`}
+          className={`v2-center-stage main-panel ${messages.length ? "has-messages" : "is-empty"} ${!appearance.activeAppearance ? `texture-${canvasTexture}` : ""}`}
           inert={sidebarOverlay}
         >
           {!desktop && (
@@ -510,6 +615,7 @@ export default function App() {
 
           <Composer
             inputRef={input}
+            sessionKind={sessionKind}
             hasMessages={messages.length > 0}
             atBottom={atBottom}
             onScrollBottom={() => {
@@ -544,7 +650,16 @@ export default function App() {
               setSettings(true);
             }}
             onOpenPersona={() => setBotEditor(s.currentBotId)}
-            onOpenWorkspace={() => setWorkspaceOpen(true)}
+            onOpenWorkspace={() => {
+          if (sessionKind === "agent_task") {
+            setWorkspaceOpen(true);
+          } else if (s.currentBotId !== "hino") {
+            setBotEditor(s.currentBotId);
+          } else {
+            setSettingsView("appearance");
+            setSettings(true);
+          }
+        }}
             onPreviewAttachment={(selection) =>
               setPreview({ ...selection, scope })
             }
@@ -584,7 +699,16 @@ export default function App() {
         onSelectBot={(id) => void s.enterBot(id)}
         onOpenConversation={(c) => void openConversation(c)}
         onOpenFullSearch={() => setSearchOpen(true)}
-        onOpenWorkspace={() => setWorkspaceOpen(true)}
+        onOpenWorkspace={() => {
+          if (sessionKind === "agent_task") {
+            setWorkspaceOpen(true);
+          } else if (s.currentBotId !== "hino") {
+            setBotEditor(s.currentBotId);
+          } else {
+            setSettingsView("appearance");
+            setSettings(true);
+          }
+        }}
         onOpenMemory={openMemory}
         onOpenSettings={() => {
           setSettingsView("agent");

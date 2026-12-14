@@ -77,10 +77,23 @@ it("renders the bound model name inside the capsule when navigating", () => {
       useChat.setState({ conversations, current: conversations[i].id });
       const html = renderToStaticMarkup(createElement(Composer, props));
       expect(html).toContain('class="v2-pill-mono">' + m.name + "</span>");
+      expect(html).toContain("v2-capsule-workspace");
       expect(
         html.match(/<button[^>]+aria-label="选择 Agent 模型"[^>]*>/)?.[0],
       ).not.toContain("disabled");
     }
+
+    const hinoHtml = renderToStaticMarkup(
+      createElement(Composer, { ...props, sessionKind: "hino_personal" }),
+    );
+    expect(hinoHtml).not.toContain("v2-capsule-workspace");
+    expect(hinoHtml).not.toContain("Agent 权限模式");
+
+    const botHtml = renderToStaticMarkup(
+      createElement(Composer, { ...props, sessionKind: "bot_personal" }),
+    );
+    expect(botHtml).not.toContain("v2-capsule-workspace");
+    expect(botHtml).toContain("Agent 权限模式");
   } finally {
     useChat.setState(initial, true);
   }

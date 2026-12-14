@@ -161,6 +161,7 @@ pub struct Snapshot {
     last_conversations: std::collections::HashMap<String, String>,
     providers: Vec<Provider>,
     conversations: Vec<Conversation>,
+    project_folders: Vec<String>,
     theme: String,
     last_conversation_id: Option<String>,
 }
@@ -174,6 +175,7 @@ pub fn bootstrap(state: State<AppState>) -> Result<Snapshot, String> {
             last_conversations: db.last_conversations()?,
             providers: db.providers()?,
             conversations: db.conversations()?,
+            project_folders: db.project_folders()?,
             theme: db.setting("theme")?.unwrap_or("system".into()),
             last_conversation_id: db.setting("last_conversation")?.filter(|s| !s.is_empty()),
         })
@@ -262,6 +264,41 @@ pub fn set_agent_workspace(
         db.set_conversation_workspace(&conversation_id, path.as_deref())
             .map(|path| path.map(|path| path.to_string_lossy().into_owned()))
     })
+}
+#[tauri::command]
+pub fn set_bot_workspace(
+    state: State<'_, AppState>,
+    bot_id: String,
+    path: Option<String>,
+) -> Result<Option<String>, String> {
+    if bot_id != "hino" && state.active_runs().iter().any(|run| run.bot_id == bot_id) {
+        return Err("该子专员当前有运行中的对话，停止或完成后再修改固定目录。".into());
+    }
+    state.with_db(|db| {
+        db.set_bot_workspace(&bot_id, path.as_deref())
+            .map(|path| path.map(|path| path.to_string_lossy().into_owned()))
+    })
+}
+#[tauri::command]
+pub fn add_project_folder(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<Vec<String>, String> {
+    state.with_db(|db| db.add_project_folder(&path))
+}
+#[tauri::command]
+pub fn remove_project_folder(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<Vec<String>, String> {
+    state.with_db(|db| db.remove_project_folder(&path))
+}
+#[tauri::command]
+pub fn get_conversation_usage(
+    state: State<'_, AppState>,
+    conversation_id: String,
+) -> Result<Option<ConversationUsage>, String> {
+    state.with_db(|db| db.conversation_usage(&conversation_id))
 }
 #[tauri::command]
 pub fn save_provider(state: State<AppState>, input: ProviderInput) -> Result<Provider, String> {
@@ -379,6 +416,12 @@ pub fn get_magpie_status(state: State<'_, AppState>) -> Result<crate::magpie_sta
 #[tauri::command]
 pub async fn refresh_magpie(state: State<'_, AppState>) -> Result<crate::magpie_state::MagpieStatus, String> {
     state.refresh_magpie().await
+}
+#[tauri::command]
+pub async fn scan_local_magpie(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::magpie_state::DiscoveredMagpie>, String> {
+    state.scan_local_magpie().await
 }
 #[tauri::command]
 pub async fn save_magpie_gateway(

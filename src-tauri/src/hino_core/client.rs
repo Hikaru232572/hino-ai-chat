@@ -43,6 +43,8 @@ pub struct ChatTurnResponse {
 #[derive(Debug, Default)]
 pub struct ChatUsage {
     pub input_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_creation_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
 }
 
@@ -397,8 +399,29 @@ fn index(value: &Value) -> Result<u64, String> {
 }
 
 fn set_usage(usage: &mut ChatUsage, value: &Value, input: &str, output: &str) {
-    if let Some(tokens) = value[input].as_u64() {
-        usage.input_tokens = Some(tokens);
+    if input == "prompt_tokens" {
+        if let Some(prompt) = value["prompt_tokens"].as_u64() {
+            let cached = value["prompt_tokens_details"]["cached_tokens"]
+                .as_u64()
+                .or_else(|| value["prompt_cache_hit_tokens"].as_u64());
+            if let Some(hit) = cached {
+                let clamped = hit.min(prompt);
+                usage.cache_read_tokens = Some(clamped);
+                usage.input_tokens = Some(prompt.saturating_sub(clamped));
+            } else {
+                usage.input_tokens = Some(prompt);
+            }
+        }
+    } else {
+        if let Some(tokens) = value[input].as_u64() {
+            usage.input_tokens = Some(tokens);
+        }
+        if let Some(tokens) = value["cache_read_input_tokens"].as_u64() {
+            usage.cache_read_tokens = Some(tokens);
+        }
+        if let Some(tokens) = value["cache_creation_input_tokens"].as_u64() {
+            usage.cache_creation_tokens = Some(tokens);
+        }
     }
     if let Some(tokens) = value[output].as_u64() {
         usage.output_tokens = Some(tokens);

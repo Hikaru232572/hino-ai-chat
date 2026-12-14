@@ -167,8 +167,20 @@ fn reason(v: &Value) -> &'static str {
 }
 
 fn usage(v: &Value) -> Value {
-    json!({"input_tokens":v["prompt_tokens"].as_u64().unwrap_or_default(),
-           "output_tokens":v["completion_tokens"].as_u64().unwrap_or_default()})
+    let prompt = v["prompt_tokens"].as_u64().unwrap_or_default();
+    let cached = v["prompt_tokens_details"]["cached_tokens"]
+        .as_u64()
+        .or_else(|| v["prompt_cache_hit_tokens"].as_u64())
+        .unwrap_or_default()
+        .min(prompt);
+    let mut out = json!({
+        "input_tokens": prompt.saturating_sub(cached),
+        "output_tokens": v["completion_tokens"].as_u64().unwrap_or_default()
+    });
+    if cached > 0 {
+        out["cache_read_input_tokens"] = json!(cached);
+    }
+    out
 }
 
 fn thinking(v: &Value) -> Option<&str> {

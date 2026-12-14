@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import type { SessionKind } from "../types";
 import { invalidateAvatar } from "../avatar";
 import { bridge, desktop } from "../bridge";
 import {
@@ -103,6 +104,7 @@ export const useChat = create<ChatState>((set, get) => {
     lastConversations: {},
     providers: [],
     conversations: [],
+    projectFolders: [],
     current: null,
     messages: {},
     messageVersions: {},
@@ -121,6 +123,7 @@ export const useChat = create<ChatState>((set, get) => {
     deletingBots: [],
     deletingConversations: [],
     contextNotices: {},
+    conversationUsages: {},
     agentContextResets: {},
     contextIssues: {},
     pendingPermission: null,
@@ -145,6 +148,7 @@ export const useChat = create<ChatState>((set, get) => {
         }
         set({
           ...data,
+          projectFolders: data.projectFolders ?? [],
           ready: true,
           error: null,
           selectedModel: CLAUDE_CODE_MODEL_ID,
@@ -211,6 +215,18 @@ export const useChat = create<ChatState>((set, get) => {
         .catch((e) => {
           if (get().current === id) set({ error: String(e) });
         });
+      void bridge
+        .conversationUsage(id)
+        .then((usage) => {
+          if (usage && get().conversations.some((c) => c.id === id)) {
+            set((s) => ({
+              conversationUsages: { ...s.conversationUsages, [id]: usage },
+            }));
+          }
+        })
+        .catch(() => {
+          // Non-fatal telemetry lookup failure; keep existing state
+        });
       remember(c.botId, id, version);
       try {
         const messages = await bridge.messages(id);
@@ -240,20 +256,31 @@ export const useChat = create<ChatState>((set, get) => {
         if (get().navVersion === version) set({ error: String(e) });
       }
     },
-    newChat: async (kind = "agent_task") => {
+    newChat: async (kind = "agent_task", options) => {
       const version = get().navVersion + 1;
+      const targetBotId =
+        options?.botId ?? (kind === "agent_task" ? "hino" : get().currentBotId);
+      const resolvedKind: SessionKind =
+        targetBotId === "hino" ? kind : "bot_personal";
+      const botWorkspace =
+        get().bots.find((b) => b.id === targetBotId)?.workspace ?? null;
+      const initialWorkspace =
+        resolvedKind === "agent_task"
+          ? (options?.workspace ?? null)
+          : botWorkspace;
       set({
         current: null,
-        draftSessionKind: get().currentBotId === "hino" ? kind : "bot_personal",
+        currentBotId: targetBotId,
+        draftSessionKind: resolvedKind,
         error: null,
         navVersion: version,
         selectedModel: CLAUDE_CODE_MODEL_ID,
-        workspace: null,
+        workspace: initialWorkspace,
         codexTaskReminder: null,
         active: null,
         pendingPermission: null,
       });
-      remember(get().currentBotId, null, version);
+      remember(targetBotId, null, version);
     },
     setDraft: (text) =>
       set((s) => {
@@ -431,11 +458,22 @@ export const useChat = create<ChatState>((set, get) => {
     },
     setWorkspace: async (path) => {
       const conversation = get().current;
-      if (!conversation || findActiveRun(get(), conversation) || get().workspaceBusy) return false;
+      const runKey = conversation ?? draftKey(get().currentBotId, null);
+      if (findActiveRun(get(), runKey) || get().workspaceBusy) return false;
+      const cleaned = path?.trim() || null;
+      if (!conversation) {
+        set({ workspace: cleaned, error: null });
+        return true;
+      }
       set({ workspaceBusy: true, error: null });
       try {
-        const workspace = await bridge.setAgentWorkspace(conversation, path);
-        if (get().current === conversation) set({ workspace });
+        const workspace = await bridge.setAgentWorkspace(conversation, cleaned);
+        set((s) => ({
+          ...(s.current === conversation ? { workspace } : {}),
+          conversations: s.conversations.map((c) =>
+            c.id === conversation ? { ...c, workspace } : c,
+          ),
+        }));
         return true;
       } catch (e) {
         set({ error: String(e) });
@@ -443,6 +481,38 @@ export const useChat = create<ChatState>((set, get) => {
       } finally {
         set({ workspaceBusy: false });
       }
+    },
+    setBotWorkspace: async (botId, path) => {
+      const cleaned = path?.trim() || null;
+      const workspace = await bridge.setBotWorkspace(botId, cleaned);
+      set((s) => {
+        const activeConv = s.current
+          ? s.conversations.find((c) => c.id === s.current)
+          : undefined;
+        const matchesCurrent =
+          s.currentBotId === botId &&
+          (activeConv
+            ? activeConv.sessionKind !== "agent_task"
+            : s.draftSessionKind !== "agent_task");
+        return {
+          bots: s.bots.map((b) => (b.id === botId ? { ...b, workspace } : b)),
+          ...(matchesCurrent ? { workspace } : {}),
+        };
+      });
+      return workspace;
+    },
+    addProjectFolder: async (path) => {
+      const chosen =
+        path !== undefined ? path : await bridge.chooseWorkspaceDirectory();
+      const cleaned = chosen?.trim();
+      if (!cleaned) return null;
+      const projectFolders = await bridge.addProjectFolder(cleaned);
+      set({ projectFolders, error: null });
+      return cleaned;
+    },
+    removeProjectFolder: async (path) => {
+      const projectFolders = await bridge.removeProjectFolder(path);
+      set({ projectFolders });
     },
     refresh: async () => {
       const sequence = ++refreshSequence;
@@ -459,6 +529,7 @@ export const useChat = create<ChatState>((set, get) => {
           bots: data.bots,
           providers: data.providers,
           conversations: data.conversations,
+          projectFolders: data.projectFolders ?? [],
           selectedModel: CLAUDE_CODE_MODEL_ID,
         });
       } catch (e) {
@@ -588,6 +659,17 @@ export const useChat = create<ChatState>((set, get) => {
           const kind = bot === "hino" ? origin.draftSessionKind : "bot_personal";
           const c = await bridge.newConversation(bot, null, draftModel, kind);
           conv = c.id;
+          let boundWorkspace: string | null | undefined = c.workspace;
+          if (kind === "agent_task" && origin.workspace) {
+            boundWorkspace = await bridge.setAgentWorkspace(
+              c.id,
+              origin.workspace,
+            );
+            c.workspace = boundWorkspace;
+            if (get().current === null && get().navVersion === navigation) {
+              set({ workspace: boundWorkspace });
+            }
+          }
           if (
             !get().bots.some((b) => b.id === bot) ||
             get().deletingBots.includes(bot)

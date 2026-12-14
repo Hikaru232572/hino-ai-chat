@@ -636,3 +636,60 @@ async fn diff_reports_binary_truncated_and_legacy_records_with_real_data() {
         .unwrap();
     assert!(!fixture.workspace().join("binary.dat").exists());
 }
+
+#[tokio::test]
+async fn disjoint_workspace_under_shared_ancestor_git_repo_falls_back_to_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    for args in [
+        &["init", "--quiet"][..],
+        &["config", "user.name", "Hino Fixture"][..],
+        &["config", "user.email", "hino@example.test"][..],
+    ] {
+        let output = Command::new("git")
+            .current_dir(repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}");
+    }
+    fs::write(repo.join(".gitignore"), ".local/\n").unwrap();
+
+    let data_dir = repo.join(".local").join("profiles").join("dev").join("data");
+    let workspace = data_dir.join("claude-workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let db = Db::open(&data_dir.join("chat.sqlite")).unwrap();
+    let conversation = db.new_conversation(None).unwrap().id;
+    let storage = db.workspace_undo_dir().unwrap();
+
+    // Overlapping workspace (the outer repo itself containing storage) must still be rejected.
+    let overlap_err = WorkspaceUndoSession::begin_run(repo, &storage, &id())
+        .await
+        .err()
+        .expect("overlapping workspace must fail");
+    assert!(overlap_err.contains("重叠"), "{overlap_err}");
+
+    // Disjoint sibling workspace under the same ancestor Git repo must fall back to Snapshot mode.
+    let run = id();
+    let (assistant, _, _, _) = db.start_turn(&conversation, "claude-code", "edit").unwrap();
+    db.create_agent_run(&run, &conversation, "hino", &assistant, "claude_sdk", "Fixture")
+        .unwrap();
+    let mut undo = WorkspaceUndoSession::begin_run(&workspace, &storage, &run)
+        .await
+        .unwrap();
+    assert_eq!(undo.mode(), UndoMode::Snapshot);
+    undo.register(&db, &conversation).unwrap();
+    undo.capture_baseline().await.unwrap();
+
+    let file = workspace.join("note.txt");
+    fs::write(&file, "before").unwrap();
+    undo.capture_pre_write("note.txt").unwrap();
+    fs::write(&file, "after").unwrap();
+    let summary = undo.finalize_run().await;
+    undo.publish(&db, summary).unwrap();
+    db.finish_agent_run(&run, "complete", None, None, None).unwrap();
+
+    let outcome = db.revert_workspace_run(&conversation, &run).unwrap();
+    assert_eq!(outcome.status, UndoStatus::Reverted);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "before");
+}

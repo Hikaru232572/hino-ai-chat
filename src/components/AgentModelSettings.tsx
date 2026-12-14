@@ -95,18 +95,45 @@ export default function AgentModelSettings() {
           )}
         </p>
       </div>
-      <div className="v2-core-model">
-        <label className="v2-field">
-          <span>{t(locale, "core.model")}</span>
-          <select value={coreModel ?? ""} disabled={!coreReady || coreBusy}
-            onChange={(event) => void saveCore(event.currentTarget.value)}>
-            <option value="">{t(locale, "core.modelDefault")}</option>
-            {coreModel && !coreModels.some((model) => model.id === coreModel) &&
-              <option value={coreModel} disabled>{t(locale, "core.modelUnavailable")}</option>}
-            {coreModels.map((model) => <option key={model.id} value={model.id}>{model.name}</option>)}
-          </select>
-        </label>
-        {coreError && <p role="alert" className="form-error">{coreError}</p>}
+      <div className="v2-form-card v2-core-model-card">
+        <div className="v2-core-model-row">
+          <div className="v2-core-model-copy">
+            <strong>{t(locale, "core.model")}</strong>
+            <small>
+              {l(
+                "用于 Hino 个人空间日常对话，可与下方 Agent 执行模型解耦。",
+                "Hino の個人チャットで使用するモデルです。",
+                "Model used for Hino personal chat, independent from agent tasks.",
+              )}
+            </small>
+          </div>
+          <label className="v2-field v2-core-model-select">
+            <select
+              aria-label={t(locale, "core.model")}
+              value={coreModel ?? ""}
+              disabled={!coreReady || coreBusy}
+              onChange={(event) => void saveCore(event.currentTarget.value)}
+            >
+              <option value="">{t(locale, "core.modelDefault")}</option>
+              {coreModel &&
+                !coreModels.some((model) => model.id === coreModel) && (
+                  <option value={coreModel} disabled>
+                    {t(locale, "core.modelUnavailable")}
+                  </option>
+                )}
+              {coreModels.map((model) => (
+                <option key={model.id} value={model.id}>
+                  {model.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+        {coreError && (
+          <p role="alert" className="form-error">
+            {coreError}
+          </p>
+        )}
       </div>
       <div
         className="v2-segmented"

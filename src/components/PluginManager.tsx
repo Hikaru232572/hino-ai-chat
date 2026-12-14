@@ -1,5 +1,12 @@
 import { useEffect, useState } from "react";
-import { AlertTriangle, Check, Puzzle, RefreshCw, Trash2 } from "lucide-react";
+import {
+  AlertTriangle,
+  Check,
+  PackagePlus,
+  Puzzle,
+  RefreshCw,
+  Trash2,
+} from "lucide-react";
 import { useNativeFileDrop } from "../nativeFileDrop";
 import {
   onPluginsChanged,
@@ -63,14 +70,18 @@ export default function PluginManager() {
     return () => unlisten?.();
   }, []);
 
-  const dropActive = useNativeFileDrop("plugins", plugins.available && !installing && !confirmDelete, (paths) => {
-    const match = paths.find((path) => /\.(hino-plugin|zip)$/i.test(path));
-    if (match) {
-      setInstallPath(match);
-      setNotice("");
-      setError("");
-    }
-  });
+  const dropActive = useNativeFileDrop(
+    "plugins",
+    plugins.available && !installing && !confirmDelete,
+    (paths) => {
+      const match = paths.find((path) => /\.(hino-plugin|zip)$/i.test(path));
+      if (match) {
+        setInstallPath(match);
+        setNotice("");
+        setError("");
+      }
+    },
+  );
 
   const install = async () => {
     setError("");
@@ -187,256 +198,324 @@ export default function PluginManager() {
   };
 
   if (!plugins.available) {
-    return <p className="field-hint">插件管理仅在桌面应用中可用。</p>;
+    return (
+      <section className="v2-settings-pane">
+        <div className="v2-empty-card">
+          <span className="v2-empty-medallion" aria-hidden="true">
+            <Puzzle size={22} />
+          </span>
+          <p className="v2-empty-card-title">插件管理仅在桌面应用中可用。</p>
+        </div>
+      </section>
+    );
   }
 
   return (
-    <section className="plugins-page" data-native-file-drop="plugins">
-      <div className="form-heading">
-        <h3>插件</h3>
-        <span>本地安装 · 不执行安装脚本</span>
+    <section
+      className="v2-settings-pane v2-plugins-pane"
+      data-native-file-drop="plugins"
+    >
+      <div className="v2-pane-header v2-pane-header-row">
+        <div>
+          <span className="mono-label v2-pane-tag">PLUGINS</span>
+          <h3 className="prompt-serif v2-pane-title">插件管理</h3>
+          <p className="v2-pane-sub">
+            本地 ZIP 安装包（.hino-plugin），不执行安装脚本；安装后默认停用，由你决定何时启用。
+          </p>
+        </div>
+        <button
+          type="button"
+          className="v2-btn-ghost"
+          onClick={() => void load()}
+        >
+          <RefreshCw size={13.5} />
+          <span>刷新</span>
+        </button>
       </div>
-      <p className="field-hint">
-        安装包为 ZIP 容器，扩展名
-        .hino-plugin。安装后默认停用，由你决定何时启用。
-      </p>
+
       {skipped && (
-        <p className="field-hint">
-          本次启动跳过了插件后台与插件页面。可在此停用或删除有问题的插件，然后正常重启。
-        </p>
+        <div className="v2-plugin-banner">
+          <AlertTriangle size={14} />
+          <span>
+            本次启动跳过了插件后台与插件页面。可在此停用或删除有问题的插件，然后正常重启。
+          </span>
+        </div>
       )}
 
-      <div className={`plugin-install ${dropActive ? "drop-active" : ""}`}>
-        <label>
-          插件包路径
+      <div
+        className={`v2-form-card v2-plugin-dropzone ${dropActive ? "is-drop-active" : ""}`}
+      >
+        <div className="v2-plugin-drop-head">
+          <span className="v2-plugin-drop-icon" aria-hidden="true">
+            <PackagePlus size={16} />
+          </span>
+          <div>
+            <strong>安装本地插件包</strong>
+            <small>支持将 .hino-plugin / .zip 文件直接拖入此区域</small>
+          </div>
+        </div>
+
+        <label className="v2-field">
+          <span>插件包路径</span>
           <input
+            className="v2-mono-input"
             value={installPath}
             onChange={(event) => setInstallPath(event.target.value)}
             placeholder="拖入或粘贴 .hino-plugin / .zip 的完整路径"
             spellCheck={false}
           />
         </label>
-        <label className="plugin-check">
-          <input
-            type="checkbox"
-            checked={replace}
-            onChange={(event) => setReplace(event.target.checked)}
-          />
-          替换同版本（会明确覆盖已安装文件）
-        </label>
-        <div className="plugin-actions">
+
+        <div className="v2-plugin-drop-footer">
+          <label className="v2-wardrobe-toggle v2-plugin-switch">
+            <input
+              type="checkbox"
+              checked={replace}
+              onChange={(event) => setReplace(event.target.checked)}
+            />
+            <span className="v2-switch-track" aria-hidden="true">
+              <span className="v2-switch-thumb" />
+            </span>
+            <span>替换同版本（覆盖已安装文件）</span>
+          </label>
           <button
-            className="primary-button"
+            type="button"
+            className="v2-pill-cta"
             onClick={() => void install()}
             disabled={installing}
           >
             {installing ? "正在安装…" : "安装插件"}
           </button>
-          <button className="text-button" onClick={() => void load()}>
-            <RefreshCw size={14} />
-            刷新
-          </button>
         </div>
       </div>
 
       {notice && (
-        <p className="plugin-notice">
-          <Check size={15} /> {notice}
+        <p className="v2-plugin-notice" role="status">
+          <Check size={14} />
+          <span>{notice}</span>
         </p>
       )}
       {error && (
-        <p className="form-error">
-          <AlertTriangle size={15} /> {error}
+        <p className="form-error" role="alert">
+          <AlertTriangle size={14} /> {error}
         </p>
       )}
 
       {items.length === 0 && !error && (
-        <p className="field-hint">还没有已安装的插件。</p>
+        <div className="v2-empty-card">
+          <span className="v2-empty-medallion" aria-hidden="true">
+            <Puzzle size={22} />
+          </span>
+          <p className="v2-empty-card-title">还没有已安装的插件</p>
+          <p className="v2-empty-card-sub">
+            拖入本地 .hino-plugin 外观或扩展包即可安装。
+          </p>
+        </div>
       )}
 
-      <div className="plugin-list">
-        {items.map((plugin) => {
-          const draft = drafts[plugin.id] ?? {};
-          const busy = busyId === plugin.id;
-          return (
-            <article className="plugin-card" key={plugin.id}>
-              <header className="plugin-card-head">
-                <span className="plugin-icon">
-                  <Puzzle size={17} />
-                </span>
-                <div className="plugin-title">
-                  <strong>{plugin.name}</strong>
-                  <span className="plugin-meta">
-                    {plugin.id} · {plugin.version || "未知版本"}
-                    {plugin.nextVersion ? ` → ${plugin.nextVersion}` : ""}
+      {items.length > 0 && (
+        <div className="v2-plugin-list">
+          {items.map((plugin) => {
+            const draft = drafts[plugin.id] ?? {};
+            const busy = busyId === plugin.id;
+            return (
+              <article className="v2-form-card v2-plugin-card" key={plugin.id}>
+                <header className="v2-plugin-card-head">
+                  <span className="v2-plugin-icon">
+                    <Puzzle size={16} />
                   </span>
-                </div>
-                <span className={`plugin-status ${plugin.status}`}>
-                  {statusLabel(plugin.status)}
-                </span>
-              </header>
-              {plugin.description && (
-                <p className="plugin-description">{plugin.description}</p>
-              )}
-              {plugin.error && (
-                <p className="form-error">
-                  <AlertTriangle size={14} /> {plugin.error}
-                </p>
-              )}
-              {plugin.pending && (
-                <p className="field-hint">
-                  {plugin.pending === "disable"
-                    ? "停用意图已保存，重启 Hino 后生效。"
-                    : plugin.pending === "enable"
-                      ? "启用意图已保存，重启 Hino 后生效。"
-                      : plugin.pending === "update"
-                        ? plugin.nextVersion
-                          ? `已准备 ${plugin.nextVersion}，重启 Hino 后切换。`
-                          : "更新将在下次启动时完成。"
-                        : "插件文件被占用，重启 Hino 后完成删除。"}
-                </p>
-              )}
-              <div className="plugin-capabilities">
-                {plugin.capabilities.map((capability) => (
-                  <span key={capability}>{capability}</span>
-                ))}
-                {plugin.capabilities.length === 0 && <span>无扩展能力</span>}
-              </div>
+                  <div className="v2-plugin-title">
+                    <strong>{plugin.name}</strong>
+                    <span className="v2-plugin-meta">
+                      {plugin.id} · {plugin.version || "未知版本"}
+                      {plugin.nextVersion ? ` → ${plugin.nextVersion}` : ""}
+                    </span>
+                  </div>
+                  <span className={`v2-plugin-status is-${plugin.status}`}>
+                    {statusLabel(plugin.status)}
+                  </span>
+                </header>
 
-              {!skipped &&
-                plugin.enabled &&
-                !plugin.pending &&
-                plugin.hasServer &&
-                plugin.status !== "running" &&
-                !plugin.error && (
-                  <p className="field-hint">
-                    后台正在启动，就绪后显示插件页面。
+                {plugin.description && (
+                  <p className="v2-plugin-desc">{plugin.description}</p>
+                )}
+
+                {plugin.error && (
+                  <p className="form-error">
+                    <AlertTriangle size={14} /> {plugin.error}
                   </p>
                 )}
 
-              {!skipped &&
-                plugin.enabled &&
-                !plugin.pending &&
-                plugin.hasUi &&
-                plugin.uiEntry &&
-                (!plugin.hasServer || plugin.status === "running") && (
-                  <PluginSurface
-                    key={`${plugin.id}/${plugin.version}/${plugin.revision}`}
-                    pluginId={plugin.id}
-                    revision={plugin.revision}
-                    src={pluginPageUrl(
-                      plugin.id,
-                      plugin.version,
-                      plugin.uiEntry,
-                      plugin.revision,
-                    )}
-                    mode="settings"
-                    config={
-                      (plugin.configValues as Record<string, unknown>) ?? {}
-                    }
-                    onConfigSaved={() => void load()}
-                  />
+                {plugin.pending && (
+                  <p className="v2-field-hint">
+                    {plugin.pending === "disable"
+                      ? "停用意图已保存，重启 Hino 后生效。"
+                      : plugin.pending === "enable"
+                        ? "启用意图已保存，重启 Hino 后生效。"
+                        : plugin.pending === "update"
+                          ? plugin.nextVersion
+                            ? `已准备 ${plugin.nextVersion}，重启 Hino 后切换。`
+                            : "更新将在下次启动时完成。"
+                          : "插件文件被占用，重启 Hino 后完成删除。"}
+                  </p>
                 )}
 
-              {!plugin.hasUi && plugin.config.length > 0 && (
-                <div className="plugin-config">
-                  {plugin.config.map((field) => (
-                    <ConfigInput
-                      key={field.key}
-                      field={field}
-                      value={draft[field.key] ?? field.default}
-                      onChange={(value) =>
-                        setValue(plugin.id, field.key, value)
-                      }
-                    />
+                <div className="v2-plugin-caps">
+                  {plugin.capabilities.map((capability) => (
+                    <span key={capability}>{capability}</span>
                   ))}
-                  <button
-                    className="text-button"
-                    disabled={busy}
-                    onClick={() => void saveConfig(plugin)}
-                  >
-                    保存配置
-                  </button>
+                  {plugin.capabilities.length === 0 && <span>无扩展能力</span>}
                 </div>
-              )}
 
-              <footer className="plugin-card-actions">
-                <button
-                  className="text-button"
-                  disabled={busy || !!plugin.pending}
-                  onClick={() => void toggle(plugin)}
-                >
-                  {plugin.enabled ? "停用" : "启用"}
-                </button>
-                {plugin.previousVersion && (
-                  <button
-                    className="text-button"
-                    disabled={busy}
-                    onClick={() => void rollback(plugin)}
-                  >
-                    <RefreshCw size={14} />
-                    恢复 {plugin.previousVersion}
-                  </button>
-                )}
-                <button
-                  className="text-button danger"
-                  disabled={busy || !!plugin.pending}
-                  onClick={() => {
-                    setConfirmDelete(
-                      confirmDelete === plugin.id ? "" : plugin.id,
-                    );
-                    setPurgeData(false);
-                    setPurgeConfig(false);
-                  }}
-                >
-                  <Trash2 size={14} />
-                  删除
-                </button>
-              </footer>
+                {!skipped &&
+                  plugin.enabled &&
+                  !plugin.pending &&
+                  plugin.hasServer &&
+                  plugin.status !== "running" &&
+                  !plugin.error && (
+                    <p className="v2-field-hint">
+                      后台正在启动，就绪后显示插件页面。
+                    </p>
+                  )}
 
-              {confirmDelete === plugin.id && (
-                <div className="plugin-delete-confirm">
-                  <p>删除后无法恢复已安装的插件文件。</p>
-                  <label className="plugin-check">
-                    <input
-                      type="checkbox"
-                      checked={purgeData}
-                      onChange={(event) => setPurgeData(event.target.checked)}
+                {!skipped &&
+                  plugin.enabled &&
+                  !plugin.pending &&
+                  plugin.hasUi &&
+                  plugin.uiEntry &&
+                  (!plugin.hasServer || plugin.status === "running") && (
+                    <PluginSurface
+                      key={`${plugin.id}/${plugin.version}/${plugin.revision}`}
+                      pluginId={plugin.id}
+                      revision={plugin.revision}
+                      src={pluginPageUrl(
+                        plugin.id,
+                        plugin.version,
+                        plugin.uiEntry,
+                        plugin.revision,
+                      )}
+                      mode="settings"
+                      config={
+                        (plugin.configValues as Record<string, unknown>) ?? {}
+                      }
+                      onConfigSaved={() => void load()}
                     />
-                    同时清除插件数据目录
-                  </label>
-                  <label className="plugin-check">
-                    <input
-                      type="checkbox"
-                      checked={purgeConfig}
-                      onChange={(event) => setPurgeConfig(event.target.checked)}
-                    />
-                    同时清除已保存配置
-                  </label>
-                  <div className="plugin-actions">
+                  )}
+
+                {!plugin.hasUi && plugin.config.length > 0 && (
+                  <div className="v2-plugin-config">
+                    {plugin.config.map((field) => (
+                      <ConfigInput
+                        key={field.key}
+                        field={field}
+                        value={draft[field.key] ?? field.default}
+                        onChange={(value) =>
+                          setValue(plugin.id, field.key, value)
+                        }
+                      />
+                    ))}
                     <button
-                      className="text-button danger"
-                      disabled={busy || plugin.enabled}
-                      onClick={() => void remove(plugin)}
+                      type="button"
+                      className="v2-btn-ghost"
+                      disabled={busy}
+                      onClick={() => void saveConfig(plugin)}
                     >
-                      确认删除
-                    </button>
-                    <button
-                      className="text-button"
-                      onClick={() => setConfirmDelete("")}
-                    >
-                      取消
+                      保存配置
                     </button>
                   </div>
-                  {plugin.enabled && (
-                    <p className="field-hint">请先停用插件再删除。</p>
+                )}
+
+                <footer className="v2-automation-actions">
+                  <button
+                    type="button"
+                    className={plugin.enabled ? "v2-btn-ghost" : "v2-btn-ink"}
+                    disabled={busy || !!plugin.pending}
+                    onClick={() => void toggle(plugin)}
+                  >
+                    {plugin.enabled ? "停用" : "启用"}
+                  </button>
+                  {plugin.previousVersion && (
+                    <button
+                      type="button"
+                      className="v2-btn-ghost"
+                      disabled={busy}
+                      onClick={() => void rollback(plugin)}
+                    >
+                      <RefreshCw size={13} />
+                      <span>恢复 {plugin.previousVersion}</span>
+                    </button>
                   )}
-                </div>
-              )}
-            </article>
-          );
-        })}
-      </div>
+                  <button
+                    type="button"
+                    className="v2-btn-danger"
+                    disabled={busy || !!plugin.pending}
+                    onClick={() => {
+                      setConfirmDelete(
+                        confirmDelete === plugin.id ? "" : plugin.id,
+                      );
+                      setPurgeData(false);
+                      setPurgeConfig(false);
+                    }}
+                  >
+                    <Trash2 size={13} />
+                    <span>删除</span>
+                  </button>
+                </footer>
+
+                {confirmDelete === plugin.id && (
+                  <div className="v2-automation-confirm">
+                    <p>删除后无法恢复已安装的插件文件。</p>
+                    <label className="v2-wardrobe-toggle v2-plugin-switch">
+                      <input
+                        type="checkbox"
+                        checked={purgeData}
+                        onChange={(event) => setPurgeData(event.target.checked)}
+                      />
+                      <span className="v2-switch-track" aria-hidden="true">
+                        <span className="v2-switch-thumb" />
+                      </span>
+                      <span>同时清除插件数据目录</span>
+                    </label>
+                    <label className="v2-wardrobe-toggle v2-plugin-switch">
+                      <input
+                        type="checkbox"
+                        checked={purgeConfig}
+                        onChange={(event) =>
+                          setPurgeConfig(event.target.checked)
+                        }
+                      />
+                      <span className="v2-switch-track" aria-hidden="true">
+                        <span className="v2-switch-thumb" />
+                      </span>
+                      <span>同时清除已保存配置</span>
+                    </label>
+                    <div className="v2-automation-actions">
+                      <button
+                        type="button"
+                        className="v2-btn-danger"
+                        disabled={busy || plugin.enabled}
+                        onClick={() => void remove(plugin)}
+                      >
+                        确认删除
+                      </button>
+                      <button
+                        type="button"
+                        className="v2-btn-ghost"
+                        onClick={() => setConfirmDelete("")}
+                      >
+                        取消
+                      </button>
+                    </div>
+                    {plugin.enabled && (
+                      <p className="v2-field-hint">请先停用插件再删除。</p>
+                    )}
+                  </div>
+                )}
+              </article>
+            );
+          })}
+        </div>
+      )}
     </section>
   );
 }
@@ -452,20 +531,23 @@ function ConfigInput({
 }) {
   if (field.kind === "boolean") {
     return (
-      <label className="plugin-check">
+      <label className="v2-wardrobe-toggle v2-plugin-switch">
         <input
           type="checkbox"
           checked={Boolean(value)}
           onChange={(event) => onChange(event.target.checked)}
         />
-        {field.label}
+        <span className="v2-switch-track" aria-hidden="true">
+          <span className="v2-switch-thumb" />
+        </span>
+        <span>{field.label}</span>
       </label>
     );
   }
   if (field.kind === "select") {
     return (
-      <label>
-        {field.label}
+      <label className="v2-field">
+        <span>{field.label}</span>
         <select
           value={String(value ?? "")}
           onChange={(event) => onChange(event.target.value)}
@@ -481,8 +563,8 @@ function ConfigInput({
   }
   if (field.kind === "range" || field.kind === "number") {
     return (
-      <label>
-        {field.label}
+      <label className="v2-field">
+        <span>{field.label}</span>
         <span className="plugin-number-row">
           <input
             type={field.kind === "range" ? "range" : "number"}
@@ -498,8 +580,8 @@ function ConfigInput({
     );
   }
   return (
-    <label>
-      {field.label}
+    <label className="v2-field">
+      <span>{field.label}</span>
       <input
         value={String(value ?? "")}
         onChange={(event) => onChange(event.target.value)}

@@ -258,7 +258,14 @@ impl Db {
         )?;
         // Resolve before launch so an invalid or missing target cannot create an orphan session.
         self.conversation_agent_model(&child.id)?;
-        let workspace = self.set_conversation_workspace(&child.id, input.workspace.as_deref())?;
+        let fallback = if input.workspace.is_none() {
+            self.bot_workspace("hino")?
+                .map(|path| path.to_string_lossy().into_owned())
+        } else {
+            None
+        };
+        let requested_workspace = input.workspace.as_deref().or(fallback.as_deref());
+        let workspace = self.set_conversation_workspace(&child.id, requested_workspace)?;
         let workspace = workspace
             .as_ref()
             .map(|path| path.to_string_lossy().into_owned());

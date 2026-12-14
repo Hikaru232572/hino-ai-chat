@@ -180,10 +180,105 @@ struct CatalogModel {
     #[serde(default)]
     kind: Option<String>,
     /// Pass-through declaration; missing stays unknown.
-    #[serde(default)]
+    /// Accepts both legacy boolean (`v0.1.4851`) and endpoint path arrays (`v0.1.6300+`).
+    #[serde(default, deserialize_with = "deserialize_native_endpoints")]
     native_endpoints: Option<bool>,
     #[serde(default)]
     supported_endpoint_types: Vec<String>,
+}
+
+fn deserialize_native_endpoints<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum NativeEndpointsField {
+        Bool(bool),
+        List(Vec<String>),
+    }
+    Ok(
+        Option::<NativeEndpointsField>::deserialize(deserializer)?.map(|value| match value {
+            NativeEndpointsField::Bool(flag) => flag,
+            NativeEndpointsField::List(paths) => !paths.is_empty(),
+        }),
+    )
+}
+
+fn merge_cross_category_model(existing: &mut MagpieModel, incoming: MagpieModel) {
+    // Prefer an explicit media/specialized category when `?kind=all` emits both a
+    // generic entry (`kind: None`) and a specialized entry (`kind: Some("image"|"video"|...)`)
+    // under the same model ID (as in Magpie v0.1.6300+).
+    let incoming_is_specialized = incoming.kind.is_some()
+        && existing.kind.is_none();
+    if incoming_is_specialized {
+        existing.kind = incoming.kind;
+    }
+    for ep in incoming.supported_endpoint_types {
+        if !existing.supported_endpoint_types.contains(&ep) {
+            existing.supported_endpoint_types.push(ep);
+        }
+    }
+    for modality in incoming.input_modalities {
+        if !existing.input_modalities.contains(&modality) {
+            existing.input_modalities.push(modality);
+        }
+    }
+    for modality in incoming.output_modalities {
+        if !existing.output_modalities.contains(&modality) {
+            existing.output_modalities.push(modality);
+        }
+    }
+    for effort in incoming.supported_efforts {
+        if !existing.supported_efforts.contains(&effort) {
+            existing.supported_efforts.push(effort);
+        }
+    }
+    for effort in incoming.available_efforts {
+        if !existing.available_efforts.contains(&effort) {
+            existing.available_efforts.push(effort);
+        }
+    }
+    if existing.provider.is_none() {
+        existing.provider = incoming.provider;
+    }
+    if existing.reasoning.is_none() {
+        existing.reasoning = incoming.reasoning;
+    }
+    if existing.context_window.is_none() {
+        existing.context_window = incoming.context_window;
+    }
+    if existing.max_output_tokens.is_none() {
+        existing.max_output_tokens = incoming.max_output_tokens;
+    }
+    if existing.tool_call.is_none() {
+        existing.tool_call = incoming.tool_call;
+    }
+    if existing.native_endpoints.is_none() {
+        existing.native_endpoints = incoming.native_endpoints;
+    }
+}
+
+fn normalize_catalog_models(entries: Vec<CatalogModel>) -> Result<Vec<MagpieModel>, String> {
+    let mut models: Vec<MagpieModel> = Vec::with_capacity(entries.len());
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for entry in entries {
+        if entry.id.trim().is_empty() || entry.id.chars().any(char::is_control) {
+            return Err("Magpie 模型目录包含无效或重复的模型 ID。".into());
+        }
+        let incoming = MagpieModel::from(entry);
+        if let Some(&idx) = seen.get(&incoming.id) {
+            let existing = &mut models[idx];
+            if existing.kind == incoming.kind {
+                return Err("Magpie 模型目录包含无效或重复的模型 ID。".into());
+            }
+            merge_cross_category_model(existing, incoming);
+        } else {
+            seen.insert(incoming.id.clone(), models.len());
+            models.push(incoming);
+        }
+    }
+    Ok(models)
 }
 impl From<CatalogModel> for MagpieModel {
     fn from(m: CatalogModel) -> Self {
@@ -354,19 +449,15 @@ pub async fn refresh(manual_url: Option<&str>, gateway_key: Option<&str>) -> Gat
         .await;
     }
     match response.json::<Catalog>().await {
-        Ok(catalog) => {
-            let mut seen = std::collections::HashSet::new();
-            if catalog.data.iter().any(|model| {
-                model.id.trim().is_empty()
-                    || model.id.chars().any(char::is_control)
-                    || !seen.insert(&model.id)
-            }) {
-                result.error = Some("Magpie 模型目录包含无效或重复的模型 ID。".into());
-            } else {
+        Ok(catalog) => match normalize_catalog_models(catalog.data) {
+            Ok(models) => {
                 result.state = ConnectionState::Connected;
-                result.models = Some(catalog.data.into_iter().map(Into::into).collect());
+                result.models = Some(models);
             }
-        }
+            Err(error) => {
+                result.error = Some(error);
+            }
+        },
         Err(_) => {
             result.error = Some("Magpie 返回了无效的模型目录。".into());
             // A catalog body that is not JSON at all still falls back to chat.
@@ -426,20 +517,16 @@ async fn finish_refresh(
         return result.clone();
     }
     match response.json::<Catalog>().await {
-        Ok(catalog) => {
-            let mut seen = std::collections::HashSet::new();
-            if catalog.data.iter().any(|model| {
-                model.id.trim().is_empty()
-                    || model.id.chars().any(char::is_control)
-                    || !seen.insert(&model.id)
-            }) {
-                result.error = Some("Magpie 模型目录包含无效或重复的模型 ID。".into());
-            } else {
+        Ok(catalog) => match normalize_catalog_models(catalog.data) {
+            Ok(models) => {
                 result.state = ConnectionState::Connected;
-                result.models = Some(catalog.data.into_iter().map(Into::into).collect());
+                result.models = Some(models);
                 result.media_error = media_error.map(str::to_owned);
             }
-        }
+            Err(error) => {
+                result.error = Some(error);
+            }
+        },
         Err(_) => result.error = Some("Magpie 返回了无效的模型目录。".into()),
     }
     result.clone()
@@ -708,5 +795,63 @@ mod tests {
             refresh(Some(&redirect), None).await.state,
             ConnectionState::Connected
         );
+    }
+
+    #[tokio::test]
+    async fn parses_v016300_array_native_endpoints_and_merges_cross_category_entries() {
+        let router = Router::new()
+            .route(
+                "/api/hello",
+                get(|| async { Json(json!({"name": "magpie", "version": "0.1.6300"})) }),
+            )
+            .route(
+                "/v1/models",
+                get(|| async {
+                    Json(json!({"data": [
+                        {
+                            "id": "minimax-code/MiniMax-M4",
+                            "display_name": "MiniMax-M4",
+                            "owned_by": "minimax-code",
+                            "native_endpoints": ["/v1/messages"],
+                            "modalities": {"input": ["text"], "output": ["text"]}
+                        },
+                        {
+                            "id": "minimax-code/MiniMax-Image",
+                            "display_name": "MiniMax Image",
+                            "owned_by": "minimax-code",
+                            "native_endpoints": ["/v1/chat/completions"],
+                            "modalities": {"input": ["text", "image"], "output": ["image"]}
+                        },
+                        {
+                            "id": "minimax-code/MiniMax-Image",
+                            "display_name": "MiniMax Image",
+                            "owned_by": "minimax-code",
+                            "kind": "image",
+                            "supported_endpoint_types": ["image-generation", "image-edit"],
+                            "modalities": {"input": ["text", "image"], "output": ["image"]}
+                        },
+                        {
+                            "id": "vendor/empty-native",
+                            "native_endpoints": []
+                        }
+                    ]}))
+                }),
+            );
+        let address = serve(router).await;
+        let result = refresh(Some(&address), None).await;
+        assert_eq!(result.state, ConnectionState::Connected);
+        let models = result.models.unwrap();
+        assert_eq!(models.len(), 3);
+        assert_eq!(models[0].native_endpoints, Some(true));
+        assert!(models[0].is_chat());
+        assert_eq!(models[1].id, "minimax-code/MiniMax-Image");
+        assert_eq!(models[1].kind.as_deref(), Some("image"));
+        assert!(!models[1].is_chat());
+        assert_eq!(
+            models[1].supported_endpoint_types,
+            ["image-generation".to_string(), "image-edit".to_string()]
+        );
+        assert_eq!(models[1].native_endpoints, Some(true));
+        assert_eq!(models[2].native_endpoints, Some(false));
     }
 }

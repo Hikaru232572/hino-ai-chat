@@ -14,6 +14,7 @@ import type {
   RealtimeEvent,
   RealtimeRoute,
   Conversation,
+  ConversationUsage,
   Message,
   Provider,
   ProviderInput,
@@ -33,6 +34,7 @@ import type {
   SideChatEvent,
   WorkspaceRevertOutcome,
   MagpieStatus,
+  DiscoveredMagpie,
   ImportPreview,
   ImportSelection,
   ImportReport,
@@ -132,7 +134,12 @@ export const bridge = {
           before: before ?? null,
         })
       : Promise.resolve([]),
-  newConversation: (botId: string, modelEntryId: string | null, agentModelId?: string | null, sessionKind?: import("./types").SessionKind) =>
+  newConversation: (
+    botId: string,
+    modelEntryId: string | null,
+    agentModelId?: string | null,
+    sessionKind?: import("./types").SessionKind,
+  ): Promise<Conversation> =>
     desktop
       ? invoke<Conversation>("new_conversation", { botId, modelEntryId, agentModelId, sessionKind })
       : Promise.resolve({
@@ -141,6 +148,7 @@ export const bridge = {
           title: "新对话",
           modelEntryId,
           agentModelId,
+          workspace: null,
           sessionKind: botId === "hino" ? (sessionKind ?? "hino_personal") : "agent_task",
           updatedAt: new Date().toISOString(),
         }),
@@ -156,6 +164,24 @@ export const bridge = {
     desktop
       ? invoke<string | null>("set_agent_workspace", { conversationId, path })
       : Promise.resolve(path),
+  setBotWorkspace: (botId: string, path: string | null) =>
+    desktop
+      ? invoke<string | null>("set_bot_workspace", { botId, path })
+      : Promise.resolve(path),
+  addProjectFolder: (path: string) =>
+    desktop
+      ? invoke<string[]>("add_project_folder", { path })
+      : Promise.resolve([path]),
+  removeProjectFolder: (path: string) =>
+    desktop
+      ? invoke<string[]>("remove_project_folder", { path })
+      : Promise.resolve([]),
+  conversationUsage: (conversationId: string) =>
+    desktop
+      ? invoke<ConversationUsage | null>("get_conversation_usage", {
+          conversationId,
+        })
+      : Promise.resolve(null),
   selectModel: (conversationId: string, modelEntryId: string) =>
     desktop
       ? invoke<void>("select_model", { conversationId, modelEntryId })
@@ -175,6 +201,7 @@ export const bridge = {
   listAgentModels: () => invoke<AgentModel[]>("list_agent_models"),
   getMagpieStatus: () => desktop ? invoke<MagpieStatus>("get_magpie_status") : Promise.resolve(null),
   refreshMagpie: () => desktop ? invoke<MagpieStatus>("refresh_magpie") : Promise.resolve(null),
+  scanLocalMagpie: () => desktop ? invoke<DiscoveredMagpie[]>("scan_local_magpie") : Promise.resolve([]),
   saveMagpieGateway: (input: { manualUrl: string | null; gatewayKey?: string }) =>
     invoke<MagpieStatus>("save_magpie_gateway", { input }),
   setConversationAgentModel: (conversationId: string, agentModelId: string) =>

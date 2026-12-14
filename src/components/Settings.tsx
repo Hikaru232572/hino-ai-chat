@@ -4,6 +4,7 @@ import {
   Brain,
   Check,
   Download,
+  FolderOpen,
   Monitor,
   Moon,
   Plus,
@@ -31,6 +32,11 @@ import {
   resolveOrbAccessory,
   useOrbAppearance,
 } from "../state/orbAppearance";
+import {
+  useAmbientAtmosphere,
+  type CanvasTextureMode,
+  type ComposerGlowMode,
+} from "../state/ambientAtmosphere";
 import { transitionTheme } from "../utils/themeTransition";
 import type { Provider, ProviderInput } from "../types";
 import LivingOrb from "./common/LivingOrb";
@@ -96,7 +102,12 @@ export default function Settings({
   initialView?: SettingsView;
   onOpenAutomationConversation: (id: string) => Promise<void>;
 }) {
-  const { providers, theme, setTheme, refresh } = useChat();
+  const { providers, bots, theme, setTheme, refresh, setBotWorkspace } = useChat();
+  const hinoWorkspace = bots.find((b) => b.id === "hino")?.workspace ?? "";
+  const [hinoWsDraft, setHinoWsDraft] = useState(hinoWorkspace);
+  const [hinoWsBusy, setHinoWsBusy] = useState(false);
+  const [hinoWsStatus, setHinoWsStatus] = useState("");
+  const [hinoWsError, setHinoWsError] = useState("");
   const locale = useLocale((s) => s.locale);
   const setLocale = useLocale((s) => s.setLocale);
   const displayName = useProfile((p) => p.displayName);
@@ -105,6 +116,10 @@ export default function Settings({
   const setOrbMode = useOrbAppearance((s) => s.setMode);
   const doubleClickCycle = useOrbAppearance((s) => s.doubleClickCycle);
   const setDoubleClickCycle = useOrbAppearance((s) => s.setDoubleClickCycle);
+  const ambientMode = useAmbientAtmosphere((s) => s.mode);
+  const setAmbientMode = useAmbientAtmosphere((s) => s.setMode);
+  const canvasTexture = useAmbientAtmosphere((s) => s.texture);
+  const setCanvasTexture = useAmbientAtmosphere((s) => s.setTexture);
   const [view, setView] = useState<SettingsView>(initialView);
   const [input, setInput] = useState<ProviderInput>(blank);
   const [error, setError] = useState("");
@@ -135,9 +150,27 @@ export default function Settings({
   useEffect(() => {
     if (open) {
       setView(initialView);
+      setHinoWsDraft(hinoWorkspace);
+      setHinoWsStatus("");
+      setHinoWsError("");
       if (initialView === "providers") edit(providers[0]);
     }
-  }, [open, initialView]);
+  }, [open, initialView, hinoWorkspace]);
+
+  const applyHinoWorkspace = async (next: string | null) => {
+    setHinoWsBusy(true);
+    setHinoWsError("");
+    setHinoWsStatus("");
+    try {
+      const savedPath = await setBotWorkspace("hino", next);
+      setHinoWsDraft(savedPath ?? "");
+      setHinoWsStatus(t(locale, "settings.hinoWorkspaceSaved"));
+    } catch (e) {
+      setHinoWsError(String(e));
+    } finally {
+      setHinoWsBusy(false);
+    }
+  };
 
   const update = (patch: Partial<ProviderInput>) => {
     setInput((v) => ({ ...v, ...patch }));
@@ -373,6 +406,68 @@ export default function Settings({
                     })}
                   </div>
 
+                  {/* Composer Rim Glow & Canvas Texture Controls */}
+                  <div className="v2-form-card v2-core-model-card">
+                    <div className="v2-core-model-row">
+                      <div className="v2-core-model-copy">
+                        <strong>{t(locale, "settings.ambientLabel")}</strong>
+                        <small>{t(locale, "settings.ambientSub")}</small>
+                      </div>
+                      <div
+                        className="v2-segmented v2-ambient-segmented"
+                        role="group"
+                        aria-label={t(locale, "settings.ambientLabel")}
+                      >
+                        {(
+                          [
+                            ["amber", t(locale, "settings.ambientDynamic")],
+                            ["sunset", t(locale, "settings.ambientAmber")],
+                            ["off", t(locale, "settings.ambientMinimal")],
+                          ] as [ComposerGlowMode, string][]
+                        ).map(([modeKey, modeLabel]) => (
+                          <button
+                            key={modeKey}
+                            type="button"
+                            className={`v2-seg-btn ${ambientMode === modeKey ? "is-active" : ""}`}
+                            aria-pressed={ambientMode === modeKey}
+                            onClick={() => setAmbientMode(modeKey)}
+                          >
+                            {modeLabel}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="v2-core-model-row v2-setting-divider">
+                      <div className="v2-core-model-copy">
+                        <strong>{t(locale, "settings.textureLabel")}</strong>
+                        <small>{t(locale, "settings.textureSub")}</small>
+                      </div>
+                      <div
+                        className="v2-segmented v2-ambient-segmented"
+                        role="group"
+                        aria-label={t(locale, "settings.textureLabel")}
+                      >
+                        {(
+                          [
+                            ["washi", t(locale, "settings.textureDots")],
+                            ["grain", t(locale, "settings.textureWashi")],
+                            ["none", t(locale, "settings.textureNone")],
+                          ] as [CanvasTextureMode, string][]
+                        ).map(([texKey, texLabel]) => (
+                          <button
+                            key={texKey}
+                            type="button"
+                            className={`v2-seg-btn ${canvasTexture === texKey ? "is-active" : ""}`}
+                            aria-pressed={canvasTexture === texKey}
+                            onClick={() => setCanvasTexture(texKey)}
+                          >
+                            {texLabel}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
                   {/* Global Language & Editorial Typography Switcher */}
                   <div className="v2-locale-section">
                     <div className="v2-locale-head">
@@ -434,6 +529,77 @@ export default function Settings({
                         maxLength={40}
                       />
                     </label>
+                    <div className="v2-field">
+                      <span>{t(locale, "settings.hinoWorkspaceLabel")}</span>
+                      <div className="v2-ws-input-row">
+                        <input
+                          className="v2-mono-input"
+                          value={hinoWsDraft}
+                          disabled={hinoWsBusy}
+                          placeholder={t(locale, "bot.workspacePlaceholder")}
+                          onChange={(e) => {
+                            setHinoWsDraft(e.target.value);
+                            setHinoWsStatus("");
+                            setHinoWsError("");
+                          }}
+                        />
+                        {desktop && (
+                          <button
+                            type="button"
+                            className="v2-btn-ghost"
+                            disabled={hinoWsBusy}
+                            onClick={() =>
+                              void (async () => {
+                                const selected =
+                                  await bridge.chooseWorkspaceDirectory();
+                                if (selected !== null) {
+                                  await applyHinoWorkspace(selected);
+                                }
+                              })()
+                            }
+                          >
+                            <FolderOpen size={13.5} />
+                            <span>{t(locale, "bot.workspaceBrowse")}</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="v2-btn-ghost"
+                          disabled={
+                            hinoWsBusy ||
+                            hinoWsDraft.trim() === hinoWorkspace.trim()
+                          }
+                          onClick={() =>
+                            void applyHinoWorkspace(hinoWsDraft.trim() || null)
+                          }
+                        >
+                          {t(locale, "extensions.save")}
+                        </button>
+                        {hinoWorkspace && (
+                          <button
+                            type="button"
+                            className="v2-btn-ghost"
+                            disabled={hinoWsBusy}
+                            onClick={() => void applyHinoWorkspace(null)}
+                          >
+                            {t(locale, "bot.workspaceClear")}
+                          </button>
+                        )}
+                      </div>
+                      <small className="v2-field-hint">
+                        {t(locale, "settings.hinoWorkspaceHint")}
+                      </small>
+                      {hinoWsStatus && (
+                        <small className="v2-field-hint" role="status">
+                          {hinoWsStatus}
+                        </small>
+                      )}
+                      {hinoWsError && (
+                        <p className="form-error" role="alert">
+                          {hinoWsError}
+                        </p>
+                      )}
+                    </div>
                   </div>
 
                   {/* Orb Wardrobe (光球装扮) */}

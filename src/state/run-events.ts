@@ -83,6 +83,18 @@ export function applyChatEvent(s: ChatState, e: ChatEvent): EventTransition {
         : null,
     };
   }
+  if (e.kind === "usage") {
+    return {
+      patch: e.usage
+        ? {
+            conversationUsages: {
+              ...s.conversationUsages,
+              [e.conversationId]: e.usage,
+            },
+          }
+        : null,
+    };
+  }
   if (e.kind === "sending") {
     return {
       patch: patchActiveRun(s, e.conversationId, {

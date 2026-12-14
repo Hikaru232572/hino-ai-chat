@@ -1,8 +1,19 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import ContextNotice from "../src/components/ContextNotice";
+import MagpieSettings from "../src/components/MagpieSettings";
+import ComposerUsageWidgets, {
+  formatCompactTokens,
+  formatExactTokens,
+  summarizeUsage,
+} from "../src/components/chat/ComposerUsageWidgets";
+import MessageItem from "../src/components/chat/MessageItem";
 import PlanBar from "../src/components/chat/PlanBar";
+import Topbar from "../src/components/layout/Topbar";
+import Sidebar, { buildProjectGroups } from "../src/components/layout/Sidebar";
 import LivingOrb from "../src/components/common/LivingOrb";
+import { useAmbientAtmosphere } from "../src/state/ambientAtmosphere";
 import CommandPalette from "../src/components/layout/CommandPalette";
 import WorkbenchPanel from "../src/components/workbench/WorkbenchPanel";
 import {
@@ -11,6 +22,7 @@ import {
   pickLocalizedGreeting,
   t,
 } from "../src/i18n/messages";
+import { useChat } from "../src/state/chat";
 import { LOCALE_OPTIONS, useLocale } from "../src/state/locale";
 import {
   ORB_ACCESSORIES,
@@ -196,5 +208,299 @@ describe("V2 Editorial Workbench UI components", () => {
     expect(useLocale.getState().locale).toBe("ja");
     useLocale.getState().setLocale("zh-CN");
     expect(useLocale.getState().locale).toBe("zh-CN");
+  });
+
+  it("renders user messages as right-aligned bubble cards and assistant replies on the left", () => {
+    const userMsg: Message = {
+      id: "m-user-1",
+      conversationId: "c-1",
+      turnId: "t-1",
+      role: "user",
+      content: "你好",
+      modelLabel: "",
+      status: "done",
+      error: null,
+      createdAt: "2026-12-13T00:00:00Z",
+    };
+    const assistantMsg: Message = {
+      id: "m-assistant-1",
+      conversationId: "c-1",
+      turnId: "t-1",
+      role: "assistant",
+      content: "你好呀！我在呢",
+      modelLabel: "DeepSeek",
+      status: "done",
+      error: null,
+      createdAt: "2026-12-13T00:00:01Z",
+    };
+    const commonProps = {
+      currentBot: { id: "hino", name: "Hino", persona: "", hasAvatar: false, updatedAt: "" },
+      currentBotId: "hino",
+      addAttachmentsEnabled: true,
+      copied: false,
+      modeSwitchBusy: false,
+      canRetryTurn: false,
+      mediaJobs: [],
+      onRefreshMedia: vi.fn(),
+      onPreviewAttachment: vi.fn(),
+      onOpenAttachment: vi.fn(),
+      onReferenceAttachment: vi.fn(),
+      onCopy: vi.fn(),
+      onRetryTurn: vi.fn(),
+    };
+
+    const userHtml = renderToStaticMarkup(
+      createElement(MessageItem, { ...commonProps, message: userMsg }),
+    );
+    expect(userHtml).toContain("v2-message-user");
+    expect(userHtml).toContain("v2-user-card");
+    expect(userHtml).not.toContain("v2-user-headline");
+
+    const assistantHtml = renderToStaticMarkup(
+      createElement(MessageItem, { ...commonProps, message: assistantMsg }),
+    );
+    expect(assistantHtml).toContain("v2-message-assistant");
+    expect(assistantHtml).toContain("v2-assistant-body");
+    expect(assistantHtml).toContain("DeepSeek");
+  });
+
+  it("omits workspace selector from Topbar and omits routine ContextNotice summary", () => {
+    const topbarHtml = renderToStaticMarkup(
+      createElement(Topbar, {
+        collapsed: false,
+        openButtonRef: { current: null },
+        bots: [{ id: "hino", name: "Hino", persona: "", hasAvatar: false, updatedAt: "" }],
+        currentBot: { id: "hino", name: "Hino", persona: "", hasAvatar: false, updatedAt: "" },
+        currentBotId: "hino",
+        deletingBots: [],
+        sessionKind: "agent_task",
+        onToggleSidebar: vi.fn(),
+        onSelectBot: vi.fn(),
+        onEditBot: vi.fn(),
+        onCreateBot: vi.fn(),
+        onOpenPalette: vi.fn(),
+        onOpenMemory: vi.fn(),
+      }),
+    );
+    expect(topbarHtml).not.toContain("v2-workspace-chip");
+    expect(topbarHtml).not.toContain("默认目录");
+
+    const prevChat = useChat.getState();
+    try {
+      useChat.setState({
+        current: "c-notice",
+        contextNotices: {
+          "c-notice": {
+            mode: "claudeCode",
+            windowTokens: 200000,
+            windowSource: "known",
+            softLimit: 180000,
+            estimatedInput: 120,
+            inputLimit: 8192,
+            historyTurns: 1,
+            memoryCount: 0,
+            excerptCount: 0,
+            omittedTurns: 0,
+            filteredTurns: 0,
+            reasons: [],
+          },
+        },
+        contextIssues: {},
+      });
+      const noticeHtml = renderToStaticMarkup(
+        createElement(ContextNotice, { onSettings: vi.fn(), onPersona: vi.fn() }),
+      );
+      expect(noticeHtml).toBe("");
+    } finally {
+      useChat.setState(prevChat, true);
+    }
+  });
+
+  it("groups only agent_task conversations into Codex-style project folders and keeps Hino personal out of projects", () => {
+    const groups = buildProjectGroups(
+      ["D:\\work\\hino-ai-chat-main", "D:\\work\\TRAV"],
+      [
+        {
+          id: "c-hino",
+          botId: "hino",
+          sessionKind: "hino_personal",
+          title: "和 Hino 的日常聊天",
+          modelEntryId: null,
+          updatedAt: "2026-12-13T00:00:00Z",
+        },
+        {
+          id: "c-bot",
+          botId: "bot-1",
+          sessionKind: "bot_personal",
+          title: "子专员的对话",
+          modelEntryId: null,
+          updatedAt: "2026-12-13T00:00:00Z",
+        },
+        {
+          id: "c-task-1",
+          botId: "hino",
+          sessionKind: "agent_task",
+          workspace: "d:\\work\\hino-ai-chat-main\\",
+          title: "实施阶段 E.1",
+          modelEntryId: null,
+          updatedAt: "2026-12-13T00:00:01Z",
+        },
+        {
+          id: "c-task-2",
+          botId: "hino",
+          sessionKind: "agent_task",
+          workspace: null,
+          title: "临时任务",
+          modelEntryId: null,
+          updatedAt: "2026-12-13T00:00:02Z",
+        },
+      ],
+      "默认目录",
+    );
+
+    expect(groups.map((g) => g.label)).toEqual([
+      "hino-ai-chat-main",
+      "TRAV",
+      "默认目录",
+    ]);
+    expect(groups[0].tasks.map((task) => task.id)).toEqual(["c-task-1"]);
+    expect(groups[1].tasks).toEqual([]);
+    expect(groups[2].tasks.map((task) => task.id)).toEqual(["c-task-2"]);
+
+    const html = renderToStaticMarkup(
+      createElement(Sidebar, {
+        collapsed: false,
+        closeButtonRef: { current: null },
+        bots: [
+          { id: "hino", name: "Hino", persona: "", hasAvatar: false, updatedAt: "" },
+          { id: "bot-1", name: "前端专员", persona: "", hasAvatar: false, workspace: "D:\\work\\TRAV", updatedAt: "" },
+        ],
+        currentBotId: "bot-1",
+        sessionKind: "bot_personal",
+        deletingBots: [],
+        conversations: [],
+        allConversations: [
+          {
+            id: "c-hino",
+            botId: "hino",
+            sessionKind: "hino_personal",
+            title: "和 Hino 的日常聊天",
+            modelEntryId: null,
+            updatedAt: "2026-12-13T00:00:00Z",
+          },
+          {
+            id: "c-bot",
+            botId: "bot-1",
+            sessionKind: "bot_personal",
+            title: "子专员的对话",
+            modelEntryId: null,
+            updatedAt: "2026-12-13T00:00:00Z",
+          },
+          {
+            id: "c-task-1",
+            botId: "hino",
+            sessionKind: "agent_task",
+            workspace: "D:\\work\\hino-ai-chat-main",
+            title: "实施阶段 E.1",
+            modelEntryId: null,
+            updatedAt: "2026-12-13T00:00:01Z",
+          },
+        ],
+        projectFolders: ["D:\\work\\hino-ai-chat-main"],
+        currentConversationId: "c-bot",
+        activeConversationIds: [],
+        pendingPermissionConversationIds: [],
+        hasActiveAgentModel: true,
+        actualTheme: "light",
+        onSelectBot: vi.fn(),
+        onEditBot: vi.fn(),
+        onCreateBot: vi.fn(),
+        onNewChat: vi.fn(),
+        onNewBotChat: vi.fn(),
+        onAddProjectFolder: vi.fn(),
+        onRemoveProjectFolder: vi.fn(),
+        onOpenSearch: vi.fn(),
+        onOpenMemory: vi.fn(),
+        onOpenConversation: vi.fn(),
+        onRequestDelete: vi.fn(),
+        onOpenSettings: vi.fn(),
+        onToggleTheme: vi.fn(),
+      }),
+    );
+
+    expect(html).not.toContain("和 Hino 的日常聊天");
+    expect(html).toContain("子专员的对话");
+    expect(html).toContain("hino-ai-chat-main");
+    expect(html).toContain("实施阶段 E.1");
+  });
+
+  it("summarizes token/cache/context telemetry and renders compact icon widgets", () => {
+    const summary = summarizeUsage({
+      inputTokens: 2718,
+      cacheReadTokens: 77056,
+      cacheCreationTokens: 0,
+      outputTokens: 889,
+      contextUsed: 27700,
+      contextWindow: 1_000_000,
+      systemTokens: 1900,
+      toolTokens: 17400,
+      messageTokens: 2100,
+    });
+    expect(summary.totalTokens).toBe(80663);
+    expect(summary.cacheHitPct).toBe(97);
+    expect(summary.contextPct).toBe(3);
+    expect(formatExactTokens(80663)).toBe("80,663 tok");
+    expect(formatCompactTokens(27700)).toBe("27.7K");
+    expect(formatCompactTokens(1_000_000)).toBe("1M");
+
+    const widgetHtml = renderToStaticMarkup(
+      createElement(ComposerUsageWidgets, {
+        locale: "zh-CN",
+        visible: true,
+        usage: {
+          inputTokens: 2718,
+          cacheReadTokens: 77056,
+          cacheCreationTokens: 0,
+          outputTokens: 889,
+          contextUsed: 27700,
+          contextWindow: 1_000_000,
+          systemTokens: 1900,
+          toolTokens: 17400,
+          messageTokens: 2100,
+        },
+      }),
+    );
+    expect(widgetHtml).toContain("v2-usage-widgets");
+    expect(widgetHtml).toContain("v2-ctx-ring");
+    expect(widgetHtml).toContain("Token 用量");
+    expect(widgetHtml).toContain("上下文用量");
+  });
+
+  it("renders redesigned V2 Magpie settings with one-click local scan CTA", () => {
+    const html = renderToStaticMarkup(createElement(MagpieSettings));
+    expect(html).toContain("v2-magpie-settings");
+    expect(html).toContain("v2-magpie-status-card");
+    expect(html).toContain("一键扫描本机");
+    expect(html).toContain("Base URL");
+    expect(html).toContain("网关 Key");
+    expect(html).not.toContain("magpie-card");
+  });
+
+  it("switches composer warm rim glow and canvas texture modes cleanly", () => {
+    useAmbientAtmosphere.getState().setMode("amber");
+    expect(useAmbientAtmosphere.getState().mode).toBe("amber");
+    useAmbientAtmosphere.getState().setMode("sunset");
+    expect(useAmbientAtmosphere.getState().mode).toBe("sunset");
+    useAmbientAtmosphere.getState().setMode("off");
+    expect(useAmbientAtmosphere.getState().mode).toBe("off");
+    useAmbientAtmosphere.getState().setMode("amber");
+
+    useAmbientAtmosphere.getState().setTexture("washi");
+    expect(useAmbientAtmosphere.getState().texture).toBe("washi");
+    useAmbientAtmosphere.getState().setTexture("grain");
+    expect(useAmbientAtmosphere.getState().texture).toBe("grain");
+    useAmbientAtmosphere.getState().setTexture("none");
+    expect(useAmbientAtmosphere.getState().texture).toBe("none");
+    useAmbientAtmosphere.getState().setTexture("washi");
   });
 });

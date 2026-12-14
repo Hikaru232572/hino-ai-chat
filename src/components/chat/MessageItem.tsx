@@ -21,7 +21,6 @@ const MarkdownMessage = lazy(() => import("../MarkdownMessage"));
 
 export interface MessageItemProps {
   message: Message;
-  isOpeningPrompt?: boolean;
   currentBot: Bot | undefined;
   currentBotId: string;
   addAttachmentsEnabled: boolean;
@@ -42,7 +41,6 @@ export interface MessageItemProps {
 
 export default function MessageItem({
   message: m,
-  isOpeningPrompt = false,
   currentBot,
   currentBotId,
   addAttachmentsEnabled,
@@ -57,13 +55,6 @@ export default function MessageItem({
   onCopy,
   onRetryTurn,
 }: MessageItemProps) {
-  const isShortEditorialHeading =
-    m.role === "user" &&
-    isOpeningPrompt &&
-    m.content.trim().length > 0 &&
-    m.content.trim().length <= 52 &&
-    !m.content.includes("\n");
-
   const botName = currentBot?.name ?? "Hino";
 
   return (
@@ -85,12 +76,7 @@ export default function MessageItem({
 
       {m.role === "user" ? (
         <div className="v2-user-block">
-          {m.content &&
-            (isShortEditorialHeading ? (
-              <h2 className="v2-user-headline prompt-serif">{m.content}</h2>
-            ) : (
-              <div className="v2-user-card">{m.content}</div>
-            ))}
+          {m.content && <div className="v2-user-card">{m.content}</div>}
           {!!m.attachments?.length && (
             <ul
               className="attachment-list history-attachments v2-msg-attachments"

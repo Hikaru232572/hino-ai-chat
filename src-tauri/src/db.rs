@@ -50,11 +50,21 @@ impl Db {
             .map_err(err)
     }
     pub fn bots(&self) -> Result<Vec<Bot>, String> {
-        let mut st=self.conn.prepare("SELECT id,name,persona,avatar_png IS NOT NULL,updated_at,memory_mode FROM bots ORDER BY id='hino' DESC,created_at,rowid").map_err(err)?;
+        let mut st = self
+            .conn
+            .prepare(
+                "SELECT b.id,b.name,b.persona,b.avatar_png IS NOT NULL,b.updated_at,b.memory_mode,s.value
+                 FROM bots b
+                 LEFT JOIN settings s ON s.key = 'bot_workspace:' || b.id
+                 ORDER BY b.id='hino' DESC,b.created_at,b.rowid",
+            )
+            .map_err(err)?;
         let rows = st
             .query_map([], |r| {
+                let workspace: Option<String> = r.get(6)?;
                 Ok(Bot {
                     memory_mode: r.get(5)?,
+                    workspace: workspace.filter(|value| !value.trim().is_empty()),
                     id: r.get(0)?,
                     name: r.get(1)?,
                     persona: r.get(2)?,
@@ -250,8 +260,8 @@ impl Db {
         tx.execute("DELETE FROM bots WHERE id=?", [bot])
             .map_err(err)?;
         tx.execute(
-            "DELETE FROM settings WHERE key=?",
-            [format!("last_conversation:{bot}")],
+            "DELETE FROM settings WHERE key=? OR key=?",
+            params![format!("last_conversation:{bot}"), format!("bot_workspace:{bot}")],
         )
         .map_err(err)?;
         tx.execute(
@@ -446,6 +456,7 @@ impl Db {
         let c = Conversation {
             session_kind: session_kind.into(),
             agent_model_id,
+            workspace: None,
             id: id(),
             bot_id: bot.into(),
             title: "新对话".into(),
@@ -461,11 +472,21 @@ impl Db {
         Ok(c)
     }
     pub fn conversations(&self) -> Result<Vec<Conversation>, String> {
-        let mut st=self.conn.prepare("SELECT id,title,model_entry_id,updated_at,bot_id,agent_model_id,session_kind FROM conversations ORDER BY updated_at DESC,rowid DESC").map_err(err)?;
+        let mut st = self
+            .conn
+            .prepare(
+                "SELECT c.id,c.title,c.model_entry_id,c.updated_at,c.bot_id,c.agent_model_id,c.session_kind,s.value
+                 FROM conversations c
+                 LEFT JOIN settings s ON s.key = 'agent_workspace:' || c.id
+                 ORDER BY c.updated_at DESC,c.rowid DESC",
+            )
+            .map_err(err)?;
         let rows = st
             .query_map([], |r| {
+                let workspace: Option<String> = r.get(7)?;
                 Ok(Conversation {
                     session_kind: r.get(6)?,
+                    workspace: workspace.filter(|value| !value.trim().is_empty()),
                     id: r.get(0)?,
                     title: r.get(1)?,
                     model_entry_id: r.get(2)?,
@@ -478,6 +499,75 @@ impl Db {
             .collect::<Result<Vec<_>, _>>()
             .map_err(err)?;
         Ok(rows)
+    }
+
+    pub fn project_folders(&self) -> Result<Vec<String>, String> {
+        let Some(raw) = self.setting("project_folders")? else {
+            return Ok(Vec::new());
+        };
+        let list: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+        Ok(list.into_iter().filter(|p| !p.trim().is_empty()).collect())
+    }
+
+    pub fn add_project_folder(&self, path: &str) -> Result<Vec<String>, String> {
+        let Some(valid) = Self::validate_workspace_path(Some(path))? else {
+            return Err("请选择有效的本地文件夹。".into());
+        };
+        let normalized = valid.to_string_lossy().into_owned();
+        let mut folders = self.project_folders()?;
+        let exists = folders.iter().any(|existing| {
+            #[cfg(windows)]
+            {
+                existing.eq_ignore_ascii_case(&normalized)
+            }
+            #[cfg(not(windows))]
+            {
+                existing == &normalized
+            }
+        });
+        if !exists {
+            folders.push(normalized);
+            let encoded = serde_json::to_string(&folders).map_err(|e| e.to_string())?;
+            self.set_setting("project_folders", &encoded)?;
+        }
+        Ok(folders)
+    }
+
+    pub fn remove_project_folder(&self, path: &str) -> Result<Vec<String>, String> {
+        let target = path.trim();
+        let mut folders = self.project_folders()?;
+        folders.retain(|existing| {
+            #[cfg(windows)]
+            {
+                !existing.eq_ignore_ascii_case(target)
+            }
+            #[cfg(not(windows))]
+            {
+                existing != target
+            }
+        });
+        let encoded = serde_json::to_string(&folders).map_err(|e| e.to_string())?;
+        self.set_setting("project_folders", &encoded)?;
+        Ok(folders)
+    }
+
+    pub fn conversation_usage(
+        &self,
+        conversation: &str,
+    ) -> Result<Option<ConversationUsage>, String> {
+        let Some(raw) = self.setting(&format!("conv_usage:{conversation}"))? else {
+            return Ok(None);
+        };
+        Ok(serde_json::from_str(&raw).ok())
+    }
+
+    pub fn save_conversation_usage(
+        &self,
+        conversation: &str,
+        usage: &ConversationUsage,
+    ) -> Result<(), String> {
+        let encoded = serde_json::to_string(usage).map_err(|e| e.to_string())?;
+        self.set_setting(&format!("conv_usage:{conversation}"), &encoded)
     }
     pub(crate) fn validate_agent_target(&self, id: &str) -> Result<(), String> {
         let (provider, url, model): (String, String, String) = self.conn.query_row(

@@ -481,6 +481,191 @@ pub(crate) fn agent_error(error: &str) -> String {
     format!("{summary} {error}")
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredMagpie {
+    pub url: String,
+    pub version: Option<String>,
+    pub source: String,
+    pub needs_key: bool,
+    pub is_current: bool,
+}
+
+#[derive(Deserialize)]
+struct HelloProbe {
+    name: String,
+    version: Option<String>,
+}
+
+fn local_magpie_config_ports() -> Vec<u16> {
+    let mut dirs = Vec::new();
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from) {
+        if xdg.is_absolute() {
+            dirs.push(xdg.join("magpie").join("settings.json"));
+        }
+    }
+    let home_key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    if let Some(home) = std::env::var_os(home_key).filter(|v| !v.is_empty()) {
+        dirs.push(
+            std::path::PathBuf::from(home)
+                .join(".config")
+                .join("magpie")
+                .join("settings.json"),
+        );
+    }
+    if cfg!(windows) {
+        for var in ["APPDATA", "LOCALAPPDATA"] {
+            if let Some(base) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+                dirs.push(
+                    std::path::PathBuf::from(base)
+                        .join("magpie")
+                        .join("settings.json"),
+                );
+            }
+        }
+    }
+    let mut ports = Vec::new();
+    for path in dirs {
+        if let Ok(bytes) = std::fs::read(&path) {
+            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                if let Some(port) = val.get("port").and_then(|p| p.as_u64()) {
+                    if (1024..=65535).contains(&port) {
+                        let p = port as u16;
+                        if !ports.contains(&p) {
+                            ports.push(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ports
+}
+
+async fn probe_local_magpie_url(
+    client: reqwest::Client,
+    url: String,
+    source: &'static str,
+    saved_key: Option<String>,
+    is_current: bool,
+) -> Option<DiscoveredMagpie> {
+    let endpoint = format!("{url}/api/hello");
+    let mut keys: Vec<&str> = vec![magpie::CLIENT_KEY];
+    if let Some(k) = saved_key.as_deref().filter(|s| !s.trim().is_empty()) {
+        keys.push(k);
+    }
+    let mut saw_auth = false;
+    for key in keys {
+        let Ok(resp) = client.get(&endpoint).header("x-api-key", key).send().await else {
+            return None;
+        };
+        if resp.status().is_success() {
+            if let Ok(hello) = resp.json::<HelloProbe>().await {
+                if hello.name == "magpie" {
+                    return Some(DiscoveredMagpie {
+                        url,
+                        version: hello.version,
+                        source: source.into(),
+                        needs_key: false,
+                        is_current,
+                    });
+                }
+            }
+            return None;
+        }
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED
+            || resp.status() == reqwest::StatusCode::FORBIDDEN
+        {
+            saw_auth = true;
+            continue;
+        }
+        return None;
+    }
+    if saw_auth && source == "config" {
+        return Some(DiscoveredMagpie {
+            url,
+            version: None,
+            source: source.into(),
+            needs_key: true,
+            is_current,
+        });
+    }
+    None
+}
+
+impl AppState {
+    pub async fn scan_local_magpie(&self) -> Result<Vec<DiscoveredMagpie>, String> {
+        let (manual_url, saved_key) = self.with_db(|db| {
+            let cfg = db.magpie_config()?;
+            Ok((cfg.manual_url.clone(), cfg.key().ok().flatten()))
+        })?;
+        let current_url = self
+            .magpie_status()
+            .ok()
+            .and_then(|s| s.url)
+            .or_else(|| manual_url.clone());
+
+        let mut candidates: Vec<(String, &'static str)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut push = |url: String, source: &'static str| {
+            let key = url.to_ascii_lowercase();
+            if seen.insert(key) {
+                candidates.push((url, source));
+            }
+        };
+
+        for port in local_magpie_config_ports() {
+            push(format!("http://127.0.0.1:{port}"), "config");
+        }
+        if let Some(manual) = manual_url.as_deref() {
+            if magpie::is_loopback(manual) {
+                push(manual.to_owned(), "saved");
+            }
+        }
+        for port in 3425u16..=3435 {
+            push(format!("http://127.0.0.1:{port}"), "scan");
+        }
+
+        let client = reqwest::Client::builder()
+            .user_agent(magpie::USER_AGENT)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_millis(800))
+            .build()
+            .map_err(|_| "无法初始化本机 Magpie 扫描客户端。".to_string())?;
+
+        let mut join_set = tokio::task::JoinSet::new();
+        for (url, source) in candidates {
+            let is_current = current_url
+                .as_deref()
+                .is_some_and(|cur| cur.eq_ignore_ascii_case(&url));
+            let c = client.clone();
+            let k = saved_key.clone();
+            join_set.spawn(async move {
+                probe_local_magpie_url(c, url, source, k, is_current).await
+            });
+        }
+
+        let mut found = Vec::new();
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(Some(item)) = res {
+                found.push(item);
+            }
+        }
+        found.sort_by(|a, b| {
+            let rank = |s: &str| match s {
+                "config" => 0,
+                "saved" => 1,
+                _ => 2,
+            };
+            rank(&a.source)
+                .cmp(&rank(&b.source))
+                .then_with(|| a.url.cmp(&b.url))
+        });
+        Ok(found)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

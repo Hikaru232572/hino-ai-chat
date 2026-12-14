@@ -107,8 +107,17 @@ where
         );
     }
     let catalog = tools::definitions();
+    let catalog_bytes = serde_json::to_vec(&catalog).map(|v| v.len()).unwrap_or(0) as u64;
+    let system_bytes = PERSONA.len() as u64;
+    let mut usage_acc = state
+        .with_db(|db| db.conversation_usage(&prepared.conversation))?
+        .unwrap_or_default();
+    if prepared.notice.window_tokens > 0 {
+        usage_acc.context_window = Some(prepared.notice.window_tokens as u64);
+    }
     on_event(DispatchEvent::Ready)?;
     for step in 0..8 {
+        let messages_bytes = serde_json::to_vec(&messages).map(|v| v.len()).unwrap_or(0) as u64;
         let payload = client.payload(PERSONA, &messages, &catalog)?;
         let bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
         let mut audit = None;
@@ -157,6 +166,30 @@ where
             state.with_db(|db| db.mark_memory_delivery(&id, status, None))?;
         }
         let turn = result?;
+        let step_in = turn.usage.input_tokens.unwrap_or(0);
+        let step_cache_read = turn.usage.cache_read_tokens.unwrap_or(0);
+        let step_cache_create = turn.usage.cache_creation_tokens.unwrap_or(0);
+        let step_out = turn.usage.output_tokens.unwrap_or(0);
+        if step_in > 0 || step_cache_read > 0 || step_cache_create > 0 || step_out > 0 {
+            usage_acc.input_tokens = usage_acc.input_tokens.saturating_add(step_in);
+            usage_acc.cache_read_tokens = usage_acc.cache_read_tokens.saturating_add(step_cache_read);
+            usage_acc.cache_creation_tokens =
+                usage_acc.cache_creation_tokens.saturating_add(step_cache_create);
+            usage_acc.output_tokens = usage_acc.output_tokens.saturating_add(step_out);
+            let prompt_total = step_in
+                .saturating_add(step_cache_read)
+                .saturating_add(step_cache_create);
+            usage_acc.context_used = prompt_total.saturating_add(step_out);
+            let weight_sum = system_bytes + catalog_bytes + messages_bytes;
+            if prompt_total > 0 && weight_sum > 0 {
+                let sys = (prompt_total * system_bytes) / weight_sum;
+                let tools_t = (prompt_total * catalog_bytes) / weight_sum;
+                usage_acc.system_tokens = Some(sys);
+                usage_acc.tool_tokens = Some(tools_t);
+                usage_acc.message_tokens = Some(prompt_total.saturating_sub(sys + tools_t));
+            }
+            on_event(DispatchEvent::Usage(&usage_acc))?;
+        }
         if turn.tool_calls.is_empty() {
             if matches!(turn.stop_reason.as_str(), "tool_use" | "tool_calls") {
                 return Err("模型报告工具调用，但没有提供调用内容。".into());

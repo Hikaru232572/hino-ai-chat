@@ -79,7 +79,6 @@ export default function MessageList({
     displayName,
   );
   const nameIsLatin = /^[A-Za-z0-9\s._'-]+$/.test(greeting.name);
-  const firstUserId = messages.find((m) => m.role === "user")?.id;
   const isHino = currentBotId === "hino";
 
   return (
@@ -146,7 +145,6 @@ export default function MessageList({
               <MessageItem
                 key={m.id}
                 message={m}
-                isOpeningPrompt={m.id === firstUserId}
                 currentBot={currentBot}
                 currentBotId={currentBotId}
                 addAttachmentsEnabled={addAttachmentsEnabled}

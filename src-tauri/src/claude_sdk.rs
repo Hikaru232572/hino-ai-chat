@@ -791,6 +791,24 @@ async fn dispatch_bridge(
     };
     let mut progress =
         crate::stream_progress::StreamProgress::new(std::time::Instant::now());
+    let prior_usage = state
+        .with_db(|db| db.conversation_usage(&prepared.conversation))?
+        .unwrap_or_default();
+    let msg_est_tokens = prepared
+        .messages()
+        .iter()
+        .filter(|m| m.role != "system")
+        .map(|m| (m.content.len() as u64).div_ceil(3))
+        .sum::<u64>();
+    let sys_append_est = (system_prompt.len() as u64).div_ceil(3);
+    let fallback_window = (prepared.notice.window_tokens > 0)
+        .then_some(prepared.notice.window_tokens as u64);
+    let mut usage_tracker = SdkUsageTracker::new(
+        prior_usage,
+        fallback_window,
+        sys_append_est,
+        msg_est_tokens,
+    );
     let mut clock = tokio::time::interval(std::time::Duration::from_millis(1000));
     clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let outcome = async {
@@ -1038,6 +1056,9 @@ async fn dispatch_bridge(
                             on_event(DispatchEvent::ArtifactCreated(artifact))?;
                         }
                     }
+                    if let Some(snapshot) = usage_tracker.observe(message) {
+                        on_event(DispatchEvent::Usage(&snapshot))?;
+                    }
                 }
                 other => {
                     return Err(format!("Agent 桥返回未知事件：{}", other.unwrap_or("缺少类型")));
@@ -1132,4 +1153,212 @@ async fn dispatch_bridge(
         }
     })?;
     Ok("complete".into())
+}
+
+#[derive(Default, Clone, Copy)]
+struct StepUsage {
+    input: u64,
+    cache_read: u64,
+    cache_creation: u64,
+    output: u64,
+}
+
+impl StepUsage {
+    fn merge(&mut self, usage: &Value) -> bool {
+        let mut changed = false;
+        for (slot, key) in [
+            (&mut self.input, "input_tokens"),
+            (&mut self.cache_read, "cache_read_input_tokens"),
+            (&mut self.cache_creation, "cache_creation_input_tokens"),
+            (&mut self.output, "output_tokens"),
+        ] {
+            if let Some(v) = usage[key].as_u64() {
+                if v > *slot {
+                    *slot = v;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    fn prompt_total(&self) -> u64 {
+        self.input
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_creation)
+    }
+}
+
+struct SdkUsageTracker {
+    base: crate::models::ConversationUsage,
+    steps: std::collections::BTreeMap<String, StepUsage>,
+    active_step: Option<String>,
+    latest_step: Option<String>,
+    result_totals: Option<StepUsage>,
+    context_window: Option<u64>,
+    sys_append_est: u64,
+    msg_est_tokens: u64,
+    last_emitted: Option<crate::models::ConversationUsage>,
+}
+
+impl SdkUsageTracker {
+    fn new(
+        base: crate::models::ConversationUsage,
+        fallback_window: Option<u64>,
+        sys_append_est: u64,
+        msg_est_tokens: u64,
+    ) -> Self {
+        let context_window = base.context_window.or(fallback_window);
+        Self {
+            base,
+            steps: std::collections::BTreeMap::new(),
+            active_step: None,
+            latest_step: None,
+            result_totals: None,
+            context_window,
+            sys_append_est,
+            msg_est_tokens,
+            last_emitted: None,
+        }
+    }
+
+    fn observe(&mut self, message: &Value) -> Option<crate::models::ConversationUsage> {
+        let mut touched = false;
+        match message["type"].as_str() {
+            Some("stream_event") => {
+                let event = &message["event"];
+                match event["type"].as_str() {
+                    Some("message_start") => {
+                        let key = event["message"]["id"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("step-{}", self.steps.len()));
+                        self.active_step = Some(key.clone());
+                        self.latest_step = Some(key.clone());
+                        let entry = self.steps.entry(key).or_default();
+                        touched |= entry.merge(&event["message"]["usage"]);
+                    }
+                    Some("message_delta") => {
+                        let key = self
+                            .active_step
+                            .clone()
+                            .unwrap_or_else(|| "_turn".to_owned());
+                        self.latest_step = Some(key.clone());
+                        let entry = self.steps.entry(key).or_default();
+                        touched |= entry.merge(&event["usage"]);
+                    }
+                    _ => {}
+                }
+            }
+            Some("assistant") => {
+                let key = message["message"]["id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| self.active_step.clone())
+                    .unwrap_or_else(|| format!("step-{}", self.steps.len()));
+                self.latest_step = Some(key.clone());
+                let entry = self.steps.entry(key).or_default();
+                touched |= entry.merge(&message["message"]["usage"]);
+            }
+            Some("result") => {
+                if let Some(models) = message["modelUsage"].as_object() {
+                    if let Some(window) = models
+                        .values()
+                        .filter_map(|entry| entry["contextWindow"].as_u64())
+                        .find(|&w| w > 0)
+                    {
+                        self.context_window = Some(window);
+                        touched = true;
+                    }
+                }
+                if message["usage"].is_object() {
+                    let mut totals = StepUsage::default();
+                    if totals.merge(&message["usage"]) {
+                        self.result_totals = Some(totals);
+                        touched = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !touched {
+            return None;
+        }
+        let snapshot = self.snapshot();
+        if snapshot.input_tokens == 0
+            && snapshot.cache_read_tokens == 0
+            && snapshot.cache_creation_tokens == 0
+            && snapshot.output_tokens == 0
+        {
+            return None;
+        }
+        if self.last_emitted.as_ref() == Some(&snapshot) {
+            return None;
+        }
+        self.last_emitted = Some(snapshot.clone());
+        Some(snapshot)
+    }
+
+    fn snapshot(&self) -> crate::models::ConversationUsage {
+        let mut step_sum = StepUsage::default();
+        for step in self.steps.values() {
+            step_sum.input = step_sum.input.saturating_add(step.input);
+            step_sum.cache_read = step_sum.cache_read.saturating_add(step.cache_read);
+            step_sum.cache_creation = step_sum.cache_creation.saturating_add(step.cache_creation);
+            step_sum.output = step_sum.output.saturating_add(step.output);
+        }
+        let turn = match self.result_totals {
+            Some(res) => StepUsage {
+                input: step_sum.input.max(res.input),
+                cache_read: step_sum.cache_read.max(res.cache_read),
+                cache_creation: step_sum.cache_creation.max(res.cache_creation),
+                output: step_sum.output.max(res.output),
+            },
+            None => step_sum,
+        };
+        let latest = self
+            .latest_step
+            .as_deref()
+            .and_then(|k| self.steps.get(k))
+            .copied()
+            .unwrap_or(turn);
+        let latest_prompt = latest.prompt_total();
+        let context_used = latest_prompt.saturating_add(latest.output);
+
+        let (system_tokens, tool_tokens, message_tokens) = if latest_prompt > 0 {
+            let msg = self.msg_est_tokens.min(latest_prompt);
+            let overhead = latest_prompt.saturating_sub(msg);
+            let sys_base = 1_800u64.saturating_add(self.sys_append_est);
+            let sys = sys_base.min(overhead);
+            let tools = overhead.saturating_sub(sys);
+            (Some(sys), Some(tools), Some(msg))
+        } else {
+            (
+                self.base.system_tokens,
+                self.base.tool_tokens,
+                self.base.message_tokens,
+            )
+        };
+
+        crate::models::ConversationUsage {
+            input_tokens: self.base.input_tokens.saturating_add(turn.input),
+            cache_read_tokens: self.base.cache_read_tokens.saturating_add(turn.cache_read),
+            cache_creation_tokens: self
+                .base
+                .cache_creation_tokens
+                .saturating_add(turn.cache_creation),
+            output_tokens: self.base.output_tokens.saturating_add(turn.output),
+            context_used: if context_used > 0 {
+                context_used
+            } else {
+                self.base.context_used
+            },
+            context_window: self.context_window,
+            system_tokens,
+            tool_tokens,
+            message_tokens,
+        }
+    }
 }

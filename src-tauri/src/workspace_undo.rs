@@ -566,12 +566,14 @@ impl WorkspaceUndoSession {
         if strict_relative(Path::new(run_id))?.contains('/') {
             return Err("无效的撤销任务 ID。".into());
         }
-        let git = discover_git(&root).await?;
-        if let Some(baseline) = &git {
-            if storage.starts_with(&baseline.root) {
-                return Err("快照存储目录位于工作区的 Git 仓库内。".into());
-            }
-        }
+        // Only use Git mode when the discovered repository does not also contain
+        // the undo snapshot directory (e.g. dev profiles under .local/ or an
+        // ancestor dotfiles .git in the user's home directory). Because
+        // related_paths above already guarantees `storage` and `root` are
+        // disjoint, falling back to Snapshot mode keeps undo safely scoped to `root`.
+        let git = discover_git(&root)
+            .await?
+            .filter(|baseline| !storage.starts_with(&baseline.root));
         Ok(Self {
             root,
             storage,

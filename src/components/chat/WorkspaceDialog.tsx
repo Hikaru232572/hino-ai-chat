@@ -22,8 +22,7 @@ export default function WorkspaceDialog({
     ? (s.activeRuns[s.current] ??
       (s.active?.conversationId === s.current ? s.active : null))
     : s.active;
-  const busy =
-    !!currentActive || s.workspaceBusy || saving || choosing || !s.current;
+  const busy = !!currentActive || s.workspaceBusy || saving || choosing;
 
   useEffect(() => {
     if (!open) return;

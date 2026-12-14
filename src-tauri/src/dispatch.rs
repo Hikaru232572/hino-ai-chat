@@ -26,6 +26,7 @@ pub enum DispatchEvent<'a> {
     Permission(&'a crate::tool_permission::Permission),
     BlockUpsert(&'a crate::models::MessageBlock),
     ArtifactCreated(&'a crate::models::Artifact),
+    Usage(&'a crate::models::ConversationUsage),
 }
 impl RequestDispatcher {
     pub(crate) fn with_chat_handoff<T>(

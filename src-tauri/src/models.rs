@@ -125,6 +125,8 @@ pub struct AgentModelInput {
 pub struct Bot {
     #[serde(default)]
     pub memory_mode: String,
+    #[serde(default)]
+    pub workspace: Option<String>,
     pub id: String,
     pub name: String,
     pub persona: String,
@@ -155,6 +157,8 @@ pub struct Conversation {
     pub session_kind: String,
     #[serde(default)]
     pub agent_model_id: Option<String>,
+    #[serde(default)]
+    pub workspace: Option<String>,
     pub id: String,
     pub bot_id: String,
     pub title: String,
@@ -329,6 +333,23 @@ pub struct Endpoint {
     pub key: String,
     pub label: String,
 }
+#[derive(Clone, Default, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationUsage {
+    pub input_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_creation_tokens: u64,
+    pub output_tokens: u64,
+    pub context_used: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_tokens: Option<u64>,
+}
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatEvent {
@@ -358,6 +379,8 @@ pub struct ChatEvent {
     pub artifact: Option<Artifact>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<ConversationUsage>,
 }
 pub fn id() -> String {
     uuid::Uuid::new_v4().to_string()

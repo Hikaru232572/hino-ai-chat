@@ -25,41 +25,16 @@ export default function ContextNotice({
   onPersona: () => void;
 }) {
   const s = useChat();
-  const notice = s.current ? s.contextNotices[s.current] : undefined;
   const entry = s.current ? s.contextIssues[s.current] : undefined;
-  if (!notice && !entry) return null;
+  if (!entry) return null;
   const choice =
-    entry?.issue.kind === "compatibilityChoice" ? entry.issue : undefined;
+    entry.issue.kind === "compatibilityChoice" ? entry.issue : undefined;
   const sameDraft =
-    entry?.draftVersion ===
+    entry.draftVersion ===
       (s.draftVersions[draftKey(s.currentBotId, s.current)] ?? 0) &&
-    entry?.model === s.selectedModel;
+    entry.model === s.selectedModel;
   return (
     <aside className="context-notice" aria-label="本轮上下文说明">
-      {notice && (
-        <details>
-          <summary>
-            {notice.mode === "claudeCode"
-              ? "本轮对话上下文"
-              : notice.mode === "unknown"
-                ? `窗口未识别 · 回退 ${notice.windowTokens} tokens，服务端仍可能超限`
-                : "已知窗口 · 本地预算"}{" "}
-            {notice.mode !== "claudeCode" && (
-              <>
-                {notice.estimatedInput} / {notice.inputLimit}
-                {notice.mode === "unknown" ? "（估算包络）" : ""}
-              </>
-            )}
-          </summary>
-          <p>
-            近期 {notice.historyTurns} 轮，省略 {notice.omittedTurns}{" "}
-            轮，隐私过滤 {notice.filteredTurns} 轮。
-          </p>
-          {notice.reasons.map((reason, index) => (
-            <p key={index}>{reason}</p>
-          ))}
-        </details>
-      )}
       {choice && (
         <div role="status">
           <p>

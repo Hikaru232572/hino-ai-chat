@@ -4,7 +4,6 @@ import {
   BookOpen,
   Check,
   ChevronDown,
-  FolderOpen,
   PanelLeftClose,
   PanelLeftOpen,
   Pencil,
@@ -26,14 +25,11 @@ export interface TopbarProps {
   currentBot: Bot | undefined;
   currentBotId: string;
   deletingBots: string[];
-  workspace: string | null;
-  hasConversation: boolean;
   sessionKind: SessionKind;
   onToggleSidebar: () => void;
   onSelectBot: (botId: string) => void;
   onEditBot: (botId: string) => void;
   onCreateBot: () => void;
-  onOpenWorkspace: () => void;
   onOpenPalette: () => void;
   onOpenMemory: () => void;
   rightSlot?: ReactNode;
@@ -46,22 +42,16 @@ export default function Topbar({
   currentBot,
   currentBotId,
   deletingBots,
-  workspace,
-  hasConversation,
   sessionKind,
   onToggleSidebar,
   onSelectBot,
   onEditBot,
   onCreateBot,
-  onOpenWorkspace,
   onOpenPalette,
   onOpenMemory,
   rightSlot,
 }: TopbarProps) {
   const locale = useLocale((s) => s.locale);
-  const workspaceLabel = workspace
-    ? (workspace.split(/[\\/]/).filter(Boolean).pop() ?? workspace)
-    : t(locale, "topbar.defaultWorkspace");
   const isHino = currentBotId === "hino";
 
   return (
@@ -147,22 +137,6 @@ export default function Topbar({
               ? currentBot?.memoryMode === "baishou" ? "core.botMemoryBadge" : "core.botSession"
               : "session.task")}
         </span>
-
-        <span className="v2-topbar-slash" aria-hidden="true">
-          /
-        </span>
-
-        <button
-          type="button"
-          className="v2-workspace-chip"
-          title={t(locale, "topbar.workspaceTitle", { dir: workspaceLabel })}
-          aria-label={t(locale, "topbar.workspaceTitle", { dir: workspaceLabel })}
-          disabled={!hasConversation}
-          onClick={onOpenWorkspace}
-        >
-          <FolderOpen size={13} />
-          <span>{workspaceLabel}</span>
-        </button>
       </div>
 
       <div className="v2-topbar-right">

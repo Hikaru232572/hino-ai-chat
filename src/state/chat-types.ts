@@ -10,6 +10,7 @@ import type {
   ContextIssue,
   ContextNotice,
   Conversation,
+  ConversationUsage,
   DelegatedTaskEntry,
   DelegatedChatEvent,
   BackgroundChatEvent,
@@ -55,6 +56,7 @@ export interface ChatState {
   lastConversations: Record<string, string>;
   providers: Provider[];
   conversations: Conversation[];
+  projectFolders: string[];
   current: string | null;
   messages: Record<string, Message[]>;
   messageVersions: Record<string, number>;
@@ -73,6 +75,7 @@ export interface ChatState {
   deletingBots: string[];
   deletingConversations: string[];
   contextNotices: Record<string, ContextNotice>;
+  conversationUsages: Record<string, ConversationUsage>;
   agentContextResets: Record<string, string>;
   contextIssues: Record<
     string,
@@ -98,7 +101,10 @@ export interface ChatState {
   init: () => Promise<void>;
   enterBot: (id: string) => Promise<void>;
   open: (id: string) => Promise<void>;
-  newChat: (kind?: SessionKind) => Promise<void>;
+  newChat: (
+    kind?: SessionKind,
+    options?: { botId?: string; workspace?: string | null },
+  ) => Promise<void>;
   setDraft: (text: string) => void;
   pickAttachments: () => Promise<void>;
   addAttachmentPaths: (paths: string[]) => Promise<void>;
@@ -110,6 +116,9 @@ export interface ChatState {
   setTheme: (theme: Theme) => void;
   setAgentPermissionMode: (mode: AgentPermissionMode) => Promise<void>;
   setWorkspace: (path: string | null) => Promise<boolean>;
+  setBotWorkspace: (botId: string, path: string | null) => Promise<string | null>;
+  addProjectFolder: (path?: string | null) => Promise<string | null>;
+  removeProjectFolder: (path: string) => Promise<void>;
   refresh: () => Promise<void>;
   send: (compatibilityBinding?: string, retryTurnId?: string, legacyAttachmentAgent?: boolean) => Promise<void>;
   stop: (conversationId?: string) => Promise<void>;

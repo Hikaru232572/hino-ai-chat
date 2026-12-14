@@ -87,6 +87,13 @@ export interface MagpieStatus {
   /** Present when the gateway answered chat but media discovery is unavailable. */
   mediaError?: string | null;
 }
+export interface DiscoveredMagpie {
+  url: string;
+  version: string | null;
+  source: "config" | "saved" | "scan" | string;
+  needsKey: boolean;
+  isCurrent: boolean;
+}
 export type OperationState =
   | "verified"
   | "declared"
@@ -320,6 +327,7 @@ export interface DelegatedChatEvent {
 export interface Conversation {
   sessionKind?: SessionKind;
   agentModelId?: string | null;
+  workspace?: string | null;
   id: string;
   botId: string;
   title: string;
@@ -572,12 +580,14 @@ export interface Snapshot {
   lastConversations: Record<string, string>;
   providers: Provider[];
   conversations: Conversation[];
+  projectFolders?: string[];
   theme: Theme;
   agentPermissionMode?: AgentPermissionMode;
   lastConversationId: string | null;
 }
 export interface Bot {
   memoryMode?: "baishou" | "session_only";
+  workspace?: string | null;
   id: string;
   name: string;
   persona: string;
@@ -706,7 +716,8 @@ export interface ChatEvent {
     | "privacy_cancelled"
     | "tool_permission"
     | "block_upsert"
-    | "artifact_created";
+    | "artifact_created"
+    | "usage";
   requestId: string;
   conversationId: string;
   messageId: string;
@@ -725,6 +736,18 @@ export interface ChatEvent {
   block?: MessageBlock | null;
   artifact?: Artifact | null;
   runId?: string | null;
+  usage?: ConversationUsage | null;
+}
+export interface ConversationUsage {
+  inputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  outputTokens: number;
+  contextUsed: number;
+  contextWindow?: number | null;
+  systemTokens?: number | null;
+  toolTokens?: number | null;
+  messageTokens?: number | null;
 }
 export interface ContextNotice {
   mode: "known" | "unknown" | "claudeCode";

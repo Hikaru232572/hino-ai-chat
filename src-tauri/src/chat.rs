@@ -724,6 +724,7 @@ where
         block: None,
         artifact: None,
         run_id: None,
+        usage: None,
     };
     if target.emit(event.clone()).is_err() {
         cancel.cancel();
@@ -993,6 +994,15 @@ where
                     art.artifact = Some(artifact.clone());
                     return target.publish(state, &prepared, &cancel, art);
                 }
+                crate::dispatch::DispatchEvent::Usage(usage) => {
+                    let _ = state.with_db(|db| {
+                        db.save_conversation_usage(&prepared.conversation, usage)
+                    });
+                    let mut u = event.clone();
+                    u.kind = "usage".into();
+                    u.usage = Some(usage.clone());
+                    return target.publish(state, &prepared, &cancel, u);
+                }
                 crate::dispatch::DispatchEvent::Text(text) => text,
             };
             let mut delta = event.clone();
@@ -1144,6 +1154,7 @@ mod delivery_tests {
             block: None,
             artifact: None,
             run_id: None,
+            usage: None,
         }
     }
 

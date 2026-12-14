@@ -57,14 +57,102 @@ impl Db {
             .map(|p| p.join("claude-config"))
     }
 
+    pub(crate) fn validate_workspace_path(path: Option<&str>) -> Result<Option<PathBuf>, String> {
+        match path.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(raw) => {
+                let raw = raw.trim_matches('"').trim();
+                if raw.chars().any(char::is_control) {
+                    return Err("执行目录包含控制字符。".into());
+                }
+                let path = PathBuf::from(raw);
+                if !path.is_absolute() {
+                    return Err("执行目录必须是绝对路径。".into());
+                }
+                if !path.is_dir() {
+                    return Err(format!(
+                        "执行目录不存在或不是文件夹：{}",
+                        path.display()
+                    ));
+                }
+                Ok(Some(path))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn bot_workspace(&self, bot: &str) -> Result<Option<PathBuf>, String> {
+        Ok(self
+            .setting(&format!("bot_workspace:{bot}"))?
+            .filter(|value| !value.trim().is_empty())
+            .map(PathBuf::from))
+    }
+
+    pub fn set_bot_workspace(
+        &self,
+        bot: &str,
+        path: Option<&str>,
+    ) -> Result<Option<PathBuf>, String> {
+        let exists: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM bots WHERE id=?", [bot], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if exists == 0 {
+            return Err("这个人物已删除。".into());
+        }
+        let workspace = Self::validate_workspace_path(path)?;
+        let key = format!("bot_workspace:{bot}");
+        if let Some(path) = &workspace {
+            self.set_setting(&key, &path.to_string_lossy())?;
+        } else {
+            self.conn
+                .execute("DELETE FROM settings WHERE key=?", [&key])
+                .map_err(|e| e.to_string())?;
+        }
+        if bot != "hino" {
+            self.conn
+                .execute(
+                    "UPDATE agent_contexts SET pending_cleanup=1
+                     WHERE conversation_id IN (SELECT id FROM conversations WHERE bot_id=? AND session_kind='bot_personal')",
+                    [bot],
+                )
+                .map_err(|e| e.to_string())?;
+            self.conn
+                .execute(
+                    "DELETE FROM agent_sessions
+                     WHERE conversation_id IN (SELECT id FROM conversations WHERE bot_id=? AND session_kind='bot_personal')",
+                    [bot],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(workspace)
+    }
+
     pub(crate) fn conversation_workspace(
         &self,
         conversation: &str,
     ) -> Result<Option<PathBuf>, String> {
-        Ok(self
+        if let Some(explicit) = self
             .setting(&format!("agent_workspace:{conversation}"))?
             .filter(|value| !value.trim().is_empty())
-            .map(PathBuf::from))
+            .map(PathBuf::from)
+        {
+            return Ok(Some(explicit));
+        }
+        let owner: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT bot_id, session_kind FROM conversations WHERE id=?",
+                [conversation],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some((bot_id, session_kind)) = owner {
+            if session_kind == "bot_personal" || session_kind == "hino_personal" {
+                return self.bot_workspace(&bot_id);
+            }
+        }
+        Ok(None)
     }
 
     pub(crate) fn set_conversation_workspace(
@@ -83,26 +171,7 @@ impl Db {
         if exists == 0 {
             return Err("这段对话已删除。".into());
         }
-        let workspace = match path.map(str::trim).filter(|value| !value.is_empty()) {
-            Some(raw) => {
-                let raw = raw.trim_matches('"').trim();
-                if raw.chars().any(char::is_control) {
-                    return Err("执行目录包含控制字符。".into());
-                }
-                let path = PathBuf::from(raw);
-                if !path.is_absolute() {
-                    return Err("执行目录必须是绝对路径。".into());
-                }
-                if !path.is_dir() {
-                    return Err(format!(
-                        "执行目录不存在或不是文件夹：{}",
-                        path.display()
-                    ));
-                }
-                Some(path)
-            }
-            None => None,
-        };
+        let workspace = Self::validate_workspace_path(path)?;
         let key = format!("agent_workspace:{conversation}");
         if let Some(path) = &workspace {
             self.set_setting(&key, &path.to_string_lossy())?;

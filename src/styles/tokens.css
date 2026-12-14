@@ -209,48 +209,6 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-/* Warm Luminous Washi Ambient Light Field */
-.v2-ambient-glow {
-  position: fixed;
-  inset: 0;
-  pointer-events: none;
-  z-index: 0;
-  overflow: hidden;
-}
-
-.v2-ambient-glow::before {
-  content: "";
-  position: absolute;
-  top: -175px;
-  right: 9%;
-  width: 660px;
-  height: 420px;
-  background: radial-gradient(
-    ellipse at 50% 45%,
-    var(--prism-1) 0%,
-    var(--prism-2) 48%,
-    transparent 74%
-  );
-  filter: blur(48px);
-  opacity: 0.82;
-}
-
-.v2-ambient-glow::after {
-  content: "";
-  position: absolute;
-  bottom: -210px;
-  left: 16%;
-  width: 560px;
-  height: 340px;
-  background: radial-gradient(
-    ellipse at center,
-    var(--prism-3) 0%,
-    transparent 72%
-  );
-  filter: blur(56px);
-  opacity: 0.65;
-}
-
 /* Thin Scrollbars */
 ::-webkit-scrollbar {
   width: 5px;
